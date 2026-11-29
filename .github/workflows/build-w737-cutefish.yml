@@ -8,13 +8,13 @@ on:
         required: false
         default: '8'
       esp_fs:
-        description: 'EFI System Partition filesystem (fat16 is most compatible with PAHF BIOS)'
+        description: 'EFI System Partition filesystem (fat32 standard UEFI; fat16 optional)'
         required: false
         type: choice
-        default: 'fat16'
+        default: 'fat32'
         options:
-          - fat16
           - fat32
+          - fat16
       include_gb2_hw:
         description: 'Include gb2-hw_1.1.9+valadis6 DKMS + Hyoko-Mos charger patch (2160x1440 AMOLED, Adreno 630, battery/charging)'
         required: false

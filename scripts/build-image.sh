@@ -17,7 +17,7 @@ REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OUT_DIR="${OUT_DIR:-${REPO_DIR}/out}"
 IMAGE_NAME="${IMAGE_NAME:-cutefish-w737-arm64-usb}"
 IMAGE_SIZE_GB="${IMAGE_SIZE_GB:-8}"
-ESP_FS="${ESP_FS:-fat16}"
+ESP_FS="${ESP_FS:-fat32}"
 INCLUDE_GB2_HW="${INCLUDE_GB2_HW:-true}"
 ALLOW_LID_S2IDLE="${ALLOW_LID_S2IDLE:-false}"
 
@@ -339,6 +339,9 @@ if command -v gb2-firmware >/dev/null 2>&1; then
 fi
 
 update-initramfs -u -k all
+if [ -x /etc/initramfs/post-update.d/99-w737-esp-sync ]; then
+  /etc/initramfs/post-update.d/99-w737-esp-sync || true
+fi
 echo "$CUR_HASH" > "$STAMP"
 sync
 
@@ -492,69 +495,111 @@ SLEEPHELPER
 
   systemctl enable w737-firmware-sync.service w737-firstboot-growfs.service w737-ucm-link.service NetworkManager.service bluetooth.service
 
+  mkdir -p /etc/initramfs/post-update.d
+  cat << "ESPSYNC" > /etc/initramfs/post-update.d/99-w737-esp-sync
+#!/bin/sh
+set -eu
+ESP_BOOT="/boot/efi/w737-boot"
+mountpoint -q /boot/efi || exit 0
+mkdir -p "$ESP_BOOT"
+LATEST_VMLINUZ="$(ls -1 /boot/vmlinuz-* 2>/dev/null | sort -V | tail -n 1 || true)"
+LATEST_INITRD="$(ls -1 /boot/initrd.img-* 2>/dev/null | sort -V | tail -n 1 || true)"
+[ -n "$LATEST_VMLINUZ" ] && cp -f "$LATEST_VMLINUZ" "$ESP_BOOT/vmlinuz"
+[ -n "$LATEST_INITRD" ] && cp -f "$LATEST_INITRD" "$ESP_BOOT/initrd.img"
+exit 0
+ESPSYNC
+  chmod +x /etc/initramfs/post-update.d/99-w737-esp-sync
+
   depmod -a "${KVER}"
   update-initramfs -u -k "${KVER}"
 
-  # Install non-shim GRUB ARM64 onto removable EFI path
-  grub-install --target=arm64-efi --efi-directory=/boot/efi --boot-directory=/boot \
-    --removable --no-nvram --no-uefi-secure-boot
+  # Stage kernel, initrd, and DTBs directly on FAT32 ESP so standalone GRUB boots reliably
+  mkdir -p /boot/efi/w737-boot /boot/efi/EFI/BOOT /boot/grub
+  cp -f "/boot/vmlinuz-${KVER}" /boot/efi/w737-boot/vmlinuz
+  cp -f "/boot/initrd.img-${KVER}" /boot/efi/w737-boot/initrd.img
+  cp -f /boot/dtb/sdm850-samsung-w737-mainline.dtb /boot/efi/w737-boot/sdm850-samsung-w737-mainline.dtb
 
-  if [[ ! -f /boot/efi/EFI/BOOT/BOOTAA64.EFI ]]; then
-    echo "ERROR: /boot/efi/EFI/BOOT/BOOTAA64.EFI missing after grub-install" >&2
+  if [[ "${INCLUDE_GB2_HW}" == "true" ]]; then
+    cp -f /boot/dtb/w737.dtb /boot/efi/w737-boot/w737.dtb
+    cp -f /boot/dtb/w737-safe.dtb /boot/efi/w737-boot/w737-safe.dtb
+    NATIVE_DTB_ESP="/w737-boot/w737.dtb"
+    SAFE_DTB_ESP="/w737-boot/w737-safe.dtb"
+  else
+    cp -f /boot/dtb/sdm850-samsung-w737-mainline.dtb /boot/efi/w737-boot/w737.dtb
+    cp -f /boot/dtb/sdm850-samsung-w737-mainline.dtb /boot/efi/w737-boot/w737-safe.dtb
+    NATIVE_DTB_ESP="/w737-boot/sdm850-samsung-w737-mainline.dtb"
+    SAFE_DTB_ESP="/w737-boot/sdm850-samsung-w737-mainline.dtb"
+  fi
+
+  # Build self-contained non-shim standalone GRUB EFI binary with all arm64-efi modules baked in
+  cat << "EMBEDCFG" > /tmp/grub-standalone-embed.cfg
+insmod part_gpt
+insmod fat
+insmod efi_gop
+insmod search_fs_file
+insmod configfile
+insmod normal
+terminal_output console
+echo "Cutefish W737 Standalone GRUB starting..."
+search --no-floppy --file --set=esp /EFI/BOOT/grub.cfg
+set root=$esp
+configfile /EFI/BOOT/grub.cfg
+EMBEDCFG
+
+  grub-mkstandalone \
+    --format=arm64-efi \
+    --output=/boot/efi/EFI/BOOT/BOOTAA64.EFI \
+    "boot/grub/grub.cfg=/tmp/grub-standalone-embed.cfg"
+  rm -f /tmp/grub-standalone-embed.cfg
+
+  BOOT_BYTES="$(stat -c %s /boot/efi/EFI/BOOT/BOOTAA64.EFI)"
+  echo "Standalone BOOTAA64.EFI size: ${BOOT_BYTES} bytes"
+  if [[ "${BOOT_BYTES}" -lt 512000 ]]; then
+    echo "ERROR: Standalone BOOTAA64.EFI unexpectedly small (${BOOT_BYTES} bytes)." >&2
     exit 1
   fi
 
   cat << EOF > /boot/efi/EFI/BOOT/grub.cfg
-search.fs_uuid ${ROOT_UUID} root
-set prefix=(\$root)/boot/grub
-configfile \$prefix/grub.cfg
-EOF
+insmod part_gpt
+insmod fat
+insmod efi_gop
+insmod fdt
+insmod linux
+insmod search_fs_file
 
-  if [[ "${INCLUDE_GB2_HW}" == "true" ]]; then
-    NATIVE_DTB="/boot/dtb/w737.dtb"
-    SAFE_DTB="/boot/dtb/w737-safe.dtb"
-  else
-    NATIVE_DTB="/boot/dtb/sdm850-samsung-w737-mainline.dtb"
-    SAFE_DTB="/boot/dtb/sdm850-samsung-w737-mainline.dtb"
-  fi
-
-  cat << EOF > /boot/grub/grub.cfg
-set timeout=5
+terminal_output console
+set pager=1
+set timeout=15
 set default=0
 
-insmod part_gpt
-insmod ext2
-insmod fat
-insmod fdt
+search --no-floppy --file --set=root /w737-boot/vmlinuz
 
 menuentry "Cutefish 1.0 - Galaxy Book2 W737 (Native 2160x1440 AMOLED + Adreno 630)" {
-    search --no-floppy --fs-uuid --set=root ${ROOT_UUID}
-    linux /boot/vmlinuz-${KVER} root=UUID=${ROOT_UUID} rw rootwait clk_ignore_unused pd_ignore_unused module_blacklist=ipa mem_sleep_default=s2idle gb2entry=display gb2native=initrd systemd.mask=gb2-touch-power.service quiet
-    devicetree ${NATIVE_DTB}
-    initrd /boot/initrd.img-${KVER}
+    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait clk_ignore_unused pd_ignore_unused module_blacklist=ipa mem_sleep_default=s2idle gb2entry=display gb2native=initrd systemd.mask=gb2-touch-power.service quiet
+    initrd /w737-boot/initrd.img
+    devicetree ${NATIVE_DTB_ESP}
 }
 
 menuentry "Cutefish 1.0 - Galaxy Book2 W737 (Safe Display - panel-w737)" {
-    search --no-floppy --fs-uuid --set=root ${ROOT_UUID}
-    linux /boot/vmlinuz-${KVER} root=UUID=${ROOT_UUID} rw rootwait clk_ignore_unused pd_ignore_unused module_blacklist=ipa,ti_sn65dsi86 mem_sleep_default=s2idle gb2entry=display systemd.mask=gb2-touch-power.service
-    devicetree ${SAFE_DTB}
-    initrd /boot/initrd.img-${KVER}
+    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait clk_ignore_unused pd_ignore_unused module_blacklist=ipa,ti_sn65dsi86 mem_sleep_default=s2idle gb2entry=display systemd.mask=gb2-touch-power.service
+    initrd /w737-boot/initrd.img
+    devicetree ${SAFE_DTB_ESP}
 }
 
 menuentry "Cutefish 1.0 - Mainline Upstream DTB Fallback (1280p simple-framebuffer)" {
-    search --no-floppy --fs-uuid --set=root ${ROOT_UUID}
-    linux /boot/vmlinuz-${KVER} root=UUID=${ROOT_UUID} rw rootwait clk_ignore_unused pd_ignore_unused module_blacklist=ipa efi=noruntime console=tty0
-    devicetree /boot/dtb/sdm850-samsung-w737-mainline.dtb
-    initrd /boot/initrd.img-${KVER}
+    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait clk_ignore_unused pd_ignore_unused module_blacklist=ipa efi=noruntime console=tty0
+    initrd /w737-boot/initrd.img
+    devicetree /w737-boot/sdm850-samsung-w737-mainline.dtb
 }
 
 menuentry "Cutefish 1.0 - Verbose Debug + Capture kmsg to ESP" {
-    search --no-floppy --fs-uuid --set=root ${ROOT_UUID}
-    linux /boot/vmlinuz-${KVER} root=UUID=${ROOT_UUID} rw rootwait clk_ignore_unused pd_ignore_unused module_blacklist=ipa mem_sleep_default=s2idle loglevel=7 ignore_loglevel gb2kmsg console=tty0
-    devicetree ${NATIVE_DTB}
-    initrd /boot/initrd.img-${KVER}
+    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait clk_ignore_unused pd_ignore_unused module_blacklist=ipa mem_sleep_default=s2idle loglevel=7 ignore_loglevel gb2kmsg console=tty0
+    initrd /w737-boot/initrd.img
+    devicetree ${NATIVE_DTB_ESP}
 }
 EOF
+
+  cp -f /boot/efi/EFI/BOOT/grub.cfg /boot/grub/grub.cfg
 
   mkdir -p /boot/efi/W737_FIRMWARE
   cat << "FWREADME" > /boot/efi/W737_FIRMWARE/README.txt

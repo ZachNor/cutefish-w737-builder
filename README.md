@@ -5,7 +5,7 @@ Repository này dùng **GitHub Actions ARM64 native (`ubuntu-24.04-arm`)** để
 ## Thành phần tích hợp sẵn
 
 * **Hệ điều hành:** Debian 13 (`trixie`) `arm64` + **Cutefish 1.0 Nightly Desktop** từ kho APT chính thức `https://download.cutefish.org/debian` (đã xác minh khóa Ed25519 fingerprint `5F52 7F0C B976 4BA0 AF99 BAE5 F4A4 30BC 9E10 91A7`).
-* **Bootloader chuyên biệt cho W737 (`PAHF`):** Sử dụng `grubaa64.efi` không-shim đặt tại `\EFI\BOOT\BOOTAA64.EFI` trên phân vùng **EFI FAT16** 512 MiB (tránh lỗi `shimaa64.efi` boot loop và lỗi kén USB của BIOS nhánh `AHF`).
+* **Bootloader chuyên biệt cho W737 (`PAHF`):** Sử dụng GRUB standalone không-shim (`grub-mkstandalone -O arm64-efi`) đặt tại `\EFI\BOOT\BOOTAA64.EFI` trên phân vùng **EFI FAT32** 512 MiB (nạp sẵn kernel, initrd và DTB trực tiếp từ `\w737-boot\` trên ESP, tránh lỗi `shimaa64.efi` boot loop và lỗi không đọc được ext4 khi khởi động).
 * **Hardware Stack (`gb2-hw_1.1.9+valadis6` + bản vá sạc pin 27/11/2026):**
   * Màn hình AMOLED **2160×1440** + điều chỉnh độ sáng + tăng tốc GPU **Adreno 630** (`msm` DKMS).
   * Báo pin + sạc USB-C PD (`gb2-power` DKMS đã áp dụng bản vá fallback `req_mv == 0 && req_ma == 0` của Hyoko-Mos cho pin Samsung SDI trên W737).
@@ -24,7 +24,7 @@ Repository này dùng **GitHub Actions ARM64 native (`ubuntu-24.04-arm`)** để
 
 ### Bước 1: Push lên GitHub và chạy Build
 1. Tạo một repository mới trên GitHub (Public hoặc Private đều được) và push toàn bộ thư mục `cutefish-w737-builder` lên đó.
-2. Vào tab **Actions** → chọn **Build Cutefish W737 ARM64 USB Image** → bấm **Run workflow** (giữ nguyên cấu hình mặc định: `image_size_gb=8`, `esp_fs=fat16`, `include_gb2_hw=true`, `allow_lid_s2idle=false`).
+2. Vào tab **Actions** → chọn **Build Cutefish W737 ARM64 USB Image** → bấm **Run workflow** (giữ nguyên cấu hình mặc định: `image_size_gb=8`, `esp_fs=fat32`, `include_gb2_hw=true`, `allow_lid_s2idle=false`).
 3. Sau khi hoàn tất (~15–25 phút), tải artifact `cutefish-w737-arm64-usb-<số>` về máy.
 
 ### Bước 2: Giải nén & Flash ra USB 3.0 / SSD ngoài (≥ 32 GB)
