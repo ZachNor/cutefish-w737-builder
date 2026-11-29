@@ -1,0 +1,605 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${EUID}" -ne 0 ]]; then
+  echo "ERROR: build-image.sh must run as root." >&2
+  exit 1
+fi
+
+ARCH="$(dpkg --print-architecture)"
+if [[ "${ARCH}" != "arm64" ]]; then
+  echo "ERROR: Native arm64 host/container required (found: ${ARCH})." >&2
+  exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+OUT_DIR="${OUT_DIR:-${REPO_DIR}/out}"
+IMAGE_NAME="${IMAGE_NAME:-cutefish-w737-arm64-usb}"
+IMAGE_SIZE_GB="${IMAGE_SIZE_GB:-8}"
+ESP_FS="${ESP_FS:-fat16}"
+INCLUDE_GB2_HW="${INCLUDE_GB2_HW:-true}"
+ALLOW_LID_S2IDLE="${ALLOW_LID_S2IDLE:-false}"
+
+GB2_HW_URL="${GB2_HW_URL:-https://github.com/user-attachments/files/35511631/gb2-hw_1.1.9%2Bvaladis6_arm64.zip}"
+GB2_HW_SHA256="${GB2_HW_SHA256:-63eaec29192d5880446e2741a838dd3885d7bf959e1b6c89126e9d69fc425b66}"
+CUTEFISH_FPR="5F527F0CB9764BA0AF99BAE5F4A430BC9E1091A7"
+
+if [[ "${IMAGE_SIZE_GB}" -lt 6 ]]; then
+  echo "ERROR: IMAGE_SIZE_GB must be >= 6 (got ${IMAGE_SIZE_GB})." >&2
+  exit 1
+fi
+
+if [[ "${ESP_FS}" != "fat16" && "${ESP_FS}" != "fat32" ]]; then
+  echo "ERROR: ESP_FS must be fat16 or fat32 (got ${ESP_FS})." >&2
+  exit 1
+fi
+
+mkdir -p "${OUT_DIR}"
+IMG="${OUT_DIR}/${IMAGE_NAME}.img"
+ROOT_MNT="/mnt/w737-cutefish-root"
+LOOP_DEV=""
+USED_KPARTX="0"
+
+cleanup() {
+  set +e
+  for d in run sys proc dev/pts dev; do
+    if mountpoint -q "${ROOT_MNT}/${d}" 2>/dev/null; then
+      umount -lf "${ROOT_MNT}/${d}" 2>/dev/null || true
+    fi
+  done
+  if mountpoint -q "${ROOT_MNT}/boot/efi" 2>/dev/null; then
+    umount -lf "${ROOT_MNT}/boot/efi" 2>/dev/null || true
+  fi
+  if mountpoint -q "${ROOT_MNT}" 2>/dev/null; then
+    umount -lf "${ROOT_MNT}" 2>/dev/null || true
+  fi
+  if [[ "${USED_KPARTX}" == "1" && -n "${LOOP_DEV}" ]]; then
+    kpartx -d "${LOOP_DEV}" 2>/dev/null || true
+  fi
+  if [[ -n "${LOOP_DEV}" ]]; then
+    losetup -d "${LOOP_DEV}" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
+rm -f "${IMG}" "${IMG}.xz" "${IMG}.xz.sha256" "${OUT_DIR}/build-summary.txt"
+truncate -s "${IMAGE_SIZE_GB}G" "${IMG}"
+
+sgdisk --zap-all "${IMG}"
+sgdisk --new=1:2048:+512M --typecode=1:ef00 --change-name=1:EFI "${IMG}"
+sgdisk --new=2:0:0 --typecode=2:8300 --change-name=2:CUTEFISH "${IMG}"
+
+LOOP_DEV="$(losetup --find --show --partscan "${IMG}")"
+sleep 1
+partx -u "${LOOP_DEV}" 2>/dev/null || true
+udevadm settle 2>/dev/null || true
+
+P1="${LOOP_DEV}p1"
+P2="${LOOP_DEV}p2"
+if [[ ! -b "${P1}" || ! -b "${P2}" ]]; then
+  kpartx -av "${LOOP_DEV}"
+  USED_KPARTX="1"
+  BASE_LOOP="$(basename "${LOOP_DEV}")"
+  P1="/dev/mapper/${BASE_LOOP}p1"
+  P2="/dev/mapper/${BASE_LOOP}p2"
+  sleep 1
+fi
+
+if [[ ! -b "${P1}" || ! -b "${P2}" ]]; then
+  echo "ERROR: Partition block devices ${P1} / ${P2} did not appear." >&2
+  exit 1
+fi
+
+if [[ "${ESP_FS}" == "fat16" ]]; then
+  mkfs.vfat -F 16 -n EFI "${P1}"
+else
+  mkfs.vfat -F 32 -n EFI "${P1}"
+fi
+mkfs.ext4 -F -L CUTEFISH "${P2}"
+
+mkdir -p "${ROOT_MNT}"
+mount "${P2}" "${ROOT_MNT}"
+mkdir -p "${ROOT_MNT}/boot/efi"
+mount "${P1}" "${ROOT_MNT}/boot/efi"
+
+echo "=== Bootstrapping Debian 13 (trixie) arm64 ==="
+debootstrap --arch=arm64 --components=main,contrib,non-free-firmware \
+  trixie "${ROOT_MNT}" https://deb.debian.org/debian
+
+for d in dev dev/pts proc sys run; do
+  mount --bind "/${d}" "${ROOT_MNT}/${d}"
+done
+cp -f /etc/resolv.conf "${ROOT_MNT}/etc/resolv.conf"
+
+cat << 'EOF' > "${ROOT_MNT}/etc/apt/sources.list"
+deb https://deb.debian.org/debian trixie main contrib non-free-firmware
+deb https://deb.debian.org/debian-security trixie-security main contrib non-free-firmware
+deb https://deb.debian.org/debian trixie-updates main contrib non-free-firmware
+EOF
+
+mkdir -p "${ROOT_MNT}/etc/apt/keyrings"
+curl -fsSLo "${ROOT_MNT}/etc/apt/keyrings/cutefish.asc" https://download.cutefish.org/debian/cutefish.asc
+FOUND_FPR="$(gpg --show-keys --with-colons "${ROOT_MNT}/etc/apt/keyrings/cutefish.asc" | awk -F: '/^fpr:/ { print $10; exit }')"
+if [[ "${FOUND_FPR}" != "${CUTEFISH_FPR}" ]]; then
+  echo "ERROR: Cutefish GPG fingerprint mismatch! Expected ${CUTEFISH_FPR}, got ${FOUND_FPR}" >&2
+  exit 1
+fi
+echo "Verified Cutefish GPG fingerprint: ${FOUND_FPR}"
+
+echo "deb [signed-by=/etc/apt/keyrings/cutefish.asc] https://download.cutefish.org/debian trixie-nightly main" \
+  > "${ROOT_MNT}/etc/apt/sources.list.d/cutefish.list"
+
+EFI_UUID="$(blkid -s UUID -o value "${P1}")"
+ROOT_UUID="$(blkid -s UUID -o value "${P2}")"
+
+cat << EOF > "${ROOT_MNT}/etc/fstab"
+UUID=${ROOT_UUID} / ext4 defaults,noatime 0 1
+UUID=${EFI_UUID} /boot/efi vfat umask=0077,nofail 0 1
+EOF
+
+# Prevent daemon startup during chroot apt operations
+cat << 'EOF' > "${ROOT_MNT}/usr/sbin/policy-rc.d"
+#!/bin/sh
+exit 101
+EOF
+chmod +x "${ROOT_MNT}/usr/sbin/policy-rc.d"
+
+cp "${REPO_DIR}/scripts/patch-gb2-charger.py" "${ROOT_MNT}/tmp/patch-gb2-charger.py"
+
+if [[ "${INCLUDE_GB2_HW}" == "true" ]]; then
+  echo "=== Downloading and verifying gb2-hw_1.1.9+valadis6_arm64.zip ==="
+  curl -fsSL -o "${ROOT_MNT}/tmp/gb2-hw.zip" "${GB2_HW_URL}"
+  echo "${GB2_HW_SHA256}  ${ROOT_MNT}/tmp/gb2-hw.zip" | sha256sum -c -
+fi
+
+echo "=== Installing Cutefish 1.0, Debian kernel, and W737 hardware stack in chroot ==="
+chroot "${ROOT_MNT}" /usr/bin/env \
+  INCLUDE_GB2_HW="${INCLUDE_GB2_HW}" \
+  ALLOW_LID_S2IDLE="${ALLOW_LID_S2IDLE}" \
+  ROOT_UUID="${ROOT_UUID}" \
+  /bin/bash -euxo pipefail -c '
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+  apt-get install -y --no-install-recommends \
+    linux-image-arm64 linux-headers-arm64 linux-source-6.12 \
+    dkms build-essential bc bison flex libssl-dev libelf-dev python3 xz-utils unzip \
+    grub-efi-arm64-bin grub2-common efibootmgr dosfstools \
+    firmware-qcom-soc firmware-atheros firmware-linux-nonfree bluez-firmware \
+    cutefish-desktop xwayland network-manager wpasupplicant bluez \
+    pipewire-audio alsa-ucm-conf wireplumber \
+    systemd-zram-generator cloud-guest-utils e2fsprogs parted \
+    sudo locales usbutils pciutils i2c-tools mesa-utils vulkan-tools libinput-tools \
+    brightnessctl curl ca-certificates nano htop
+
+  echo "galaxybook2-cutefish" > /etc/hostname
+  cat << "HOSTS" > /etc/hosts
+127.0.0.1 localhost
+127.0.1.1 galaxybook2-cutefish
+::1 localhost ip6-localhost ip6-loopback
+HOSTS
+
+  sed -i "s/^# *en_US.UTF-8/en_US.UTF-8/" /etc/locale.gen
+  locale-gen
+  echo "LANG=en_US.UTF-8" > /etc/default/locale
+
+  if ! id -u cutefish >/dev/null 2>&1; then
+    useradd -m -s /bin/bash -G sudo,video,audio,render,input,plugdev,netdev cutefish
+  fi
+  echo "cutefish:cutefish" | chpasswd
+
+  KVER="$(ls -1 /lib/modules | sort -V | tail -n 1)"
+  echo "Detected target kernel: ${KVER}"
+
+  mkdir -p /boot/dtb
+  cp -f "/usr/lib/linux-image-${KVER}/qcom/sdm850-samsung-w737.dtb" /boot/dtb/sdm850-samsung-w737-mainline.dtb
+
+  # Ensure fallback UFS clock-gating safety rule is always present
+  cat << "UFS_UDEV" > /etc/udev/rules.d/99-w737-ufs-clkgate-safety.rules
+ACTION=="add|bind", SUBSYSTEM=="platform", KERNEL=="1d84000.ufshc", TEST=="clkgate_enable", ATTR{power/control}="on", ATTR{clkgate_enable}="0"
+UFS_UDEV
+
+  if [[ "${INCLUDE_GB2_HW}" == "true" ]]; then
+    unzip -o /tmp/gb2-hw.zip -d /tmp/gb2-hw-unzip
+    GB2_DEB="$(find /tmp/gb2-hw-unzip -name "*.deb" | head -n 1)"
+    if [[ -z "${GB2_DEB}" ]]; then
+      echo "ERROR: No .deb found inside gb2-hw.zip" >&2
+      exit 1
+    fi
+
+    # Wrap systemctl during gb2-hw postinst because it calls "enable --now" and "restart" inside chroot
+    mv /usr/bin/systemctl /usr/bin/systemctl.real
+    restore_systemctl() {
+      if [[ -f /usr/bin/systemctl.real ]]; then
+        mv -f /usr/bin/systemctl.real /usr/bin/systemctl
+      fi
+    }
+    trap restore_systemctl EXIT
+
+    cat << "SYSWRAP" > /usr/bin/systemctl
+#!/usr/bin/env python3
+import os, sys
+
+real = "/usr/bin/systemctl.real"
+args = sys.argv[1:]
+no_ops = {"start", "stop", "restart", "reload", "try-restart", "daemon-reload", "reset-failed"}
+
+cmd = next((a for a in args if not a.startswith("-")), None)
+if cmd in no_ops:
+    sys.exit(0)
+
+filtered = [a for a in args if a != "--now"]
+os.execv(real, [real] + filtered)
+SYSWRAP
+    chmod +x /usr/bin/systemctl
+
+    apt-get install -y "${GB2_DEB}"
+    restore_systemctl
+    trap - EXIT
+
+    # Apply Hyoko-Mos Nov 27, 2026 charger fallback patch for SM-W737 SDI gauge (0/0 request)
+    python3 /tmp/patch-gb2-charger.py /usr/src/gb2-power-1.0/charger/gb2-charger.c
+    dkms remove -m gb2-power -v 1.0 --all || true
+    dkms add -m gb2-power -v 1.0
+    dkms install -m gb2-power -v 1.0 -k "${KVER}" --force
+
+    # Verify required DKMS modules compiled for target kernel
+    for mod in msm ti-sn65dsi86 panel-w737 gb2_usbc gb2-charger; do
+      if ! find "/lib/modules/${KVER}/updates/dkms" -name "${mod}.ko*" | grep -q .; then
+        echo "ERROR: DKMS module ${mod} missing for ${KVER}" >&2
+        exit 1
+      fi
+    done
+
+    # gb2-hw postinst uses host uname -r to stage ti-sn65dsi86.ko; stage explicitly for KVER
+    mkdir -p /var/lib/gb2-hw
+    TI_MOD="$(find "/lib/modules/${KVER}/updates/dkms" -name "ti-sn65dsi86.ko*" | head -n 1)"
+    if [[ "${TI_MOD}" == *.xz ]]; then
+      xz -dc "${TI_MOD}" > /var/lib/gb2-hw/ti-sn65dsi86.ko
+    else
+      cp -f "${TI_MOD}" /var/lib/gb2-hw/ti-sn65dsi86.ko
+    fi
+
+    cp -f /usr/lib/gb2-hw/dtbs/w737.dtb /boot/dtb/w737.dtb
+    cp -f /usr/lib/gb2-hw/dtbs/w737-safe.dtb /boot/dtb/w737-safe.dtb
+
+    for m in qcom_pd_mapper ufs_qcom vfat panel_simple ti_sn65dsi86; do
+      grep -qx "${m}" /etc/initramfs-tools/modules 2>/dev/null || echo "${m}" >> /etc/initramfs-tools/modules
+    done
+
+    if [[ "${ALLOW_LID_S2IDLE}" == "true" ]]; then
+      cat << "S2IDLE" > /etc/systemd/logind.conf.d/gb2-no-sleep.conf
+[Login]
+# Experimental s2idle enabled via build option (warning: GMU may hang after suspend)
+HandleLidSwitch=suspend
+HandleLidSwitchExternalPower=suspend
+HandleLidSwitchDocked=ignore
+HandleSuspendKey=suspend
+HandleHibernateKey=ignore
+IdleAction=ignore
+S2IDLE
+    fi
+  fi
+
+  # 4GB RAM ZRAM + sysctl tuning
+  cat << "ZRAM" > /etc/systemd/zram-generator.conf
+[zram0]
+zram-size = min(ram, 4096)
+compression-algorithm = zstd
+swap-priority = 100
+ZRAM
+
+  cat << "SYSCTL" > /etc/sysctl.d/99-zram-4gb.conf
+vm.swappiness = 100
+vm.vfs_cache_pressure = 50
+vm.page-cluster = 0
+SYSCTL
+
+  # First-boot firmware sync script (imports 11 blobs from EFI:\W737_FIRMWARE)
+  cat << "FWSYNC" > /usr/local/sbin/w737-firmware-sync
+#!/bin/sh
+set -eu
+
+SRC="/boot/efi/W737_FIRMWARE"
+STAMP="/var/lib/w737-fw.sha256"
+FW_W737="/lib/firmware/qcom/sdm850/samsung/w737"
+FW_ATH="/lib/firmware/ath10k/WCN3990/hw1.0"
+FW_SDM845="/lib/firmware/qcom/sdm845"
+
+[ -d "$SRC" ] || exit 0
+FILES="$(find "$SRC" -maxdepth 1 -type f \( -name "*.mbn" -o -name "*.elf" \) | sort)"
+[ -n "$FILES" ] || exit 0
+
+CUR_HASH="$(printf "%s\n" "$FILES" | xargs sha256sum | sha256sum | awk "{print \$1}")"
+if [ -f "$STAMP" ] && [ "$(cat "$STAMP" 2>/dev/null)" = "$CUR_HASH" ]; then
+  exit 0
+fi
+
+mkdir -p "$FW_W737" "$FW_ATH" "$FW_SDM845"
+
+for f in qcadsp850.mbn qccdsp850.mbn qcdsp1v2850.mbn qcdsp2850.mbn \
+         qcdsp2850_nm.mbn qcslpi850.mbn qcvss850.mbn qcwdsp850.mbn \
+         wlanmdsp.mbn ipa_fws.elf; do
+  if [ -f "$SRC/$f" ]; then
+    install -m 0644 "$SRC/$f" "$FW_W737/$f"
+  fi
+done
+
+if [ -f "$SRC/wlanmdsp.mbn" ]; then
+  install -m 0644 "$SRC/wlanmdsp.mbn" "$FW_ATH/wlanmdsp.mbn"
+fi
+
+if [ -f "$SRC/qcdxkmsuc850.mbn" ]; then
+  install -m 0644 "$SRC/qcdxkmsuc850.mbn" "$FW_SDM845/a630_zap.mbn"
+  install -m 0644 "$SRC/qcdxkmsuc850.mbn" "$FW_W737/qcdxkmsuc850.mbn"
+fi
+
+if command -v gb2-firmware >/dev/null 2>&1; then
+  gb2-firmware check || true
+fi
+
+update-initramfs -u -k all
+echo "$CUR_HASH" > "$STAMP"
+sync
+
+echo "w737-firmware-sync: firmware installed and initramfs updated; rebooting once."
+systemctl --no-block reboot || true
+FWSYNC
+  chmod +x /usr/local/sbin/w737-firmware-sync
+
+  cat << "FWSVC" > /etc/systemd/system/w737-firmware-sync.service
+[Unit]
+Description=Sync W737 Qualcomm firmware from EFI partition on first boot
+After=local-fs.target boot-efi.mount
+RequiresMountsFor=/boot/efi
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/w737-firmware-sync
+
+[Install]
+WantedBy=multi-user.target
+FWSVC
+
+  # First-boot rootfs expand script
+  cat << "GROW" > /usr/local/sbin/w737-firstboot-growfs
+#!/bin/sh
+set -eu
+
+DONE="/var/lib/w737-growfs.done"
+[ -f "$DONE" ] && exit 0
+
+ROOT_SRC="$(findmnt -n -o SOURCE /)"
+[ -b "$ROOT_SRC" ] || exit 0
+PART_SYS="/sys/class/block/$(basename "$ROOT_SRC")"
+PKNAME="$(lsblk -no pkname "$ROOT_SRC" | head -n 1)"
+PARTNUM="$(cat "$PART_SYS/partition" 2>/dev/null || true)"
+
+if [ -n "$PKNAME" ] && [ -n "$PARTNUM" ]; then
+  growpart "/dev/$PKNAME" "$PARTNUM" || true
+  resize2fs "$ROOT_SRC" || true
+fi
+
+touch "$DONE"
+systemctl disable w737-firstboot-growfs.service || true
+GROW
+  chmod +x /usr/local/sbin/w737-firstboot-growfs
+
+  cat << "GROWSVC" > /etc/systemd/system/w737-firstboot-growfs.service
+[Unit]
+Description=Expand root partition and ext4 filesystem on first boot
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/w737-firstboot-growfs
+
+[Install]
+WantedBy=multi-user.target
+GROWSVC
+
+  # Automatic ALSA UCM2 card-name link for SM-W737PZ / PAHF variants
+  cat << "UCMLINK" > /usr/local/sbin/w737-ucm-link
+#!/bin/sh
+set -eu
+UCM_DIR="/usr/share/alsa/ucm2/conf.d/sdm845"
+TEMPLATE="$UCM_DIR/SAMSUNGELECTRONICSCO.LTD.-GalaxyBook2-2.1-SM_W737YZSBTEL.conf"
+[ -f "$TEMPLATE" ] || exit 0
+
+for card in /sys/class/sound/card*; do
+  [ -r "$card/id" ] || continue
+  id="$(cat "$card/id")"
+  case "$id" in
+    Samsung*W737*|*GalaxyBook2*)
+      if [ -r "$card/longname" ]; then
+        lname="$(cat "$card/longname" | tr "/" "_")"
+      elif command -v aplay >/dev/null 2>&1; then
+        lname="$(aplay -l 2>/dev/null | sed -n "s/^card [0-9]*: $id \[\([^]]*\)\].*/\1/p" | head -n 1)"
+      else
+        lname=""
+      fi
+      if [ -n "$lname" ] && [ ! -e "$UCM_DIR/$lname.conf" ]; then
+        ln -s "$(basename "$TEMPLATE")" "$UCM_DIR/$lname.conf" || true
+      fi
+      ;;
+  esac
+done
+UCMLINK
+  chmod +x /usr/local/sbin/w737-ucm-link
+
+  cat << "UCMSVC" > /etc/systemd/system/w737-ucm-link.service
+[Unit]
+Description=Link ALSA UCM2 profile for SM-W737PZ variant
+After=sound.target
+Before=alsa-restore.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/w737-ucm-link
+
+[Install]
+WantedBy=multi-user.target
+UCMSVC
+
+  # Helper to toggle safe lock vs experimental s2idle sleep
+  cat << "SLEEPHELPER" > /usr/local/sbin/w737-sleep-mode
+#!/bin/sh
+set -eu
+CFG="/etc/systemd/logind.conf.d/gb2-no-sleep.conf"
+mkdir -p /etc/systemd/logind.conf.d
+
+case "${1:-status}" in
+  status)
+    echo "=== Kernel mem_sleep ==="
+    cat /sys/power/mem_sleep 2>/dev/null || echo "N/A"
+    echo "=== logind config ==="
+    cat "$CFG" 2>/dev/null || echo "No custom config"
+    ;;
+  safe)
+    cat << EOF > "$CFG"
+[Login]
+HandleLidSwitch=lock
+HandleLidSwitchExternalPower=lock
+HandleLidSwitchDocked=ignore
+HandleSuspendKey=ignore
+HandleHibernateKey=ignore
+IdleAction=ignore
+EOF
+    systemctl restart systemd-logind || true
+    echo "Set lid/sleep mode to SAFE (lock, avoids Adreno 630 GMU hang)."
+    ;;
+  s2idle)
+    cat << EOF > "$CFG"
+[Login]
+HandleLidSwitch=suspend
+HandleLidSwitchExternalPower=suspend
+HandleLidSwitchDocked=ignore
+HandleSuspendKey=suspend
+HandleHibernateKey=ignore
+IdleAction=ignore
+EOF
+    systemctl unmask sleep.target suspend.target || true
+    systemctl restart systemd-logind || true
+    echo "Set lid/sleep mode to EXPERIMENTAL s2idle. Warning: Adreno 630 GMU may fail on resume."
+    ;;
+  *)
+    echo "Usage: sudo w737-sleep-mode [status|safe|s2idle]"
+    exit 2
+    ;;
+esac
+SLEEPHELPER
+  chmod +x /usr/local/sbin/w737-sleep-mode
+
+  systemctl enable w737-firmware-sync.service w737-firstboot-growfs.service w737-ucm-link.service NetworkManager.service bluetooth.service
+
+  depmod -a "${KVER}"
+  update-initramfs -u -k "${KVER}"
+
+  # Install non-shim GRUB ARM64 onto removable EFI path
+  grub-install --target=arm64-efi --efi-directory=/boot/efi --boot-directory=/boot \
+    --removable --no-nvram --no-uefi-secure-boot
+
+  if [[ ! -f /boot/efi/EFI/BOOT/BOOTAA64.EFI ]]; then
+    echo "ERROR: /boot/efi/EFI/BOOT/BOOTAA64.EFI missing after grub-install" >&2
+    exit 1
+  fi
+
+  cat << EOF > /boot/efi/EFI/BOOT/grub.cfg
+search.fs_uuid ${ROOT_UUID} root
+set prefix=(\$root)/boot/grub
+configfile \$prefix/grub.cfg
+EOF
+
+  if [[ "${INCLUDE_GB2_HW}" == "true" ]]; then
+    NATIVE_DTB="/boot/dtb/w737.dtb"
+    SAFE_DTB="/boot/dtb/w737-safe.dtb"
+  else
+    NATIVE_DTB="/boot/dtb/sdm850-samsung-w737-mainline.dtb"
+    SAFE_DTB="/boot/dtb/sdm850-samsung-w737-mainline.dtb"
+  fi
+
+  cat << EOF > /boot/grub/grub.cfg
+set timeout=5
+set default=0
+
+insmod part_gpt
+insmod ext2
+insmod fat
+insmod fdt
+
+menuentry "Cutefish 1.0 - Galaxy Book2 W737 (Native 2160x1440 AMOLED + Adreno 630)" {
+    search --no-floppy --fs-uuid --set=root ${ROOT_UUID}
+    linux /boot/vmlinuz-${KVER} root=UUID=${ROOT_UUID} rw rootwait clk_ignore_unused pd_ignore_unused module_blacklist=ipa mem_sleep_default=s2idle gb2entry=display gb2native=initrd systemd.mask=gb2-touch-power.service quiet
+    devicetree ${NATIVE_DTB}
+    initrd /boot/initrd.img-${KVER}
+}
+
+menuentry "Cutefish 1.0 - Galaxy Book2 W737 (Safe Display - panel-w737)" {
+    search --no-floppy --fs-uuid --set=root ${ROOT_UUID}
+    linux /boot/vmlinuz-${KVER} root=UUID=${ROOT_UUID} rw rootwait clk_ignore_unused pd_ignore_unused module_blacklist=ipa,ti_sn65dsi86 mem_sleep_default=s2idle gb2entry=display systemd.mask=gb2-touch-power.service
+    devicetree ${SAFE_DTB}
+    initrd /boot/initrd.img-${KVER}
+}
+
+menuentry "Cutefish 1.0 - Mainline Upstream DTB Fallback (1280p simple-framebuffer)" {
+    search --no-floppy --fs-uuid --set=root ${ROOT_UUID}
+    linux /boot/vmlinuz-${KVER} root=UUID=${ROOT_UUID} rw rootwait clk_ignore_unused pd_ignore_unused module_blacklist=ipa efi=noruntime console=tty0
+    devicetree /boot/dtb/sdm850-samsung-w737-mainline.dtb
+    initrd /boot/initrd.img-${KVER}
+}
+
+menuentry "Cutefish 1.0 - Verbose Debug + Capture kmsg to ESP" {
+    search --no-floppy --fs-uuid --set=root ${ROOT_UUID}
+    linux /boot/vmlinuz-${KVER} root=UUID=${ROOT_UUID} rw rootwait clk_ignore_unused pd_ignore_unused module_blacklist=ipa mem_sleep_default=s2idle loglevel=7 ignore_loglevel gb2kmsg console=tty0
+    devicetree ${NATIVE_DTB}
+    initrd /boot/initrd.img-${KVER}
+}
+EOF
+
+  mkdir -p /boot/efi/W737_FIRMWARE
+  cat << "FWREADME" > /boot/efi/W737_FIRMWARE/README.txt
+Copy your SM-W737PZ Qualcomm firmware (.mbn and ipa_fws.elf) into this folder
+by running scripts\copy-w737-firmware.ps1 as Administrator on Windows before booting.
+FWREADME
+
+  rm -f /usr/sbin/policy-rc.d /tmp/patch-gb2-charger.py /tmp/gb2-hw.zip
+  rm -rf /tmp/gb2-hw-unzip
+  apt-get clean
+  rm -rf /var/lib/apt/lists/*
+'
+
+# Zero-fill free space on rootfs for much smaller .img.xz compression
+echo "=== Compacting free blocks for compression ==="
+dd if=/dev/zero of="${ROOT_MNT}/zero.fill" bs=4M status=none || true
+sync
+rm -f "${ROOT_MNT}/zero.fill"
+sync
+
+# Write build summary before unmounting
+KVER_BUILT="$(ls -1 "${ROOT_MNT}/lib/modules" | sort -V | tail -n 1)"
+BOOT_FILE_INFO="$(file "${ROOT_MNT}/boot/efi/EFI/BOOT/BOOTAA64.EFI" || ls -lh "${ROOT_MNT}/boot/efi/EFI/BOOT/BOOTAA64.EFI")"
+
+cleanup
+trap - EXIT
+
+echo "=== Compressing image with xz ==="
+xz -T0 -6 "${IMG}"
+(cd "${OUT_DIR}" && sha256sum "${IMAGE_NAME}.img.xz" > "${IMAGE_NAME}.img.xz.sha256")
+
+cat << EOF > "${OUT_DIR}/build-summary.txt"
+Cutefish W737 ARM64 USB Image Build Summary
+===========================================
+Image file:       ${IMAGE_NAME}.img.xz
+Image size (raw): ${IMAGE_SIZE_GB} GiB
+ESP filesystem:   ${ESP_FS}
+Kernel version:   ${KVER_BUILT}
+gb2-hw included:  ${INCLUDE_GB2_HW}
+Allow lid s2idle: ${ALLOW_LID_S2IDLE}
+EFI_UUID:         ${EFI_UUID}
+ROOT_UUID:        ${ROOT_UUID}
+BOOTAA64.EFI:     ${BOOT_FILE_INFO}
+SHA256:           $(cat "${OUT_DIR}/${IMAGE_NAME}.img.xz.sha256")
+EOF
+
+echo "=== Build complete ==="
+cat "${OUT_DIR}/build-summary.txt"

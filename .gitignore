@@ -1,0 +1,8 @@
+build/
+out/
+*.img
+*.img.xz
+*.sha256
+*.deb
+*.zip
+.DS_Store

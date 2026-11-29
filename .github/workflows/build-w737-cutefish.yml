@@ -1,0 +1,87 @@
+name: Build Cutefish W737 ARM64 USB Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_size_gb:
+        description: 'Raw GPT disk image size in GiB (>= 7 recommended)'
+        required: false
+        default: '8'
+      esp_fs:
+        description: 'EFI System Partition filesystem (fat16 is most compatible with PAHF BIOS)'
+        required: false
+        type: choice
+        default: 'fat16'
+        options:
+          - fat16
+          - fat32
+      include_gb2_hw:
+        description: 'Include gb2-hw_1.1.9+valadis6 DKMS + Hyoko-Mos charger patch (2160x1440 AMOLED, Adreno 630, battery/charging)'
+        required: false
+        type: boolean
+        default: true
+      allow_lid_s2idle:
+        description: 'Experimental: suspend (s2idle) on lid close instead of lock (WARNING: sleep may hang Adreno 630 GMU on resume)'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    name: Build Debian 13 + Cutefish 1.0 ARM64 USB Image
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache || true
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build disk image inside Debian Trixie ARM64 container
+        env:
+          IMAGE_SIZE_GB: ${{ inputs.image_size_gb }}
+          ESP_FS: ${{ inputs.esp_fs }}
+          INCLUDE_GB2_HW: ${{ inputs.include_gb2_hw }}
+          ALLOW_LID_S2IDLE: ${{ inputs.allow_lid_s2idle }}
+        run: |
+          mkdir -p out
+          docker run --rm --privileged \
+            -v /dev:/dev \
+            -v "$PWD:/work" \
+            -w /work \
+            -e IMAGE_SIZE_GB \
+            -e ESP_FS \
+            -e INCLUDE_GB2_HW \
+            -e ALLOW_LID_S2IDLE \
+            debian:trixie \
+            bash -euxo pipefail -c '
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                ca-certificates curl gnupg debootstrap gdisk dosfstools e2fsprogs \
+                parted util-linux kpartx xz-utils udev
+              chmod +x /work/scripts/build-image.sh
+              /work/scripts/build-image.sh
+            '
+          sudo chown -R "$(id -u):$(id -g)" out
+
+      - name: Verify generated artifacts
+        run: |
+          ls -lh out/
+          (cd out && sha256sum -c cutefish-w737-arm64-usb.img.xz.sha256)
+          cat out/build-summary.txt
+
+      - name: Upload image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cutefish-w737-arm64-usb-${{ github.run_number }}
+          path: |
+            out/cutefish-w737-arm64-usb.img.xz
+            out/cutefish-w737-arm64-usb.img.xz.sha256
+            out/build-summary.txt
+            scripts/copy-w737-firmware.ps1
+          if-no-files-found: error
+          retention-days: 14
