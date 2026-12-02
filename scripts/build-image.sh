@@ -604,19 +604,21 @@ ESPSYNC
   update-initramfs -u -k "${KVER}"
 
   # Verify critical USB boot / PHY / regulator / HID modules exist in initrd.img
-  INITRD_LIST="$(lsinitramfs "/boot/initrd.img-${KVER}")"
+  lsinitramfs "/boot/initrd.img-${KVER}" > /tmp/initrd-list.txt
   echo "=== Critical USB boot modules inside initrd.img-${KVER} ==="
-  echo "${INITRD_LIST}" | grep -E "qusb2|qmp[-_]combo|qmp[-_]usb|dwc3|xhci|usb[-_]storage|usbhid|gb2_usbc|rpmh" || true
+  grep -E "qusb2|qmp[-_]combo|qmp[-_]usb|dwc3|xhci|usb[-_]storage|usbhid|gb2_usbc|rpmh" /tmp/initrd-list.txt || true
   REQUIRED_INITRD_REGEXES="phy[-_]qcom[-_]qusb2 phy[-_]qcom[-_]qmp[-_]combo phy[-_]qcom[-_]qmp[-_]usb dwc3[-_]qcom xhci[-_]plat[-_]hcd usb[-_]storage usbhid qcom[-_]rpmh[-_]regulator"
   if [[ "${INCLUDE_GB2_HW}" == "true" ]]; then
     REQUIRED_INITRD_REGEXES="${REQUIRED_INITRD_REGEXES} gb2_usbc"
   fi
   for pat in ${REQUIRED_INITRD_REGEXES}; do
-    if ! echo "${INITRD_LIST}" | grep -Eq "${pat}\.ko"; then
+    if ! grep -Eq "${pat}\.ko" /tmp/initrd-list.txt; then
       echo "ERROR: Required initramfs module matching ${pat} missing from initrd.img-${KVER}" >&2
+      rm -f /tmp/initrd-list.txt
       exit 1
     fi
   done
+  rm -f /tmp/initrd-list.txt
 
   # Stage kernel (PE-patched for P02AHF.005), initrd, and DTBs directly on FAT32 ESP
   mkdir -p /boot/efi/w737-boot /boot/efi/EFI/BOOT /boot/grub
