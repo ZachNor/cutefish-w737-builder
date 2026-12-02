@@ -292,7 +292,7 @@ S2IDLE
 
   # Ensure initramfs includes all Qualcomm SDM850 USB/PHY/DWC3/regulator/HID/USB-C modules
   # required to mount external USB rootfs and use the Pogo keyboard from initramfs.
-  W737_USB_MODULES="qcom_rpmh_regulator qcom_spmi_pmic qcom_spmi_regulator fixed reset_qcom_pdc qcom_gpi i2c_qcom_geni phy_qcom_qusb2 phy_qcom_qmp_combo phy_qcom_qmp_usb phy_qcom_qmp_ufs dwc3 dwc3_qcom xhci_hcd xhci_plat_hcd typec gb2_usbc usb_storage uas usbhid hid_generic hid_multitouch i2c_hid_of ext4 vfat nls_cp437 nls_ascii qcom_pd_mapper ufs_qcom panel_simple ti_sn65dsi86"
+  W737_USB_MODULES="nvmem_qfprom qcom_rpmh_regulator qcom_spmi_pmic qcom_spmi_regulator qcom_usb_vbus_regulator fixed reset_qcom_pdc qcom_gpi i2c_qcom_geni phy_qcom_qusb2 phy_qcom_qmp_combo phy_qcom_qmp_usb phy_qcom_qmp_ufs dwc3 dwc3_qcom xhci_hcd xhci_plat_hcd onboard_usb_dev usb3503 typec gb2_usbc sd_mod usb_storage uas usbhid hid_generic hid_samsung hid_multitouch i2c_hid_of ext4 vfat nls_cp437 nls_ascii qcom_pd_mapper ufs_qcom panel_simple ti_sn65dsi86"
 
   mkdir -p /etc/initramfs-tools/hooks
   cat << "USBHOOK" > /etc/initramfs-tools/hooks/w737-usb-boot
@@ -305,7 +305,7 @@ esac
 
 . /usr/share/initramfs-tools/hook-functions
 
-for m in qcom_rpmh_regulator qcom_spmi_pmic qcom_spmi_regulator fixed reset_qcom_pdc qcom_gpi i2c_qcom_geni phy_qcom_qusb2 phy_qcom_qmp_combo phy_qcom_qmp_usb phy_qcom_qmp_ufs dwc3 dwc3_qcom xhci_hcd xhci_plat_hcd typec gb2_usbc usb_storage uas usbhid hid_generic hid_multitouch i2c_hid_of ext4 vfat nls_cp437 nls_ascii qcom_pd_mapper ufs_qcom panel_simple ti_sn65dsi86; do
+for m in nvmem_qfprom qcom_rpmh_regulator qcom_spmi_pmic qcom_spmi_regulator qcom_usb_vbus_regulator fixed reset_qcom_pdc qcom_gpi i2c_qcom_geni phy_qcom_qusb2 phy_qcom_qmp_combo phy_qcom_qmp_usb phy_qcom_qmp_ufs dwc3 dwc3_qcom xhci_hcd xhci_plat_hcd onboard_usb_dev usb3503 typec gb2_usbc sd_mod usb_storage uas usbhid hid_generic hid_samsung hid_multitouch i2c_hid_of ext4 vfat nls_cp437 nls_ascii qcom_pd_mapper ufs_qcom panel_simple ti_sn65dsi86; do
   manual_add_modules "$m" || true
 done
 USBHOOK
@@ -606,8 +606,8 @@ ESPSYNC
   # Verify critical USB boot / PHY / regulator / HID modules exist in initrd.img
   lsinitramfs "/boot/initrd.img-${KVER}" > /tmp/initrd-list.txt
   echo "=== Critical USB boot modules inside initrd.img-${KVER} ==="
-  grep -E "qusb2|qmp[-_]combo|qmp[-_]usb|dwc3|xhci|usb[-_]storage|usbhid|gb2_usbc|rpmh" /tmp/initrd-list.txt || true
-  REQUIRED_INITRD_REGEXES="phy[-_]qcom[-_]qusb2 phy[-_]qcom[-_]qmp[-_]combo phy[-_]qcom[-_]qmp[-_]usb dwc3[-_]qcom xhci[-_]plat[-_]hcd usb[-_]storage usbhid qcom[-_]rpmh[-_]regulator"
+  grep -E "qfprom|qusb2|qmp[-_]combo|qmp[-_]usb|dwc3|xhci|usb[-_]storage|sd_mod|usbhid|hid[-_]samsung|onboard_usb_dev|gb2_usbc|rpmh" /tmp/initrd-list.txt || true
+  REQUIRED_INITRD_REGEXES="nvmem[-_]qfprom phy[-_]qcom[-_]qusb2 phy[-_]qcom[-_]qmp[-_]combo phy[-_]qcom[-_]qmp[-_]usb dwc3[-_]qcom xhci[-_]plat[-_]hcd sd_mod usb[-_]storage usbhid qcom[-_]rpmh[-_]regulator"
   if [[ "${INCLUDE_GB2_HW}" == "true" ]]; then
     REQUIRED_INITRD_REGEXES="${REQUIRED_INITRD_REGEXES} gb2_usbc"
   fi
