@@ -29,6 +29,7 @@ ALLOW_LID_S2IDLE="${ALLOW_LID_S2IDLE:-false}"
 
 GB2_HW_URL="${GB2_HW_URL:-https://github.com/user-attachments/files/35511631/gb2-hw_1.1.9%2Bvaladis6_arm64.zip}"
 GB2_HW_SHA256="${GB2_HW_SHA256:-63eaec29192d5880446e2741a838dd3885d7bf959e1b6c89126e9d69fc425b66}"
+GALAXYBOOK2_LINUX_SHA="${GALAXYBOOK2_LINUX_SHA:-9e2d524b402c71e507c53a270487f8328f6fdbf9}"
 CUTEFISH_FPR="5F527F0CB9764BA0AF99BAE5F4A430BC9E1091A7"
 
 if [[ "${IMAGE_SIZE_MB}" -lt 6144 ]]; then
@@ -163,6 +164,7 @@ echo "=== Installing Cutefish 1.0, Debian kernel, and W737 hardware stack in chr
 chroot "${ROOT_MNT}" /usr/bin/env \
   INCLUDE_GB2_HW="${INCLUDE_GB2_HW}" \
   ALLOW_LID_S2IDLE="${ALLOW_LID_S2IDLE}" \
+  GALAXYBOOK2_LINUX_SHA="${GALAXYBOOK2_LINUX_SHA}" \
   ROOT_UUID="${ROOT_UUID}" \
   /bin/bash -euxo pipefail -c '
   export DEBIAN_FRONTEND=noninteractive
@@ -170,10 +172,13 @@ chroot "${ROOT_MNT}" /usr/bin/env \
   apt-get install -y --no-install-recommends \
     linux-image-arm64 linux-headers-arm64 linux-source-6.12 \
     dkms build-essential bc bison flex libssl-dev libelf-dev python3 xz-utils unzip \
-    grub-efi-arm64-bin grub2-common efibootmgr dosfstools \
+    grub-efi-arm64-bin grub2-common efibootmgr dosfstools gdisk device-tree-compiler lz4 file \
     firmware-qcom-soc firmware-atheros firmware-linux-nonfree bluez-firmware \
-    cutefish-desktop xwayland network-manager wpasupplicant bluez \
-    pipewire-audio alsa-ucm-conf wireplumber \
+    cutefish-desktop xwayland xdg-user-dirs mesa-vulkan-drivers mesa-va-drivers \
+    qt6-wayland qt6-svg-plugins qtwayland5 librsvg2-common at-spi2-core \
+    fonts-inter fonts-noto-core fonts-noto-color-emoji \
+    network-manager wpasupplicant bluez ntfs-3g exfatprogs \
+    pipewire-audio alsa-ucm-conf wireplumber pipewire-libcamera \
     systemd-zram-generator cloud-guest-utils e2fsprogs parted \
     sudo locales usbutils pciutils i2c-tools mesa-utils vulkan-tools libinput-tools \
     brightnessctl curl ca-certificates nano htop
@@ -243,12 +248,21 @@ os.execv(real, [real] + filtered)
 SYSWRAP
     chmod +x /usr/bin/systemctl
 
-    apt-get install -y "${GB2_DEB}"
+    apt-get install -y --no-install-recommends "${GB2_DEB}"
     restore_systemctl
     trap - EXIT
 
-    # Apply Hyoko-Mos Nov 27, 2026 charger fallback patch for SM-W737 SDI gauge (0/0 request)
-    python3 /tmp/patch-gb2-charger.py /usr/src/gb2-power-1.0/charger/gb2-charger.c
+    # Never keep GNOME/GDM3 around; Cutefish 1.0 uses cutefish-dm.service exclusively
+    apt-get purge -y gdm3 gnome-shell libpam-fprintd || true
+    apt-get autoremove -y --purge || true
+
+    # Apply updated USB-C (no boot-drive disconnect) and charger fallback sources
+    RAW_BASE="https://raw.githubusercontent.com/Valadis2701/GalaxyBook2-Linux/${GALAXYBOOK2_LINUX_SHA}"
+    curl -fsSL --retry 3 "${RAW_BASE}/dkms/gb2-power-1.0/usbc/gb2_usbc.c" -o /usr/src/gb2-power-1.0/usbc/gb2_usbc.c
+    curl -fsSL --retry 3 "${RAW_BASE}/dkms/gb2-power-1.0/charger/gb2-charger.c" -o /usr/src/gb2-power-1.0/charger/gb2-charger.c
+    if ! grep -q "req_mv == 0 && req_ma == 0" /usr/src/gb2-power-1.0/charger/gb2-charger.c; then
+      python3 /tmp/patch-gb2-charger.py /usr/src/gb2-power-1.0/charger/gb2-charger.c
+    fi
     dkms remove -m gb2-power -v 1.0 --all || true
     dkms add -m gb2-power -v 1.0
     dkms install -m gb2-power -v 1.0 -k "${KVER}" --force
@@ -273,7 +287,55 @@ SYSWRAP
       cp -f "${TI_MOD}" /var/lib/gb2-hw/ti-sn65dsi86.ko
     fi
 
-    cp -f /usr/lib/gb2-hw/dtbs/w737.dtb /boot/dtb/w737.dtb
+    # Build dual-port USB-C DTB with regulator-boot-on so boot USB/hub never drops power
+    cat << "VBUSINJ" > /tmp/inject-vbus-boot-on.py
+#!/usr/bin/env python3
+"""Ensure VBUS fixed regulators keep boot power on during probe."""
+import sys
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        sys.stderr.write("Usage: inject-vbus-boot-on.py <dts-path>\n")
+        return 2
+    path = sys.argv[1]
+    with open(path, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    changed = 0
+    for reg_name in ("vbus_port0", "vbus_port1"):
+        needle = f"regulator-name = \"{reg_name}\";"
+        if needle not in text:
+            continue
+        idx = text.index(needle)
+        block_start = text.rfind("{", 0, idx)
+        block_end = text.find("};", idx)
+        if block_start < 0 or block_end < 0:
+            raise RuntimeError(f"Malformed regulator block for {reg_name} in {path}")
+        block = text[block_start:block_end]
+        if "regulator-boot-on" not in block:
+            text = text[:idx + len(needle)] + "\n\t\tregulator-boot-on;" + text[idx + len(needle):]
+            changed += 1
+    if changed < 1:
+        raise RuntimeError(f"No vbus_port regulator updated in {path}")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    print(f"inject-vbus-boot-on: updated {changed} regulator(s) in {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+VBUSINJ
+
+    curl -fsSL --retry 3 "${RAW_BASE}/kernel/dts/trial-usbc.dts" -o /tmp/trial-usbc.dts
+    python3 /tmp/inject-vbus-boot-on.py /tmp/trial-usbc.dts
+    dtc -q -I dts -O dtb -o /boot/dtb/w737.dtb /tmp/trial-usbc.dts
+
+    dtc -q -I dtb -O dts -o /tmp/w737-stock119.dts /usr/lib/gb2-hw/dtbs/w737.dtb
+    python3 /tmp/inject-vbus-boot-on.py /tmp/w737-stock119.dts
+    dtc -q -I dts -O dtb -o /boot/dtb/w737-stock119.dtb /tmp/w737-stock119.dts
+
+    rm -f /tmp/trial-usbc.dts /tmp/w737-stock119.dts /tmp/inject-vbus-boot-on.py
     cp -f /usr/lib/gb2-hw/dtbs/w737-safe.dtb /boot/dtb/w737-safe.dtb
 
     if [[ "${ALLOW_LID_S2IDLE}" == "true" ]]; then
@@ -331,80 +393,251 @@ vm.vfs_cache_pressure = 50
 vm.page-cluster = 0
 SYSCTL
 
-  # First-boot firmware sync script (imports 11 blobs from EFI:\W737_FIRMWARE)
+  # Use fast LZ4 initramfs compression to avoid 15-minute zstd stalls on slow USB flash
+  mkdir -p /etc/initramfs-tools/conf.d
+  cat << "LZ4CONF" > /etc/initramfs-tools/conf.d/w737-lz4.conf
+COMPRESS=lz4
+LZ4CONF
+
+  # First-boot firmware sync script (imports from EFI:\W737_FIRMWARE or read-only Windows DriverStore)
   cat << "FWSYNC" > /usr/local/sbin/w737-firmware-sync
-#!/bin/sh
-set -eu
+#!/usr/bin/env python3
+"""Sync SM-W737 Qualcomm firmware blobs from ESP or read-only Windows DriverStore."""
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
 
-SRC="/boot/efi/W737_FIRMWARE"
-STAMP="/var/lib/w737-fw.sha256"
-FW_W737="/lib/firmware/qcom/sdm850/samsung/w737"
-FW_ATH="/lib/firmware/ath10k/WCN3990/hw1.0"
-FW_SDM845="/lib/firmware/qcom/sdm845"
+REQ_FILES = (
+    "qcadsp850.mbn",
+    "qccdsp850.mbn",
+    "qcdsp1v2850.mbn",
+    "qcdsp2850.mbn",
+    "qcdsp2850_nm.mbn",
+    "qcslpi850.mbn",
+    "qcvss850.mbn",
+    "qcwdsp850.mbn",
+    "wlanmdsp.mbn",
+    "ipa_fws.elf",
+    "qcdxkmsuc850.mbn",
+)
+SRC_DIR = "/boot/efi/W737_FIRMWARE"
+WIN_MNT = "/run/w737-win-ro"
+DONE_STAMP = "/var/lib/w737-fw.done"
+HASH_STAMP = "/var/lib/w737-fw.sha256"
+JUST_SYNCED_FLAG = "/run/w737-fw-just-synced"
+FW_W737 = "/lib/firmware/qcom/sdm850/samsung/w737"
+FW_ATH = "/lib/firmware/ath10k/WCN3990/hw1.0"
+FW_SDM845 = "/lib/firmware/qcom/sdm845"
 
-[ -d "$SRC" ] || exit 0
-FILES="$(find "$SRC" -maxdepth 1 -type f \( -name "*.mbn" -o -name "*.elf" \) | sort)"
-[ -n "$FILES" ] || exit 0
 
-CUR_HASH="$(printf "%s\n" "$FILES" | xargs sha256sum | sha256sum | awk "{print \$1}")"
-if [ -f "$STAMP" ] && [ "$(cat "$STAMP" 2>/dev/null)" = "$CUR_HASH" ]; then
-  exit 0
-fi
+def nonempty(path: str) -> bool:
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) > 0
+    except OSError:
+        return False
 
-mkdir -p "$FW_W737" "$FW_ATH" "$FW_SDM845"
 
-for f in qcadsp850.mbn qccdsp850.mbn qcdsp1v2850.mbn qcdsp2850.mbn \
-         qcdsp2850_nm.mbn qcslpi850.mbn qcvss850.mbn qcwdsp850.mbn \
-         wlanmdsp.mbn ipa_fws.elf; do
-  if [ -f "$SRC/$f" ]; then
-    install -m 0644 "$SRC/$f" "$FW_W737/$f"
-  fi
-done
+def all_present(directory: str) -> bool:
+    return all(nonempty(os.path.join(directory, name)) for name in REQ_FILES)
 
-if [ -f "$SRC/wlanmdsp.mbn" ]; then
-  install -m 0644 "$SRC/wlanmdsp.mbn" "$FW_ATH/wlanmdsp.mbn"
-fi
 
-if [ -f "$SRC/qcdxkmsuc850.mbn" ]; then
-  install -m 0644 "$SRC/qcdxkmsuc850.mbn" "$FW_SDM845/a630_zap.mbn"
-  install -m 0644 "$SRC/qcdxkmsuc850.mbn" "$FW_W737/qcdxkmsuc850.mbn"
-fi
+def all_installed() -> bool:
+    if not nonempty(DONE_STAMP):
+        return False
+    if not nonempty(os.path.join(FW_SDM845, "a630_zap.mbn")):
+        return False
+    if not nonempty(os.path.join(FW_ATH, "wlanmdsp.mbn")):
+        return False
+    return all(nonempty(os.path.join(FW_W737, name)) for name in REQ_FILES)
 
-if command -v gb2-firmware >/dev/null 2>&1; then
-  gb2-firmware check || true
-fi
 
-update-initramfs -u -k all
-if [ -x /etc/initramfs/post-update.d/99-w737-esp-sync ]; then
-  /etc/initramfs/post-update.d/99-w737-esp-sync || true
-fi
-echo "$CUR_HASH" > "$STAMP"
-sync
+def find_ci_path(base: str, parts: list[str]) -> str | None:
+    cur = base
+    for part in parts:
+        target = part.lower()
+        try:
+            entries = os.listdir(cur)
+        except OSError:
+            return None
+        match = next((e for e in entries if e.lower() == target), None)
+        if match is None:
+            return None
+        cur = os.path.join(cur, match)
+    return cur if os.path.isdir(cur) else None
 
-echo "w737-firmware-sync: firmware installed and initramfs updated; rebooting once."
-systemctl --no-block reboot || true
+
+def ntfs_candidates() -> list[str]:
+    devs: list[str] = []
+    seen: set[str] = set()
+    p1 = subprocess.run(["blkid", "-t", "TYPE=ntfs", "-o", "device"], capture_output=True, text=True, check=False)
+    for line in p1.stdout.splitlines():
+        d = line.strip()
+        if d and d not in seen:
+            seen.add(d)
+            devs.append(d)
+    p2 = subprocess.run(["lsblk", "-nrpo", "NAME,FSTYPE"], capture_output=True, text=True, check=False)
+    for line in p2.stdout.splitlines():
+        cols = line.split()
+        if len(cols) >= 2 and cols[1].lower() == "ntfs" and cols[0] not in seen:
+            seen.add(cols[0])
+            devs.append(cols[0])
+    return devs
+
+
+def mount_ntfs_ro(dev: str) -> bool:
+    os.makedirs(WIN_MNT, exist_ok=True)
+    attempts = (
+        ["mount", "-t", "ntfs3", "-o", "ro,norecover", dev, WIN_MNT],
+        ["mount", "-t", "ntfs3", "-o", "ro", dev, WIN_MNT],
+        ["ntfs-3g", "-o", "ro", dev, WIN_MNT],
+    )
+    for cmd in attempts:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode == 0:
+            return True
+    return False
+
+
+def extract_from_windows_ro() -> None:
+    subprocess.run(["modprobe", "ntfs3"], check=False)
+    req_map = {name.lower(): name for name in REQ_FILES}
+    os.makedirs(SRC_DIR, exist_ok=True)
+
+    for dev in ntfs_candidates():
+        if all_present(SRC_DIR):
+            break
+        if not mount_ntfs_ro(dev):
+            continue
+        try:
+            repo_dir = find_ci_path(WIN_MNT, ["Windows", "System32", "DriverStore", "FileRepository"])
+            if not repo_dir:
+                continue
+            print(f"[W737 First Boot] Scanning read-only Windows DriverStore on {dev}...")
+            best: dict[str, tuple[tuple[int, float], str]] = {}
+            for root, _dirs, files in os.walk(repo_dir):
+                for fname in files:
+                    canonical = req_map.get(fname.lower())
+                    if not canonical:
+                        continue
+                    full_path = os.path.join(root, fname)
+                    if not nonempty(full_path):
+                        continue
+                    low_root = root.lower()
+                    pref = 1 if ("850" in low_root or "w737" in low_root or "7180" in low_root) else 0
+                    try:
+                        mtime = os.path.getmtime(full_path)
+                    except OSError:
+                        mtime = 0.0
+                    score = (pref, mtime)
+                    if canonical not in best or score > best[canonical][0]:
+                        best[canonical] = (score, full_path)
+
+            copied = 0
+            for canonical, (_score, src_path) in best.items():
+                dst_path = os.path.join(SRC_DIR, canonical)
+                if not nonempty(dst_path):
+                    shutil.copyfile(src_path, dst_path)
+                    os.chmod(dst_path, 0o644)
+                    copied += 1
+            print(f"[W737 First Boot] Extracted {copied} firmware file(s) from {dev} (read-only).")
+        finally:
+            subprocess.run(["umount", WIN_MNT], check=False)
+
+
+def main() -> int:
+    if all_installed():
+        return 0
+
+    if not all_present(SRC_DIR):
+        extract_from_windows_ro()
+
+    missing = [name for name in REQ_FILES if not nonempty(os.path.join(SRC_DIR, name))]
+    if missing:
+        sep = ", "
+        print(
+            f"[W737] Missing {len(missing)} firmware blob(s): {sep.join(missing)}. "
+            "Place them in EFI:\\W737_FIRMWARE or boot with Windows NTFS accessible.",
+            file=sys.stderr,
+        )
+        return 0
+
+    os.makedirs(FW_W737, exist_ok=True)
+    os.makedirs(FW_ATH, exist_ok=True)
+    os.makedirs(FW_SDM845, exist_ok=True)
+
+    h = hashlib.sha256()
+    for name in REQ_FILES:
+        src_path = os.path.join(SRC_DIR, name)
+        dst_path = os.path.join(FW_W737, name)
+        shutil.copyfile(src_path, dst_path)
+        os.chmod(dst_path, 0o644)
+        with open(src_path, "rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+
+    ath_dst = os.path.join(FW_ATH, "wlanmdsp.mbn")
+    shutil.copyfile(os.path.join(SRC_DIR, "wlanmdsp.mbn"), ath_dst)
+    os.chmod(ath_dst, 0o644)
+
+    gpu_dst = os.path.join(FW_SDM845, "a630_zap.mbn")
+    shutil.copyfile(os.path.join(SRC_DIR, "qcdxkmsuc850.mbn"), gpu_dst)
+    os.chmod(gpu_dst, 0o644)
+
+    if shutil.which("gb2-firmware"):
+        subprocess.run(["gb2-firmware", "check"], check=False)
+
+    print("[W737 First Boot] Updating initramfs with Qualcomm firmware (LZ4)...")
+    subprocess.run(["update-initramfs", "-u", "-k", "all"], check=True)
+    if os.access("/etc/initramfs/post-update.d/99-w737-esp-sync", os.X_OK):
+        subprocess.run(["/etc/initramfs/post-update.d/99-w737-esp-sync"], check=False)
+
+    digest = h.hexdigest()
+    with open(HASH_STAMP, "w", encoding="utf-8") as fh:
+        fh.write(digest + "\n")
+    with open(DONE_STAMP, "w", encoding="utf-8") as fh:
+        fh.write(digest + "\n")
+    with open(JUST_SYNCED_FLAG, "w", encoding="utf-8") as fh:
+        fh.write("1\n")
+    os.sync()
+
+    print("[W737 First Boot] Firmware synced! Rebooting once to enable Adreno 630 GPU + Cutefish 1.0...")
+    subprocess.run(["systemctl", "--no-block", "reboot"], check=False)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 FWSYNC
   chmod +x /usr/local/sbin/w737-firmware-sync
 
   cat << "FWSVC" > /etc/systemd/system/w737-firmware-sync.service
 [Unit]
-Description=Sync W737 Qualcomm firmware from EFI partition on first boot
+Description=Sync W737 Qualcomm firmware from ESP or read-only Windows DriverStore on first boot
 After=local-fs.target boot-efi.mount
+Before=display-manager.service cutefish-dm.service systemd-user-sessions.service
 RequiresMountsFor=/boot/efi
 
 [Service]
 Type=oneshot
+StandardOutput=journal+console
+StandardError=journal+console
 ExecStart=/usr/local/sbin/w737-firmware-sync
 
 [Install]
 WantedBy=multi-user.target
 FWSVC
 
-  # First-boot rootfs expand script
+  # Boot #2 background rootfs expand script (avoids Boot #1 USB write contention)
   cat << "GROW" > /usr/local/sbin/w737-firstboot-growfs
 #!/bin/sh
 set -eu
 
+[ -f /run/w737-fw-just-synced ] && exit 0
 DONE="/var/lib/w737-growfs.done"
 [ -f "$DONE" ] && exit 0
 
@@ -415,6 +648,7 @@ PKNAME="$(lsblk -no pkname "$ROOT_SRC" | head -n 1)"
 PARTNUM="$(cat "$PART_SYS/partition" 2>/dev/null || true)"
 
 if [ -n "$PKNAME" ] && [ -n "$PARTNUM" ]; then
+  sgdisk -e "/dev/$PKNAME" || true
   growpart "/dev/$PKNAME" "$PARTNUM" || true
   resize2fs "$ROOT_SRC" || true
 fi
@@ -426,11 +660,14 @@ GROW
 
   cat << "GROWSVC" > /etc/systemd/system/w737-firstboot-growfs.service
 [Unit]
-Description=Expand root partition and ext4 filesystem on first boot
-After=local-fs.target
+Description=Expand root partition and ext4 filesystem in background
+After=multi-user.target w737-firmware-sync.service
+ConditionPathExists=!/var/lib/w737-growfs.done
 
 [Service]
-Type=oneshot
+Type=simple
+Nice=19
+IOSchedulingClass=idle
 ExecStart=/usr/local/sbin/w737-firstboot-growfs
 
 [Install]
@@ -529,7 +766,15 @@ esac
 SLEEPHELPER
   chmod +x /usr/local/sbin/w737-sleep-mode
 
-  systemctl enable w737-firmware-sync.service w737-firstboot-growfs.service w737-ucm-link.service NetworkManager.service bluetooth.service
+  if [[ ! -e /lib/systemd/system/cutefish-dm.service && ! -e /usr/lib/systemd/system/cutefish-dm.service ]]; then
+    echo "ERROR: cutefish-dm.service unit not found!" >&2
+    exit 1
+  fi
+  systemctl enable cutefish-dm.service w737-firmware-sync.service w737-firstboot-growfs.service w737-ucm-link.service NetworkManager.service bluetooth.service
+  systemctl disable NetworkManager-wait-online.service || true
+  if [[ -e /usr/lib/systemd/system/networking.service || -e /lib/systemd/system/networking.service ]]; then
+    systemctl disable networking.service || true
+  fi
 
   # Helper to strip NX_COMPAT + PE Security Directory from staged ESP vmlinuz
   # so Samsung Galaxy Book2 P02AHF.005 UEFI does not hard-power-off on LoadImage/StartImage.
@@ -629,13 +874,17 @@ ESPSYNC
 
   if [[ "${INCLUDE_GB2_HW}" == "true" ]]; then
     cp -f /boot/dtb/w737.dtb /boot/efi/w737-boot/w737.dtb
+    cp -f /boot/dtb/w737-stock119.dtb /boot/efi/w737-boot/w737-stock119.dtb
     cp -f /boot/dtb/w737-safe.dtb /boot/efi/w737-boot/w737-safe.dtb
     NATIVE_DTB_ESP="/w737-boot/w737.dtb"
+    STOCK119_DTB_ESP="/w737-boot/w737-stock119.dtb"
     SAFE_DTB_ESP="/w737-boot/w737-safe.dtb"
   else
     cp -f /boot/dtb/sdm850-samsung-w737-mainline.dtb /boot/efi/w737-boot/w737.dtb
+    cp -f /boot/dtb/sdm850-samsung-w737-mainline.dtb /boot/efi/w737-boot/w737-stock119.dtb
     cp -f /boot/dtb/sdm850-samsung-w737-mainline.dtb /boot/efi/w737-boot/w737-safe.dtb
     NATIVE_DTB_ESP="/w737-boot/sdm850-samsung-w737-mainline.dtb"
+    STOCK119_DTB_ESP="/w737-boot/sdm850-samsung-w737-mainline.dtb"
     SAFE_DTB_ESP="/w737-boot/sdm850-samsung-w737-mainline.dtb"
   fi
 
@@ -655,7 +904,7 @@ for %i in 0 1 2 3 4 5 6 7
     fs%i:
     echo "Launching Cutefish W737 kernel directly via UEFI Shell..."
     stall 2000000
-    \w737-boot\vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime dtb=${NATIVE_DTB_WIN} initrd=\w737-boot\initrd.img clk_ignore_unused pd_ignore_unused module_blacklist=ipa,qcrypto mem_sleep_default=s2idle gb2entry=display gb2native=initrd systemd.mask=gb2-touch-power.service console=tty0
+    \w737-boot\vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime dtb=${NATIVE_DTB_WIN} initrd=\w737-boot\initrd.img clk_ignore_unused pd_ignore_unused module_blacklist=ipa,qcrypto mem_sleep_default=s2idle gb2entry=display systemd.mask=gb2-touch-power.service console=tty0
     echo "Kernel exited with lasterror = %lasterror%"
     goto END
   endif
@@ -717,30 +966,36 @@ insmod search_fs_file
 
 terminal_output console
 set pager=1
-set timeout=15
+set timeout=8
 set default=0
 
 search --no-floppy --file --set=root /w737-boot/vmlinuz
 
-menuentry "Cutefish 1.0 - Galaxy Book2 W737 (Native 2160x1440 AMOLED + Adreno 630)" {
-    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime clk_ignore_unused pd_ignore_unused module_blacklist=ipa,qcrypto mem_sleep_default=s2idle gb2entry=display gb2native=initrd systemd.mask=gb2-touch-power.service quiet
+menuentry "1. Cutefish 1.0 - Galaxy Book2 W737 (Dual USB-C + 2160x1440 AMOLED + Adreno 630)" {
+    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime clk_ignore_unused pd_ignore_unused module_blacklist=ipa,qcrypto mem_sleep_default=s2idle gb2entry=display systemd.mask=gb2-touch-power.service console=tty0
     initrd /w737-boot/initrd.img
     devicetree ${NATIVE_DTB_ESP}
 }
 
-menuentry "Cutefish 1.0 - Galaxy Book2 W737 (Safe Display - panel-w737)" {
-    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime clk_ignore_unused pd_ignore_unused module_blacklist=ipa,qcrypto,ti_sn65dsi86 mem_sleep_default=s2idle gb2entry=display systemd.mask=gb2-touch-power.service
+menuentry "2. Cutefish 1.0 - Stock 1.1.9 DTB Fallback (Upper USB-C + VBUS boot-on)" {
+    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime clk_ignore_unused pd_ignore_unused module_blacklist=ipa,qcrypto mem_sleep_default=s2idle gb2entry=display systemd.mask=gb2-touch-power.service console=tty0
+    initrd /w737-boot/initrd.img
+    devicetree ${STOCK119_DTB_ESP}
+}
+
+menuentry "3. Cutefish 1.0 - Safe Display (panel-w737)" {
+    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime clk_ignore_unused pd_ignore_unused module_blacklist=ipa,qcrypto,ti_sn65dsi86 mem_sleep_default=s2idle gb2entry=display systemd.mask=gb2-touch-power.service console=tty0
     initrd /w737-boot/initrd.img
     devicetree ${SAFE_DTB_ESP}
 }
 
-menuentry "Cutefish 1.0 - Mainline Upstream DTB Fallback (1280p simple-framebuffer)" {
+menuentry "4. Cutefish 1.0 - Mainline Upstream DTB Fallback (1280p)" {
     linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime clk_ignore_unused pd_ignore_unused module_blacklist=ipa,qcrypto console=tty0
     initrd /w737-boot/initrd.img
     devicetree /w737-boot/sdm850-samsung-w737-mainline.dtb
 }
 
-menuentry "Cutefish 1.0 - Verbose Debug + Capture kmsg to ESP" {
+menuentry "5. Cutefish 1.0 - Verbose Debug + Capture kmsg to ESP" {
     linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime clk_ignore_unused pd_ignore_unused module_blacklist=ipa,qcrypto mem_sleep_default=s2idle loglevel=7 ignore_loglevel gb2kmsg console=tty0
     initrd /w737-boot/initrd.img
     devicetree ${NATIVE_DTB_ESP}
@@ -750,7 +1005,7 @@ EOF
   if [[ "${HAS_SHELL}" == "true" ]]; then
     cat << "SHELLENTRY" >> /boot/efi/EFI/BOOT/grub.cfg
 
-menuentry "Cutefish 1.0 - Direct UEFI Shell Fallback (NO GRUB linux loader)" {
+menuentry "6. Cutefish 1.0 - Direct UEFI Shell Fallback" {
     chainloader /EFI/BOOT/shellaa64.efi
 }
 SHELLENTRY
@@ -760,14 +1015,20 @@ SHELLENTRY
 
   mkdir -p /boot/efi/W737_FIRMWARE
   cat << "FWREADME" > /boot/efi/W737_FIRMWARE/README.txt
-Copy your SM-W737PZ Qualcomm firmware (.mbn and ipa_fws.elf) into this folder
-by running scripts\copy-w737-firmware.ps1 as Administrator on Windows before booting.
+On first boot on your Galaxy Book2 (SM-W737), w737-firmware-sync automatically
+extracts the 11 Qualcomm firmware blobs read-only from your internal Windows
+DriverStore into this folder and /lib/firmware.
+You may also populate this folder manually via scripts\copy-w737-firmware.ps1.
 FWREADME
 
   rm -f /usr/sbin/policy-rc.d /tmp/patch-gb2-charger.py /tmp/gb2-hw.zip
   rm -rf /tmp/gb2-hw-unzip
   apt-get clean
   rm -rf /var/lib/apt/lists/*
+  ldconfig
+  systemd-hwdb update || true
+  journalctl --update-catalog || true
+  touch /etc/.updated /var/.updated
 '
 
 # Zero-fill free space on rootfs for much smaller .img.xz compression
