@@ -276,10 +276,6 @@ SYSWRAP
     cp -f /usr/lib/gb2-hw/dtbs/w737.dtb /boot/dtb/w737.dtb
     cp -f /usr/lib/gb2-hw/dtbs/w737-safe.dtb /boot/dtb/w737-safe.dtb
 
-    for m in qcom_pd_mapper ufs_qcom vfat panel_simple ti_sn65dsi86; do
-      grep -qx "${m}" /etc/initramfs-tools/modules 2>/dev/null || echo "${m}" >> /etc/initramfs-tools/modules
-    done
-
     if [[ "${ALLOW_LID_S2IDLE}" == "true" ]]; then
       cat << "S2IDLE" > /etc/systemd/logind.conf.d/gb2-no-sleep.conf
 [Login]
@@ -293,6 +289,33 @@ IdleAction=ignore
 S2IDLE
     fi
   fi
+
+  # Ensure initramfs includes all Qualcomm SDM850 USB/PHY/DWC3/regulator/HID/USB-C modules
+  # required to mount external USB rootfs and use the Pogo keyboard from initramfs.
+  W737_USB_MODULES="qcom_rpmh_regulator qcom_spmi_pmic qcom_spmi_regulator fixed reset_qcom_pdc qcom_gpi i2c_qcom_geni phy_qcom_qusb2 phy_qcom_qmp_combo phy_qcom_qmp_usb phy_qcom_qmp_ufs dwc3 dwc3_qcom xhci_hcd xhci_plat_hcd typec gb2_usbc usb_storage uas usbhid hid_generic hid_multitouch i2c_hid_of ext4 vfat nls_cp437 nls_ascii qcom_pd_mapper ufs_qcom panel_simple ti_sn65dsi86"
+
+  mkdir -p /etc/initramfs-tools/hooks
+  cat << "USBHOOK" > /etc/initramfs-tools/hooks/w737-usb-boot
+#!/bin/sh
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in
+  prereqs) prereqs; exit 0 ;;
+esac
+
+. /usr/share/initramfs-tools/hook-functions
+
+for m in qcom_rpmh_regulator qcom_spmi_pmic qcom_spmi_regulator fixed reset_qcom_pdc qcom_gpi i2c_qcom_geni phy_qcom_qusb2 phy_qcom_qmp_combo phy_qcom_qmp_usb phy_qcom_qmp_ufs dwc3 dwc3_qcom xhci_hcd xhci_plat_hcd typec gb2_usbc usb_storage uas usbhid hid_generic hid_multitouch i2c_hid_of ext4 vfat nls_cp437 nls_ascii qcom_pd_mapper ufs_qcom panel_simple ti_sn65dsi86; do
+  manual_add_modules "$m" || true
+done
+USBHOOK
+  chmod +x /etc/initramfs-tools/hooks/w737-usb-boot
+
+  for m in ${W737_USB_MODULES}; do
+    if modinfo -k "${KVER}" "${m}" >/dev/null 2>&1; then
+      grep -qx "${m}" /etc/initramfs-tools/modules 2>/dev/null || echo "${m}" >> /etc/initramfs-tools/modules
+    fi
+  done
 
   # 4GB RAM ZRAM + sysctl tuning
   cat << "ZRAM" > /etc/systemd/zram-generator.conf
@@ -508,6 +531,55 @@ SLEEPHELPER
 
   systemctl enable w737-firmware-sync.service w737-firstboot-growfs.service w737-ucm-link.service NetworkManager.service bluetooth.service
 
+  # Helper to strip NX_COMPAT + PE Security Directory from staged ESP vmlinuz
+  # so Samsung Galaxy Book2 P02AHF.005 UEFI does not hard-power-off on LoadImage/StartImage.
+  cat << "PEPATCH" > /usr/local/sbin/w737-patch-vmlinuz-pe
+#!/usr/bin/env python3
+"""Clear NX_COMPAT and PE security directory on staged ARM64 vmlinuz for W737 UEFI."""
+import struct
+import sys
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        sys.stderr.write("Usage: w737-patch-vmlinuz-pe <path>\n")
+        return 2
+    path = sys.argv[1]
+    with open(path, "rb") as fh:
+        data = bytearray(fh.read())
+    if len(data) < 0x100 or data[0:2] != b"MZ":
+        raise RuntimeError(f"{path}: not an MZ/PE binary")
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe + 176 > len(data) or data[pe:pe + 4] != b"PE\x00\x00":
+        raise RuntimeError(f"{path}: invalid PE header at 0x{pe:x}")
+    machine = struct.unpack_from("<H", data, pe + 4)[0]
+    magic = struct.unpack_from("<H", data, pe + 24)[0]
+    if machine != 0xAA64 or magic != 0x020B:
+        raise RuntimeError(f"{path}: unexpected PE machine=0x{machine:04x} magic=0x{magic:04x}")
+
+    old_dll = struct.unpack_from("<H", data, pe + 94)[0]
+    n_dir = struct.unpack_from("<I", data, pe + 132)[0]
+    old_cert = struct.unpack_from("<II", data, pe + 168) if n_dir > 4 else (0, 0)
+
+    struct.pack_into("<I", data, pe + 88, 0)
+    struct.pack_into("<H", data, pe + 94, 0)
+    if n_dir > 4:
+        struct.pack_into("<II", data, pe + 168, 0, 0)
+
+    with open(path, "wb") as fh:
+        fh.write(data)
+    print(
+        f"w737-patch-vmlinuz-pe: patched {path} "
+        f"(DllChar 0x{old_dll:04x}->0x0000, Cert 0x{old_cert[0]:x}/0x{old_cert[1]:x}->0/0)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PEPATCH
+  chmod +x /usr/local/sbin/w737-patch-vmlinuz-pe
+
   mkdir -p /etc/initramfs/post-update.d
   cat << "ESPSYNC" > /etc/initramfs/post-update.d/99-w737-esp-sync
 #!/bin/sh
@@ -517,7 +589,12 @@ mountpoint -q /boot/efi || exit 0
 mkdir -p "$ESP_BOOT"
 LATEST_VMLINUZ="$(ls -1 /boot/vmlinuz-* 2>/dev/null | sort -V | tail -n 1 || true)"
 LATEST_INITRD="$(ls -1 /boot/initrd.img-* 2>/dev/null | sort -V | tail -n 1 || true)"
-[ -n "$LATEST_VMLINUZ" ] && cp -f "$LATEST_VMLINUZ" "$ESP_BOOT/vmlinuz"
+if [ -n "$LATEST_VMLINUZ" ]; then
+  cp -f "$LATEST_VMLINUZ" "$ESP_BOOT/vmlinuz"
+  if [ -x /usr/local/sbin/w737-patch-vmlinuz-pe ]; then
+    /usr/local/sbin/w737-patch-vmlinuz-pe "$ESP_BOOT/vmlinuz"
+  fi
+fi
 [ -n "$LATEST_INITRD" ] && cp -f "$LATEST_INITRD" "$ESP_BOOT/initrd.img"
 exit 0
 ESPSYNC
@@ -526,9 +603,25 @@ ESPSYNC
   depmod -a "${KVER}"
   update-initramfs -u -k "${KVER}"
 
-  # Stage kernel, initrd, and DTBs directly on FAT32 ESP so standalone GRUB boots reliably
+  # Verify critical USB boot / PHY / regulator / HID modules exist in initrd.img
+  INITRD_LIST="$(lsinitramfs "/boot/initrd.img-${KVER}")"
+  echo "=== Critical USB boot modules inside initrd.img-${KVER} ==="
+  echo "${INITRD_LIST}" | grep -E "qusb2|qmp[-_]combo|qmp[-_]usb|dwc3|xhci|usb[-_]storage|usbhid|gb2_usbc|rpmh" || true
+  REQUIRED_INITRD_REGEXES="phy[-_]qcom[-_]qusb2 phy[-_]qcom[-_]qmp[-_]combo phy[-_]qcom[-_]qmp[-_]usb dwc3[-_]qcom xhci[-_]plat[-_]hcd usb[-_]storage usbhid qcom[-_]rpmh[-_]regulator"
+  if [[ "${INCLUDE_GB2_HW}" == "true" ]]; then
+    REQUIRED_INITRD_REGEXES="${REQUIRED_INITRD_REGEXES} gb2_usbc"
+  fi
+  for pat in ${REQUIRED_INITRD_REGEXES}; do
+    if ! echo "${INITRD_LIST}" | grep -Eq "${pat}\.ko"; then
+      echo "ERROR: Required initramfs module matching ${pat} missing from initrd.img-${KVER}" >&2
+      exit 1
+    fi
+  done
+
+  # Stage kernel (PE-patched for P02AHF.005), initrd, and DTBs directly on FAT32 ESP
   mkdir -p /boot/efi/w737-boot /boot/efi/EFI/BOOT /boot/grub
   cp -f "/boot/vmlinuz-${KVER}" /boot/efi/w737-boot/vmlinuz
+  /usr/local/sbin/w737-patch-vmlinuz-pe /boot/efi/w737-boot/vmlinuz
   cp -f "/boot/initrd.img-${KVER}" /boot/efi/w737-boot/initrd.img
   cp -f /boot/dtb/sdm850-samsung-w737-mainline.dtb /boot/efi/w737-boot/sdm850-samsung-w737-mainline.dtb
 
@@ -544,11 +637,47 @@ ESPSYNC
     SAFE_DTB_ESP="/w737-boot/sdm850-samsung-w737-mainline.dtb"
   fi
 
+  # Optional EDK2 UEFI Shell fallback for direct vmlinuz EFI-stub launching
+  HAS_SHELL="false"
+  SHELL_URL="https://github.com/pbatard/UEFI-Shell/releases/download/26H2/shellaa64.efi"
+  if curl -fsSL --retry 3 "${SHELL_URL}" -o /boot/efi/EFI/BOOT/shellaa64.efi; then
+    SHELL_BYTES="$(stat -c %s /boot/efi/EFI/BOOT/shellaa64.efi)"
+    SHELL_MAGIC="$(head -c 2 /boot/efi/EFI/BOOT/shellaa64.efi || true)"
+    if [[ "${SHELL_BYTES}" -ge 500000 && "${SHELL_MAGIC}" == "MZ" ]]; then
+      HAS_SHELL="true"
+      NATIVE_DTB_WIN="$(printf "%s" "${NATIVE_DTB_ESP}" | tr "/" "\\")"
+      cat << NSH > /tmp/w737-startup.nsh
+@echo -off
+for %i in 0 1 2 3 4 5 6 7
+  if exist fs%i:\w737-boot\vmlinuz then
+    fs%i:
+    echo "Launching Cutefish W737 kernel directly via UEFI Shell..."
+    stall 2000000
+    \w737-boot\vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime dtb=${NATIVE_DTB_WIN} initrd=\w737-boot\initrd.img clk_ignore_unused pd_ignore_unused module_blacklist=ipa,qcrypto mem_sleep_default=s2idle gb2entry=display gb2native=initrd systemd.mask=gb2-touch-power.service console=tty0
+    echo "Kernel exited with lasterror = %lasterror%"
+    goto END
+  endif
+endfor
+echo "ERROR: \w737-boot\vmlinuz not found on fs0..fs7!"
+:END
+NSH
+      python3 -c "import pathlib; s = pathlib.Path(\"/tmp/w737-startup.nsh\").read_text().replace(chr(13) + chr(10), chr(10)).replace(chr(10), chr(13) + chr(10)); pathlib.Path(\"/boot/efi/startup.nsh\").write_bytes(s.encode(\"utf-8\"))"
+      rm -f /tmp/w737-startup.nsh
+    else
+      echo "WARNING: Downloaded shellaa64.efi failed validation; omitting UEFI Shell fallback." >&2
+      rm -f /boot/efi/EFI/BOOT/shellaa64.efi
+    fi
+  else
+    echo "WARNING: Could not download EDK2 shellaa64.efi; omitting UEFI Shell fallback." >&2
+    rm -f /boot/efi/EFI/BOOT/shellaa64.efi
+  fi
+
   # Build self-contained non-shim standalone GRUB EFI binary with all arm64-efi modules baked in
   cat << "EMBEDCFG" > /tmp/grub-standalone-embed.cfg
 insmod part_gpt
 insmod fat
 insmod efi_gop
+insmod chain
 insmod search_fs_file
 insmod configfile
 insmod normal
@@ -581,6 +710,7 @@ insmod fat
 insmod efi_gop
 insmod fdt
 insmod linux
+insmod chain
 insmod search_fs_file
 
 terminal_output console
@@ -591,29 +721,38 @@ set default=0
 search --no-floppy --file --set=root /w737-boot/vmlinuz
 
 menuentry "Cutefish 1.0 - Galaxy Book2 W737 (Native 2160x1440 AMOLED + Adreno 630)" {
-    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait clk_ignore_unused pd_ignore_unused module_blacklist=ipa mem_sleep_default=s2idle gb2entry=display gb2native=initrd systemd.mask=gb2-touch-power.service quiet
+    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime clk_ignore_unused pd_ignore_unused module_blacklist=ipa,qcrypto mem_sleep_default=s2idle gb2entry=display gb2native=initrd systemd.mask=gb2-touch-power.service quiet
     initrd /w737-boot/initrd.img
     devicetree ${NATIVE_DTB_ESP}
 }
 
 menuentry "Cutefish 1.0 - Galaxy Book2 W737 (Safe Display - panel-w737)" {
-    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait clk_ignore_unused pd_ignore_unused module_blacklist=ipa,ti_sn65dsi86 mem_sleep_default=s2idle gb2entry=display systemd.mask=gb2-touch-power.service
+    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime clk_ignore_unused pd_ignore_unused module_blacklist=ipa,qcrypto,ti_sn65dsi86 mem_sleep_default=s2idle gb2entry=display systemd.mask=gb2-touch-power.service
     initrd /w737-boot/initrd.img
     devicetree ${SAFE_DTB_ESP}
 }
 
 menuentry "Cutefish 1.0 - Mainline Upstream DTB Fallback (1280p simple-framebuffer)" {
-    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait clk_ignore_unused pd_ignore_unused module_blacklist=ipa efi=noruntime console=tty0
+    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime clk_ignore_unused pd_ignore_unused module_blacklist=ipa,qcrypto console=tty0
     initrd /w737-boot/initrd.img
     devicetree /w737-boot/sdm850-samsung-w737-mainline.dtb
 }
 
 menuentry "Cutefish 1.0 - Verbose Debug + Capture kmsg to ESP" {
-    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait clk_ignore_unused pd_ignore_unused module_blacklist=ipa mem_sleep_default=s2idle loglevel=7 ignore_loglevel gb2kmsg console=tty0
+    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime clk_ignore_unused pd_ignore_unused module_blacklist=ipa,qcrypto mem_sleep_default=s2idle loglevel=7 ignore_loglevel gb2kmsg console=tty0
     initrd /w737-boot/initrd.img
     devicetree ${NATIVE_DTB_ESP}
 }
 EOF
+
+  if [[ "${HAS_SHELL}" == "true" ]]; then
+    cat << "SHELLENTRY" >> /boot/efi/EFI/BOOT/grub.cfg
+
+menuentry "Cutefish 1.0 - Direct UEFI Shell Fallback (NO GRUB linux loader)" {
+    chainloader /EFI/BOOT/shellaa64.efi
+}
+SHELLENTRY
+  fi
 
   cp -f /boot/efi/EFI/BOOT/grub.cfg /boot/grub/grub.cfg
 
