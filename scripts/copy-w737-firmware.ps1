@@ -27,6 +27,7 @@ if (-not (Test-Path $DriverRepo)) {
 
 $AssignedLetter = $false
 $TargetPartition = $null
+$TargetDiskNumber = $null
 $RootPath = $null
 
 try {
@@ -36,6 +37,8 @@ try {
         if (-not (Test-Path (Join-Path $RootPath 'EFI\BOOT\BOOTAA64.EFI'))) {
             throw "Drive $RootPath does not contain EFI\BOOT\BOOTAA64.EFI"
         }
+        $pInfo = Get-Partition -DriveLetter $clean -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($pInfo) { $TargetDiskNumber = $pInfo.DiskNumber }
     } else {
         $usbDisks = Get-Disk | Where-Object { $_.BusType -eq 'USB' -and $_.PartitionStyle -eq 'GPT' }
         foreach ($disk in $usbDisks) {
@@ -61,6 +64,7 @@ try {
                     (Test-Path (Join-Path $candidate 'W737_FIRMWARE'))) {
                     $RootPath = $candidate
                     $TargetPartition = $part
+                    $TargetDiskNumber = $disk.Number
                     $AssignedLetter = $tempAssigned
                     break
                 }
@@ -74,6 +78,20 @@ try {
 
         if (-not $RootPath) {
             throw "Could not auto-detect the flashed Cutefish W737 USB EFI partition. Pass -DriveLetter X manually if it already has a drive letter."
+        }
+    }
+
+    if ($null -ne $TargetDiskNumber) {
+        $diskObj = Get-Disk -Number $TargetDiskNumber -ErrorAction SilentlyContinue
+        if ($diskObj -and $diskObj.BusType -eq 'USB' -and $diskObj.PartitionStyle -eq 'GPT' -and (($diskObj.Size - $diskObj.AllocatedSize) -ge 32MB)) {
+            Write-Host "Relocating Backup GPT header to end of USB Disk $TargetDiskNumber (required for P02AHF.005 UEFI)..." -ForegroundColor Cyan
+            try {
+                $tmpPart = New-Partition -DiskNumber $TargetDiskNumber -Size 16MB
+                Remove-Partition -DiskNumber $TargetDiskNumber -PartitionNumber $tmpPart.PartitionNumber -Confirm:$false
+                Write-Host "  [OK] Backup GPT relocated." -ForegroundColor Green
+            } catch {
+                Write-Warning "Could not relocate Backup GPT automatically: $($_.Exception.Message)"
+            }
         }
     }
 
@@ -116,7 +134,19 @@ try {
     } else {
         Write-Host "All 11 Qualcomm firmware files copied successfully." -ForegroundColor Green
     }
-    Write-Host "Next steps:" -ForegroundColor White
+
+    Write-Host "`nBoot files check on $($RootPath):" -ForegroundColor Cyan
+    foreach ($rel in @('EFI\BOOT\BOOTAA64.EFI', 'EFI\BOOT\grub.cfg', 'w737-boot\vmlinuz', 'w737-boot\initrd.img', 'w737-boot\w737.dtb')) {
+        $full = Join-Path $RootPath $rel
+        if (Test-Path $full) {
+            $len = (Get-Item $full).Length
+            Write-Host ("  [OK]      {0,-28} ({1} bytes)" -f $rel, $len) -ForegroundColor Green
+        } else {
+            Write-Host ("  [MISSING] {0}" -f $rel) -ForegroundColor Yellow
+        }
+    }
+
+    Write-Host "`nNext steps:" -ForegroundColor White
     Write-Host "  1. Safely eject the USB/SSD drive."
     Write-Host "  2. Plug it into the upper USB-C port of your Galaxy Book2 SM-W737PZ."
     Write-Host "  3. Power on and tap F10 -> select 'UEFI: USB Hard Drive'."

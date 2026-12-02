@@ -3,10 +3,10 @@ name: Build Cutefish W737 ARM64 USB Image
 on:
   workflow_dispatch:
     inputs:
-      image_size_gb:
-        description: 'Raw GPT disk image size in GiB (>= 7 recommended)'
+      image_size_mb:
+        description: 'Raw GPT disk image size in MiB (6656 = 6.5 GiB fits 8GB USB DT 101 G2)'
         required: false
-        default: '8'
+        default: '6656'
       esp_fs:
         description: 'EFI System Partition filesystem (fat32 standard UEFI; fat16 optional)'
         required: false
@@ -43,7 +43,7 @@ jobs:
 
       - name: Build disk image inside Debian Trixie ARM64 container
         env:
-          IMAGE_SIZE_GB: ${{ inputs.image_size_gb }}
+          IMAGE_SIZE_MB: ${{ inputs.image_size_mb }}
           ESP_FS: ${{ inputs.esp_fs }}
           INCLUDE_GB2_HW: ${{ inputs.include_gb2_hw }}
           ALLOW_LID_S2IDLE: ${{ inputs.allow_lid_s2idle }}
@@ -53,7 +53,7 @@ jobs:
             -v /dev:/dev \
             -v "$PWD:/work" \
             -w /work \
-            -e IMAGE_SIZE_GB \
+            -e IMAGE_SIZE_MB \
             -e ESP_FS \
             -e INCLUDE_GB2_HW \
             -e ALLOW_LID_S2IDLE \

@@ -16,7 +16,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OUT_DIR="${OUT_DIR:-${REPO_DIR}/out}"
 IMAGE_NAME="${IMAGE_NAME:-cutefish-w737-arm64-usb}"
-IMAGE_SIZE_GB="${IMAGE_SIZE_GB:-8}"
+if [[ -z "${IMAGE_SIZE_MB:-}" ]]; then
+  if [[ -n "${IMAGE_SIZE_GB:-}" && "${IMAGE_SIZE_GB}" -gt 0 ]]; then
+    IMAGE_SIZE_MB=$(( IMAGE_SIZE_GB * 1024 ))
+  else
+    IMAGE_SIZE_MB="6656"
+  fi
+fi
 ESP_FS="${ESP_FS:-fat32}"
 INCLUDE_GB2_HW="${INCLUDE_GB2_HW:-true}"
 ALLOW_LID_S2IDLE="${ALLOW_LID_S2IDLE:-false}"
@@ -25,8 +31,8 @@ GB2_HW_URL="${GB2_HW_URL:-https://github.com/user-attachments/files/35511631/gb2
 GB2_HW_SHA256="${GB2_HW_SHA256:-63eaec29192d5880446e2741a838dd3885d7bf959e1b6c89126e9d69fc425b66}"
 CUTEFISH_FPR="5F527F0CB9764BA0AF99BAE5F4A430BC9E1091A7"
 
-if [[ "${IMAGE_SIZE_GB}" -lt 6 ]]; then
-  echo "ERROR: IMAGE_SIZE_GB must be >= 6 (got ${IMAGE_SIZE_GB})." >&2
+if [[ "${IMAGE_SIZE_MB}" -lt 6144 ]]; then
+  echo "ERROR: IMAGE_SIZE_MB must be >= 6144 (got ${IMAGE_SIZE_MB})." >&2
   exit 1
 fi
 
@@ -64,7 +70,7 @@ cleanup() {
 trap cleanup EXIT
 
 rm -f "${IMG}" "${IMG}.xz" "${IMG}.xz.sha256" "${OUT_DIR}/build-summary.txt"
-truncate -s "${IMAGE_SIZE_GB}G" "${IMG}"
+truncate -s "${IMAGE_SIZE_MB}M" "${IMG}"
 
 sgdisk --zap-all "${IMG}"
 sgdisk --new=1:2048:+512M --typecode=1:ef00 --change-name=1:EFI "${IMG}"
@@ -172,6 +178,10 @@ chroot "${ROOT_MNT}" /usr/bin/env \
     sudo locales usbutils pciutils i2c-tools mesa-utils vulkan-tools libinput-tools \
     brightnessctl curl ca-certificates nano htop
 
+  apt-get clean
+  echo "=== Disk usage before gb2-hw / DKMS ==="
+  df -h / /boot/efi
+
   echo "galaxybook2-cutefish" > /etc/hostname
   cat << "HOSTS" > /etc/hosts
 127.0.0.1 localhost
@@ -250,6 +260,9 @@ SYSWRAP
         exit 1
       fi
     done
+
+    echo "=== Disk usage after gb2-hw / DKMS ==="
+    df -h / /boot/efi
 
     # gb2-hw postinst uses host uname -r to stage ti-sn65dsi86.ko; stage explicitly for KVER
     mkdir -p /var/lib/gb2-hw
@@ -548,6 +561,9 @@ EMBEDCFG
 
   grub-mkstandalone \
     --format=arm64-efi \
+    --locales="" \
+    --themes="" \
+    --fonts="" \
     --output=/boot/efi/EFI/BOOT/BOOTAA64.EFI \
     "boot/grub/grub.cfg=/tmp/grub-standalone-embed.cfg"
   rm -f /tmp/grub-standalone-embed.cfg
@@ -635,7 +651,7 @@ cat << EOF > "${OUT_DIR}/build-summary.txt"
 Cutefish W737 ARM64 USB Image Build Summary
 ===========================================
 Image file:       ${IMAGE_NAME}.img.xz
-Image size (raw): ${IMAGE_SIZE_GB} GiB
+Image size (raw): ${IMAGE_SIZE_MB} MiB
 ESP filesystem:   ${ESP_FS}
 Kernel version:   ${KVER_BUILT}
 gb2-hw included:  ${INCLUDE_GB2_HW}

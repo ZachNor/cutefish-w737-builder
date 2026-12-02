@@ -24,12 +24,12 @@ Repository này dùng **GitHub Actions ARM64 native (`ubuntu-24.04-arm`)** để
 
 ### Bước 1: Push lên GitHub và chạy Build
 1. Tạo một repository mới trên GitHub (Public hoặc Private đều được) và push toàn bộ thư mục `cutefish-w737-builder` lên đó.
-2. Vào tab **Actions** → chọn **Build Cutefish W737 ARM64 USB Image** → bấm **Run workflow** (giữ nguyên cấu hình mặc định: `image_size_gb=8`, `esp_fs=fat32`, `include_gb2_hw=true`, `allow_lid_s2idle=false`).
+2. Vào tab **Actions** → chọn **Build Cutefish W737 ARM64 USB Image** → bấm **Run workflow** (giữ nguyên cấu hình mặc định: `image_size_mb=6656` = 6.5 GiB vừa khít USB 8 GB như Kingston DT 101 G2, `esp_fs=fat32`, `include_gb2_hw=true`, `allow_lid_s2idle=false`).
 3. Sau khi hoàn tất (~15–25 phút), tải artifact `cutefish-w737-arm64-usb-<số>` về máy.
 
-### Bước 2: Giải nén & Flash ra USB 3.0 / SSD ngoài (≥ 32 GB)
-1. Kiểm tra checksum của file `.img.xz` với file `.sha256` đi kèm, sau đó giải nén ra file `.img` (bằng 7-Zip).
-2. Flash file `.img` ra USB/SSD ngoài bằng **Rufus** (chế độ DD / raw image) hoặc **balenaEtcher**.
+### Bước 2: Flash trực tiếp ra USB 8 GB trở lên (ví dụ Kingston DT 101 G2) hoặc SSD ngoài
+1. Kiểm tra checksum của file `.img.xz` với file `.sha256` đi kèm.
+2. Mở **Rufus** (chế độ DD) hoặc **balenaEtcher**, chọn thẳng file `cutefish-w737-arm64-usb.img.xz` và flash ra USB (nếu Windows đòi Format sau khi flash thì bấm **Cancel**).
 
 ### Bước 3: Chép 11 file Firmware Qualcomm từ chính chiếc `SM-W737PZ`
 1. Cắm chiếc USB/SSD vừa flash vào máy `SM-W737PZ` đang chạy Windows 11 ARM.
@@ -38,7 +38,7 @@ Repository này dùng **GitHub Actions ARM64 native (`ubuntu-24.04-arm`)** để
    Set-ExecutionPolicy -Scope Process Bypass
    .\scripts\copy-w737-firmware.ps1
    ```
-3. Script sẽ tự tìm phân vùng `EFI` trên USB, copy đủ 11 file `.mbn`/`.elf` vào `\W737_FIRMWARE\` và ghi `SHA256SUMS.txt`.
+3. Script sẽ tự động dời Backup GPT ra đúng cuối ổ USB (bắt buộc cho BIOS `P02AHF.005`), copy đủ 11 file `.mbn`/`.elf` vào `\W737_FIRMWARE\` và ghi `SHA256SUMS.txt`.
 
 ### Bước 4: Boot vào Cutefish 1.0 trên `SM-W737PZ`
 1. Rút USB ra rồi cắm vào **cổng USB-C phía trên** của Galaxy Book2 (nên cắm thêm bàn phím/chuột USB qua hub để dự phòng khi chọn GRUB).
