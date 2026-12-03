@@ -174,6 +174,52 @@ def set_own_prop(node_text: str, prop: str, stmt: str, indent: str = "\t\t\t\t\t
     return "".join(out)
 
 
+def del_own_prop(node_text: str, prop: str) -> str:
+    """Delete any top-level property statement matching prop inside node_text (depth 1)."""
+    lines = node_text.splitlines(keepends=True)
+    depth = 0
+    in_str = False
+    escaped = False
+    out = []
+
+    for line in lines:
+        drop_here = False
+        if depth == 1 and re.match(rf"^[ \t]*{re.escape(prop)}(?:[ \t]*=|[ \t]*;)", line):
+            drop_here = True
+        if not drop_here:
+            out.append(line)
+
+        for ch in line:
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == "\"":
+                    in_str = False
+            else:
+                if ch == "\"":
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+
+    return "".join(out)
+
+
+def get_or_alloc_phandle(node_text: str, indent: str, alloc_fn) -> tuple[int, str]:
+    """Return (phandle_int, updated_node_text), allocating a phandle if absent."""
+    raw = get_own_prop(node_text, "phandle")
+    if raw:
+        m = re.search(r"0x([0-9a-fA-F]+)", raw)
+        if not m:
+            raise RuntimeError(f"Cannot parse phandle from {raw}")
+        return int(m.group(1), 16), node_text
+    ph = alloc_fn()
+    return ph, set_own_prop(node_text, "phandle", f"phandle = <0x{ph:x}>;", indent)
+
+
 def has_child_node(node_text: str, child_name: str) -> bool:
     depth = 0
     for line in node_text.splitlines():
@@ -224,12 +270,7 @@ def patch_dts(text: str) -> str:
             raise RuntimeError("Cannot find TLMM phandle in DTS")
         tlmm_ph = int(re.search(r"0x([0-9a-fA-F]+)", tlmm_raw).group(1), 16)  # type: ignore[union-attr]
 
-    vbus1_ph_raw = get_own_prop(vbus1_block, "phandle")
-    if vbus1_ph_raw:
-        vbus1_ph = int(re.search(r"0x([0-9a-fA-F]+)", vbus1_ph_raw).group(1), 16)  # type: ignore[union-attr]
-    else:
-        vbus1_ph = alloc_phandle()
-        vbus1_block = set_own_prop(vbus1_block, "phandle", f"phandle = <0x{vbus1_ph:x}>;", vbus1_indent)
+    vbus1_ph, vbus1_block = get_or_alloc_phandle(vbus1_block, vbus1_indent, alloc_phandle)
     vbus1_block = set_own_prop(vbus1_block, "regulator-boot-on", "regulator-boot-on;", vbus1_indent)
     text = text[:ns] + vbus1_block + text[ne:]
 
@@ -238,12 +279,7 @@ def patch_dts(text: str) -> str:
     p1s, _, p1e = find_node_span(text, r"s2mm005@33", i0s, i0e)
     p1_block = text[p1s:p1e]
     p1_indent = detect_indent(p1_block)
-    p1_ph_raw = get_own_prop(p1_block, "phandle")
-    if p1_ph_raw:
-        port1_ph = int(re.search(r"0x([0-9a-fA-F]+)", p1_ph_raw).group(1), 16)  # type: ignore[union-attr]
-    else:
-        port1_ph = alloc_phandle()
-        p1_block = set_own_prop(p1_block, "phandle", f"phandle = <0x{port1_ph:x}>;", p1_indent)
+    port1_ph, p1_block = get_or_alloc_phandle(p1_block, p1_indent, alloc_phandle)
 
     p1_props = [
         ("vbus-supply", f"vbus-supply = <0x{vbus1_ph:x}>;"),
@@ -272,33 +308,173 @@ def patch_dts(text: str) -> str:
         p1_block = insert_child_before_end(p1_block, conn1)
     text = text[:p1s] + p1_block + text[p1e:]
 
-    # 3. Port 0 (lower charging port): i2c@a90000 -> s2mm005@33 (display/DP untouched)
+    # 2b. regulator-vbus-port0 in root node (explicitly WITHOUT regulator-boot-on)
+    try:
+        v0s, _, v0e = find_node_span(text, r"regulator-vbus-port0")
+        vbus0_block = text[v0s:v0e]
+        vbus0_indent = detect_indent(vbus0_block)
+        vbus0_ph, vbus0_block = get_or_alloc_phandle(vbus0_block, vbus0_indent, alloc_phandle)
+        vbus0_block = del_own_prop(vbus0_block, "regulator-boot-on")
+        text = text[:v0s] + vbus0_block + text[v0e:]
+    except RuntimeError:
+        vbus0_ph = alloc_phandle()
+        rs, _, re_root = find_node_span(text, r"/")
+        root_block = text[rs:re_root]
+        r_indent = detect_indent(root_block)
+        vbus0_child = (
+            f"{r_indent}regulator-vbus-port0 {{\n"
+            f"{r_indent}\tcompatible = \"regulator-fixed\";\n"
+            f"{r_indent}\tregulator-name = \"vbus_port0\";\n"
+            f"{r_indent}\tregulator-min-microvolt = <0x4c4b40>;\n"
+            f"{r_indent}\tregulator-max-microvolt = <0x4c4b40>;\n"
+            f"{r_indent}\tgpio = <0x{tlmm_ph:x} 0x68 0x00>;\n"
+            f"{r_indent}\tenable-active-high;\n"
+            f"{r_indent}\tphandle = <0x{vbus0_ph:x}>;\n"
+            f"{r_indent}}};"
+        )
+        root_block = insert_child_before_end(root_block, vbus0_child)
+        text = text[:rs] + root_block + text[re_root:]
+
+    # 2c. i2c@a98000 (Port 0 SM5508 MUIC bus)
+    i14s, _, i14e = find_node_span(text, r"i2c@a98000")
+    i14_block = text[i14s:i14e]
+    i14_indent = detect_indent(i14_block)
+    i14_block = set_own_prop(i14_block, "status", "status = \"okay\";", i14_indent)
+    if get_own_prop(i14_block, "clock-frequency") is None:
+        i14_block = set_own_prop(i14_block, "clock-frequency", "clock-frequency = <0x186a0>;", i14_indent)
+    i2c14_ph, i14_block = get_or_alloc_phandle(i14_block, i14_indent, alloc_phandle)
+    text = text[:i14s] + i14_block + text[i14e:]
+
+    # 2d. phy@88e8000 (Port 0 QMP USB3 PHY) -> ports/port@0/endpoint
+    p0_phy_ep_ph = alloc_phandle()
+    phys, _, phye = find_node_span(text, r"phy@88e8000")
+    phy_ports_s, _, phy_ports_e = find_node_span(text, r"ports", phys, phye)
+    phy_p0_s, _, phy_p0_e = find_node_span(text, r"port@0", phy_ports_s, phy_ports_e)
+    phy_ep_s, _, phy_ep_e = find_node_span(text, r"endpoint", phy_p0_s, phy_p0_e)
+    phy_ep_block = text[phy_ep_s:phy_ep_e]
+    phy_ep_indent = detect_indent(phy_ep_block)
+    phy_ep_ph, phy_ep_block = get_or_alloc_phandle(phy_ep_block, phy_ep_indent, alloc_phandle)
+    phy_ep_block = set_own_prop(
+        phy_ep_block,
+        "remote-endpoint",
+        f"remote-endpoint = <0x{p0_phy_ep_ph:x}>;",
+        phy_ep_indent,
+    )
+    text = text[:phy_ep_s] + phy_ep_block + text[phy_ep_e:]
+
+    # 2e. i2c@a90000 -> ptn36502@1a (Port 0 NXP Type-C redriver, no DP altmode changes)
+    i12s, _, i12e = find_node_span(text, r"i2c@a90000")
+    i12_indent = detect_indent(text[i12s:i12e])
+    p0_ptn_ep_ph = alloc_phandle()
+    try:
+        ptns, _, ptne = find_node_span(text, r"ptn36502@1a", i12s, i12e)
+        ptn_block = text[ptns:ptne]
+        ptn_indent = detect_indent(ptn_block)
+        ptn_ph, ptn_block = get_or_alloc_phandle(ptn_block, ptn_indent, alloc_phandle)
+        ptn_block = set_own_prop(ptn_block, "status", "status = \"okay\";", ptn_indent)
+        ptn_block = set_own_prop(ptn_block, "orientation-switch", "orientation-switch;", ptn_indent)
+        if has_child_node(ptn_block, "port"):
+            pts, _, pte = find_node_span(ptn_block, r"port")
+            eps, _, epe = find_node_span(ptn_block, r"endpoint", pts, pte)
+            ep_block = ptn_block[eps:epe]
+            ep_indent = detect_indent(ep_block)
+            ptn_ep_ph, ep_block = get_or_alloc_phandle(ep_block, ep_indent, alloc_phandle)
+            ep_block = set_own_prop(
+                ep_block,
+                "remote-endpoint",
+                f"remote-endpoint = <0x{p0_ptn_ep_ph:x}>;",
+                ep_indent,
+            )
+            ptn_block = ptn_block[:eps] + ep_block + ptn_block[epe:]
+        else:
+            ptn_ep_ph = alloc_phandle()
+            ptn_port = (
+                f"{ptn_indent}port {{\n"
+                f"{ptn_indent}\tendpoint {{\n"
+                f"{ptn_indent}\t\tremote-endpoint = <0x{p0_ptn_ep_ph:x}>;\n"
+                f"{ptn_indent}\t\tphandle = <0x{ptn_ep_ph:x}>;\n"
+                f"{ptn_indent}\t}};\n"
+                f"{ptn_indent}}};"
+            )
+            ptn_block = insert_child_before_end(ptn_block, ptn_port)
+        text = text[:ptns] + ptn_block + text[ptne:]
+    except RuntimeError:
+        ptn_ph = alloc_phandle()
+        ptn_ep_ph = alloc_phandle()
+        ptn_child = (
+            f"{i12_indent}ptn36502@1a {{\n"
+            f"{i12_indent}\tcompatible = \"nxp,ptn36502\";\n"
+            f"{i12_indent}\treg = <0x1a>;\n"
+            f"{i12_indent}\tstatus = \"okay\";\n"
+            f"{i12_indent}\torientation-switch;\n"
+            f"{i12_indent}\tphandle = <0x{ptn_ph:x}>;\n"
+            f"{i12_indent}\tport {{\n"
+            f"{i12_indent}\t\tendpoint {{\n"
+            f"{i12_indent}\t\t\tremote-endpoint = <0x{p0_ptn_ep_ph:x}>;\n"
+            f"{i12_indent}\t\t\tphandle = <0x{ptn_ep_ph:x}>;\n"
+            f"{i12_indent}\t\t}};\n"
+            f"{i12_indent}\t}};\n"
+            f"{i12_indent}}};"
+        )
+        i12_block = insert_child_before_end(text[i12s:i12e], ptn_child)
+        text = text[:i12s] + i12_block + text[i12e:]
+
+    # 3. Port 0 (lower port): i2c@a90000 -> s2mm005@33 (USB host + PD wired, DP controller untouched)
     i12s, _, i12e = find_node_span(text, r"i2c@a90000")
     p0s, _, p0e = find_node_span(text, r"s2mm005@33", i12s, i12e)
     p0_block = text[p0s:p0e]
     p0_indent = detect_indent(p0_block)
-    p0_ph_raw = get_own_prop(p0_block, "phandle")
-    if p0_ph_raw:
-        port0_ph = int(re.search(r"0x([0-9a-fA-F]+)", p0_ph_raw).group(1), 16)  # type: ignore[union-attr]
-    else:
-        port0_ph = alloc_phandle()
-        p0_block = set_own_prop(p0_block, "phandle", f"phandle = <0x{port0_ph:x}>;", p0_indent)
+    port0_ph, p0_block = get_or_alloc_phandle(p0_block, p0_indent, alloc_phandle)
+    p0_block = del_own_prop(p0_block, "orientation-switch")
 
     p0_props = [
         ("status", "status = \"okay\";"),
         ("samsung,port-index", "samsung,port-index = <0x00>;"),
         ("ccdir-gpios", f"ccdir-gpios = <0x{tlmm_ph:x} 0x26 0x00>;"),
+        ("vbus-supply", f"vbus-supply = <0x{vbus0_ph:x}>;"),
+        ("samsung,muic-i2c-bus", f"samsung,muic-i2c-bus = <0x{i2c14_ph:x}>;"),
+        ("mode-switch", f"mode-switch = <0x{ptn_ph:x}>;"),
     ]
     for pname, pstmt in p0_props:
         p0_block = set_own_prop(p0_block, pname, pstmt, p0_indent)
 
-    if not has_child_node(p0_block, "connector"):
+    if not has_child_node(p0_block, "ports"):
+        ports0 = (
+            f"{p0_indent}ports {{\n"
+            f"{p0_indent}\t#address-cells = <0x01>;\n"
+            f"{p0_indent}\t#size-cells = <0x00>;\n"
+            f"{p0_indent}\tport@0 {{\n"
+            f"{p0_indent}\t\treg = <0x00>;\n"
+            f"{p0_indent}\t\tendpoint {{\n"
+            f"{p0_indent}\t\t\tremote-endpoint = <0x{ptn_ep_ph:x}>;\n"
+            f"{p0_indent}\t\t\tphandle = <0x{p0_ptn_ep_ph:x}>;\n"
+            f"{p0_indent}\t\t}};\n"
+            f"{p0_indent}\t}};\n"
+            f"{p0_indent}\tport@1 {{\n"
+            f"{p0_indent}\t\treg = <0x01>;\n"
+            f"{p0_indent}\t\tendpoint {{\n"
+            f"{p0_indent}\t\t\tremote-endpoint = <0x{phy_ep_ph:x}>;\n"
+            f"{p0_indent}\t\t\tphandle = <0x{p0_phy_ep_ph:x}>;\n"
+            f"{p0_indent}\t\t}};\n"
+            f"{p0_indent}\t}};\n"
+            f"{p0_indent}}};"
+        )
+        p0_block = insert_child_before_end(p0_block, ports0)
+
+    if has_child_node(p0_block, "connector"):
+        c0s, _, c0e = find_node_span(p0_block, r"connector")
+        c0_block = p0_block[c0s:c0e]
+        c0_indent = detect_indent(c0_block)
+        c0_block = set_own_prop(c0_block, "vbus-supply", f"vbus-supply = <0x{vbus0_ph:x}>;", c0_indent)
+        p0_block = p0_block[:c0s] + c0_block + p0_block[c0e:]
+    else:
         conn0 = (
             f"{p0_indent}connector {{\n"
             f"{p0_indent}\tcompatible = \"usb-c-connector\";\n"
             f"{p0_indent}\tpower-role = \"dual\";\n"
             f"{p0_indent}\tdata-role = \"dual\";\n"
             f"{p0_indent}\ttry-power-role = \"sink\";\n"
+            f"{p0_indent}\tvbus-supply = <0x{vbus0_ph:x}>;\n"
             f"{p0_indent}}};"
         )
         p0_block = insert_child_before_end(p0_block, conn0)
@@ -308,12 +484,8 @@ def patch_dts(text: str) -> str:
     bs, _, be = find_node_span(text, r"battery@b")
     bat_block = text[bs:be]
     bat_indent = detect_indent(bat_block)
-    bat_ph_raw = get_own_prop(bat_block, "phandle")
-    if bat_ph_raw:
-        bat_ph = int(re.search(r"0x([0-9a-fA-F]+)", bat_ph_raw).group(1), 16)  # type: ignore[union-attr]
-    else:
-        bat_ph = alloc_phandle()
-        bat_block = set_own_prop(bat_block, "phandle", f"phandle = <0x{bat_ph:x}>;", bat_indent)
+    bat_ph, bat_block = get_or_alloc_phandle(bat_block, bat_indent, alloc_phandle)
+    if bat_block != text[bs:be]:
         text = text[:bs] + bat_block + text[be:]
 
     # 5. charger@9 -> monitored-battery & power-supplies
@@ -362,9 +534,44 @@ if [[ ! -s "${HOTPLUG_DTB}" ]]; then
 fi
 ls -lh "${HOTPLUG_DTB}"
 
-echo "=== [3/6] Installing 9e2d524 gb2_usbc.c & gb2-charger.c ==="
+echo "=== [3/6] Installing & patching 9e2d524 gb2_usbc.c & gb2-charger.c ==="
 curl -fsSL --retry 3 "${RAW_BASE}/dkms/gb2-power-1.0/usbc/gb2_usbc.c" -o /usr/src/gb2-power-1.0/usbc/gb2_usbc.c
 curl -fsSL --retry 3 "${RAW_BASE}/dkms/gb2-power-1.0/charger/gb2-charger.c" -o /usr/src/gb2-power-1.0/charger/gb2-charger.c
+
+python3 - << 'USBCPATCH'
+from pathlib import Path
+
+usbc_path = Path("/usr/src/gb2-power-1.0/usbc/gb2_usbc.c")
+src = usbc_path.read_text(encoding="utf-8")
+
+old = (
+    "\t\t\tif (s->slot != 0) {\n"
+    "\t\t\t\tgb2_s2m_provider_switch(s, true);\n"
+    "\t\t\t\tgb2_path_update(s);\n"
+    "\t\t\t}"
+)
+new = (
+    "\t\t\tif (s->slot != 0) {\n"
+    "\t\t\t\tmutex_lock(&gb2_path_lock);\n"
+    "\t\t\t\tgb2_s2m_consumer_switch(s, false);\n"
+    "\t\t\t\tif (gb2_path_owner == s) {\n"
+    "\t\t\t\t\tgb2_path_owner = NULL;\n"
+    "\t\t\t\t\tpower_supply_changed(s->psy);\n"
+    "\t\t\t\t}\n"
+    "\t\t\t\tmsleep(50);\n"
+    "\t\t\t\tgb2_s2m_provider_switch(s, true);\n"
+    "\t\t\t\tmutex_unlock(&gb2_path_lock);\n"
+    "\t\t\t\tgb2_path_update(s);\n"
+    "\t\t\t}"
+)
+
+count = src.count(old)
+if count != 1:
+    raise RuntimeError(f"Expected 1 occurrence of Port 1 provider/path snippet in gb2_usbc.c, found {count}")
+
+usbc_path.write_text(src.replace(old, new, 1), encoding="utf-8", newline="\n")
+print("Patched gb2_usbc.c: released Port 1 consumer switch & path owner before provider_switch(true)")
+USBCPATCH
 
 if ! grep -q "req_mv == 0 && req_ma == 0" /usr/src/gb2-power-1.0/charger/gb2-charger.c; then
   echo "ERROR: Expected SDI 0/0 fallback missing in downloaded gb2-charger.c!" >&2
@@ -456,9 +663,11 @@ chmod +x /usr/local/sbin/w737-rollback-usbc
 
 echo ""
 echo "=================================================================="
-echo " Hybrid USB-C Hotplug Experiment Ready!"
+echo " Hybrid Dual-Port USB-C Hotplug Ready!"
 echo " - Reboot now:  sudo reboot"
-echo " - Then test unplugging and replugging your USB-C hub."
+echo " - Then test:"
+echo "   1) Unplug charger from Port 0, unplug & replug hub on Port 1 (both sides)"
+echo "   2) Plug hub into Port 0 (lower port) for USB host + charging"
 echo " - Safe fallback: Entry 2 ('Safe Mode + Debug F9') & Entry 3"
 echo "   ('Windows 11 ARM') were NOT modified."
 echo " - One-command revert anytime:  sudo w737-rollback-usbc"
