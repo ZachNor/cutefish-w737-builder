@@ -47,16 +47,18 @@ fi
 echo "=== [4/4] Installing W737 uinput On-Screen Keyboard (/usr/local/bin/w737-osk) ==="
 cat << 'OSKBIN' > /usr/local/bin/w737-osk
 #!/usr/bin/env python3
-"""Floating uinput on-screen keyboard that does not steal window focus."""
+"""Floating uinput on-screen keyboard with evdev touch interception."""
 import os
+import selectors
 import signal
 import sys
+import time
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 
-from evdev import UInput, ecodes
-from PyQt6.QtCore import QPoint, Qt
+from evdev import InputDevice, UInput, ecodes, list_devices
+from PyQt6.QtCore import QPoint, QThread, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -157,10 +159,163 @@ def toggle_existing_instance(pid_path: Path) -> bool:
     return False
 
 
+def find_touchscreen() -> InputDevice | None:
+    """Find the physical touchscreen device, ignoring S Pen and W737 virtual devices."""
+    for path in list_devices():
+        try:
+            dev = InputDevice(path)
+        except OSError:
+            continue
+        name_low = (dev.name or "").lower()
+        if "w737" in name_low or "virtual" in name_low:
+            dev.close()
+            continue
+        caps = dev.capabilities()
+        abs_codes = {code for code, _ in caps.get(ecodes.EV_ABS, [])}
+        key_codes = set(caps.get(ecodes.EV_KEY, []))
+        is_mt_touch = (
+            ecodes.ABS_MT_POSITION_X in abs_codes
+            and ecodes.ABS_MT_POSITION_Y in abs_codes
+            and ecodes.BTN_TOUCH in key_codes
+            and ecodes.BTN_TOOL_PEN not in key_codes
+        )
+        if is_mt_touch:
+            return dev
+        dev.close()
+    return None
+
+
+class TouchInterceptor(QThread):
+    """Grab touchscreen via evdev, swallowing OSK taps and forwarding others."""
+
+    touch_press = pyqtSignal(int, int)
+    touch_move = pyqtSignal(int, int)
+    touch_release = pyqtSignal()
+
+    def __init__(self, win: "VirtualKeyboard", screen_geo: tuple[int, int, int, int]) -> None:
+        super().__init__()
+        self._win = win
+        self._screen_geo = screen_geo
+        self._stop = False
+
+    def request_stop(self) -> None:
+        self._stop = True
+
+    def run(self) -> None:
+        while not self._stop:
+            dev = find_touchscreen()
+            if dev is None:
+                time.sleep(2.0)
+                continue
+
+            touch_ui: UInput | None = None
+            grabbed = False
+            try:
+                touch_ui = UInput.from_device(dev, name="W737 Touch Passthrough")
+                dev.grab()
+                grabbed = True
+
+                ax = dev.absinfo(ecodes.ABS_MT_POSITION_X)
+                ay = dev.absinfo(ecodes.ABS_MT_POSITION_Y)
+                min_x, span_x = ax.min, max(1, ax.max - ax.min)
+                min_y, span_y = ay.min, max(1, ay.max - ay.min)
+                sg_x, sg_y, sg_w, sg_h = self._screen_geo
+
+                cur_x, cur_y = min_x, min_y
+                slot = 0
+                has_btn_touch = False
+                btn_down = False
+                mt_down = False
+                prev_down = False
+                swallowing = False
+                frame = []
+
+                sel = selectors.DefaultSelector()
+                sel.register(dev.fd, selectors.EVENT_READ)
+                try:
+                    while not self._stop:
+                        events = sel.select(timeout=0.1)
+                        if not events:
+                            continue
+                        for ev in dev.read():
+                            if ev.type == ecodes.EV_ABS:
+                                if ev.code == ecodes.ABS_MT_SLOT:
+                                    slot = ev.value
+                                elif ev.code == ecodes.ABS_X or (
+                                    ev.code == ecodes.ABS_MT_POSITION_X and slot == 0
+                                ):
+                                    cur_x = ev.value
+                                elif ev.code == ecodes.ABS_Y or (
+                                    ev.code == ecodes.ABS_MT_POSITION_Y and slot == 0
+                                ):
+                                    cur_y = ev.value
+                                elif ev.code == ecodes.ABS_MT_TRACKING_ID and slot == 0:
+                                    mt_down = ev.value >= 0
+                            elif ev.type == ecodes.EV_KEY and ev.code == ecodes.BTN_TOUCH:
+                                has_btn_touch = True
+                                btn_down = bool(ev.value)
+
+                            if ev.type == ecodes.EV_SYN and ev.code == ecodes.SYN_DROPPED:
+                                frame.clear()
+                                continue
+
+                            if ev.type == ecodes.EV_SYN and ev.code == ecodes.SYN_REPORT:
+                                now_down = btn_down if has_btn_touch else mt_down
+                                nx = max(0.0, min(1.0, (cur_x - min_x) / span_x))
+                                ny = max(0.0, min(1.0, (cur_y - min_y) / span_y))
+                                sx = int(sg_x + nx * sg_w)
+                                sy = int(sg_y + ny * sg_h)
+
+                                if not prev_down and now_down:
+                                    wx, wy, ww, wh = self._win.current_rect()
+                                    if wx <= sx < wx + ww and wy <= sy < wy + wh:
+                                        swallowing = True
+                                        self.touch_press.emit(sx, sy)
+                                    else:
+                                        swallowing = False
+                                        for fev in frame:
+                                            touch_ui.write_event(fev)
+                                        touch_ui.write_event(ev)
+                                elif swallowing:
+                                    if not now_down:
+                                        swallowing = False
+                                        self.touch_release.emit()
+                                    else:
+                                        self.touch_move.emit(sx, sy)
+                                else:
+                                    for fev in frame:
+                                        touch_ui.write_event(fev)
+                                    touch_ui.write_event(ev)
+
+                                prev_down = now_down
+                                frame.clear()
+                            else:
+                                frame.append(ev)
+                finally:
+                    sel.close()
+            except OSError:
+                time.sleep(1.0)
+            finally:
+                if grabbed:
+                    try:
+                        dev.ungrab()
+                    except OSError:
+                        pass
+                if touch_ui is not None:
+                    try:
+                        touch_ui.close()
+                    except OSError:
+                        pass
+                try:
+                    dev.close()
+                except OSError:
+                    pass
+
+
 class DragBar(QWidget):
     """Frameless title bar allowing the floating keyboard to be dragged around."""
 
-    def __init__(self, parent_window: QWidget) -> None:
+    def __init__(self, parent_window: "VirtualKeyboard") -> None:
         super().__init__(parent_window)
         self._win = parent_window
         self._drag_offset: QPoint | None = None
@@ -189,11 +344,15 @@ class VirtualKeyboard(QWidget):
         super().__init__()
         self._ui = ui
         self._active_mods: set[int] = set()
+        self._pressed_btn: QPushButton | None = None
         self._key_buttons: list[tuple[QPushButton, str, str, int, str]] = []
+        self._button_map: dict[QPushButton, tuple[int, str]] = {}
+        self._rect: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._touch_drag_offset: QPoint | None = None
 
         self.setWindowTitle("W737 Keyboard")
         self.setWindowFlags(
-            Qt.WindowType.Tool
+            Qt.WindowType.X11BypassWindowManagerHint
             | Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.WindowDoesNotAcceptFocus
@@ -214,25 +373,25 @@ class VirtualKeyboard(QWidget):
         root.setContentsMargins(12, 8, 12, 12)
         root.setSpacing(6)
 
-        bar = DragBar(self)
-        bar_layout = QHBoxLayout(bar)
+        self._bar = DragBar(self)
+        bar_layout = QHBoxLayout(self._bar)
         bar_layout.setContentsMargins(6, 0, 0, 0)
-        title = QLabel("W737 Keyboard — drag to move", bar)
+        title = QLabel("W737 Keyboard — drag to move", self._bar)
         title.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         title.setStyleSheet("color: #cfd8e3; font-size: 13px; font-weight: 600;")
-        close_btn = QPushButton("✕", bar)
-        close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        close_btn.setFixedSize(38, 28)
-        close_btn.setStyleSheet(
+        self._close_btn = QPushButton("✕", self._bar)
+        self._close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._close_btn.setFixedSize(38, 28)
+        self._close_btn.setStyleSheet(
             "QPushButton { background: rgba(255,255,255,0.10); color: #ffffff; border: none; "
             "border-radius: 7px; font-size: 15px; font-weight: 700; }"
             "QPushButton:pressed { background: #e5484d; }"
         )
-        close_btn.clicked.connect(self.close)
+        self._close_btn.clicked.connect(QApplication.quit)
         bar_layout.addWidget(title)
         bar_layout.addStretch()
-        bar_layout.addWidget(close_btn)
-        root.addWidget(bar)
+        bar_layout.addWidget(self._close_btn)
+        root.addWidget(self._bar)
 
         for row in ROWS:
             h = QHBoxLayout()
@@ -246,6 +405,7 @@ class VirtualKeyboard(QWidget):
                 )
                 h.addWidget(btn, stretch)
                 self._key_buttons.append((btn, label, shift_label, code, kind))
+                self._button_map[btn] = (code, kind)
             root.addLayout(h)
 
         panel.setStyleSheet(
@@ -254,11 +414,70 @@ class VirtualKeyboard(QWidget):
         )
         self._refresh_buttons()
 
+    def current_rect(self) -> tuple[int, int, int, int]:
+        return self._rect
+
+    def _sync_rect(self) -> None:
+        g = self.geometry()
+        self._rect = (g.x(), g.y(), g.width(), g.height())
+
+    def moveEvent(self, event) -> None:  # type: ignore[override]
+        super().moveEvent(event)
+        self._sync_rect()
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._sync_rect()
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        self._sync_rect()
+
+    def on_touch_press(self, sx: int, sy: int) -> None:
+        local = QPoint(sx - self.x(), sy - self.y())
+        widget = self.childAt(local)
+        btn: QPushButton | None = None
+        cur = widget
+        while cur is not None:
+            if isinstance(cur, QPushButton):
+                btn = cur
+                break
+            cur = cur.parentWidget()
+
+        if btn is self._close_btn:
+            QApplication.quit()
+            return
+
+        if btn is not None and btn in self._button_map:
+            self._pressed_btn = btn
+            code, kind = self._button_map[btn]
+            self._refresh_buttons()
+            self._handle_key(code, kind)
+            return
+
+        if local.y() <= self._bar.y() + self._bar.height() + 8:
+            self._touch_drag_offset = QPoint(sx - self.x(), sy - self.y())
+
+    def on_touch_move(self, sx: int, sy: int) -> None:
+        if self._touch_drag_offset is not None:
+            self.move(sx - self._touch_drag_offset.x(), sy - self._touch_drag_offset.y())
+
+    def on_touch_release(self) -> None:
+        self._touch_drag_offset = None
+        if self._pressed_btn is not None:
+            self._pressed_btn = None
+            self._refresh_buttons()
+
     def _refresh_buttons(self) -> None:
         shifted = ecodes.KEY_LEFTSHIFT in self._active_mods
         for btn, label, shift_label, code, kind in self._key_buttons:
             btn.setText(shift_label if shifted else label)
-            if kind == "accent":
+            if btn is self._pressed_btn:
+                btn.setStyleSheet(
+                    "QPushButton { background: #60a5fa; color: #ffffff; border: none; "
+                    "border-radius: 10px; font-size: 17px; font-weight: 700; }"
+                )
+            elif kind == "accent":
                 btn.setStyleSheet(
                     "QPushButton { background: #2f7df6; color: #ffffff; border: none; "
                     "border-radius: 10px; font-size: 16px; font-weight: 700; }"
@@ -314,19 +533,41 @@ def main() -> int:
     pid_path.write_text(str(os.getpid()), encoding="utf-8")
     all_codes = sorted({code for row in ROWS for (_l, _s, code, _st, _k) in row})
     ui = UInput({ecodes.EV_KEY: all_codes}, name="W737 Virtual Keyboard")
+    interceptor: TouchInterceptor | None = None
     try:
         app = QApplication(sys.argv)
+        app.setQuitOnLastWindowClosed(True)
         signal.signal(signal.SIGTERM, lambda *_args: app.quit())
+        signal.signal(signal.SIGINT, lambda *_args: app.quit())
+
         win = VirtualKeyboard(ui)
-        screen = app.primaryScreen().availableGeometry()
-        width = min(screen.width() - 40, 1280)
+        full_screen = app.primaryScreen().geometry()
+        avail = app.primaryScreen().availableGeometry()
+        width = min(avail.width() - 40, 1280)
         height = 350
-        x = screen.x() + (screen.width() - width) // 2
-        y = screen.y() + screen.height() - height - 12
+        x = avail.x() + (avail.width() - width) // 2
+        y = avail.y() + avail.height() - height - 12
         win.setGeometry(x, y, width, height)
         win.show()
+
+        screen_tuple = (
+            full_screen.x(),
+            full_screen.y(),
+            full_screen.width(),
+            full_screen.height(),
+        )
+        interceptor = TouchInterceptor(win, screen_tuple)
+        interceptor.touch_press.connect(win.on_touch_press)
+        interceptor.touch_move.connect(win.on_touch_move)
+        interceptor.touch_release.connect(win.on_touch_release)
+        app.aboutToQuit.connect(interceptor.request_stop)
+        interceptor.start()
+
         return app.exec()
     finally:
+        if interceptor is not None:
+            interceptor.request_stop()
+            interceptor.wait(1000)
         try:
             ui.close()
         except OSError:
