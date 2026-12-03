@@ -248,7 +248,7 @@ systemctl daemon-reload
 systemctl enable w737-spen-bridge.service w737-device-control.service
 systemctl restart w737-spen-bridge.service
 
-echo "=== [3/6] Fixing wlan0 IP, adding Rotate toggle in W737 Control ==="
+echo "=== [3/7] Fixing wlan0 IP, Android-native Rotate & Pitch-Black Screen Off in W737 Control ==="
 if [[ -f /usr/local/sbin/w737-device-control ]]; then
   python3 - << 'IPPATCH'
 from pathlib import Path
@@ -271,36 +271,35 @@ if old in src:
 IPPATCH
   python3 - << 'ROTPATCH'
 from pathlib import Path
+import re
 
 p = Path("/usr/local/sbin/w737-device-control")
 src = p.read_text(encoding="utf-8")
-if "def rotate_display(" not in src:
+
+new_rot_helper = (
+    'def rotate_display(transform: str) -> tuple[bool, str]:\n'
+    '    rot_map = {"normal": "0", "0": "0", "90": "1", "1": "1", "180": "2", "2": "2", "270": "3", "3": "3"}\n'
+    '    rot = rot_map.get(str(transform).strip())\n'
+    '    if rot is None:\n'
+    '        return False, "invalid transform"\n'
+    '    rc, _, err = run_cmd(\n'
+    '        ["waydroid", "shell", "--", "sh", "-c", f"settings put system accelerometer_rotation 0; wm user-rotation lock {rot}"],\n'
+    '        timeout=5,\n'
+    '    )\n'
+    '    return rc == 0, err\n\n'
+)
+
+changed = False
+if "def rotate_display(" in src:
+    updated = re.sub(r"def rotate_display\(.*?\n(?=\n*def find_backlight)", new_rot_helper + "\n", src, count=1, flags=re.S)
+    if updated != src:
+        src = updated
+        changed = True
+else:
     replacements = [
         (
             'def find_backlight() -> Path | None:',
-            'def rotate_display(transform: str) -> tuple[bool, str]:\n'
-            '    valid = {"normal", "90", "180", "270"}\n'
-            '    if transform not in valid:\n'
-            '        return False, "invalid transform"\n'
-            '    try:\n'
-            '        pw = pwd.getpwnam("tablet")\n'
-            '        env_prefix = f"XDG_RUNTIME_DIR=/run/user/{pw.pw_uid} WAYLAND_DISPLAY=wayland-0 "\n'
-            '        _, out, _ = run_cmd(["su", "-s", "/bin/sh", "tablet", "-c", env_prefix + "wlr-randr"], timeout=4)\n'
-            '        output_name = "DSI-1"\n'
-            '        for line in out.splitlines():\n'
-            '            if line and not line[0].isspace():\n'
-            '                cand = re.sub(r"[^A-Za-z0-9_.:-]", "", line.split()[0])\n'
-            '                if cand:\n'
-            '                    output_name = cand\n'
-            '                break\n'
-            '        rc, _, err = run_cmd(\n'
-            '            ["su", "-s", "/bin/sh", "tablet", "-c", f"{env_prefix}wlr-randr --output {output_name} --transform {transform}"],\n'
-            '            timeout=5,\n'
-            '        )\n'
-            '        return rc == 0, err\n'
-            '    except Exception as exc:\n'
-            '        return False, str(exc)\n\n\n'
-            'def find_backlight() -> Path | None:',
+            new_rot_helper + '\ndef find_backlight() -> Path | None:',
         ),
         (
             '        elif path == "/api/power":',
@@ -332,13 +331,43 @@ if "def rotate_display(" not in src:
         raise RuntimeError(f"ROTPATCH target(s) missing: {missing}")
     for old, new in replacements:
         src = src.replace(old, new, 1)
+    changed = True
+
+old_screen_off = (
+    '            if act == "screen_off":\n'
+    '                bl = find_backlight()\n'
+    '                if bl:\n'
+    '                    cur = (bl / "brightness").read_text().strip()\n'
+    '                    if cur.isdigit() and int(cur) > 0:\n'
+    '                        BRIGHTNESS_SAVE.write_text(cur + "\\n", encoding="utf-8")\n'
+    '                    (bl / "brightness").write_text("0\\n", encoding="utf-8")\n'
+    '                self._send_json(HTTPStatus.OK, {"ok": True})'
+)
+new_screen_off = (
+    '            if act == "screen_off":\n'
+    '                bl = find_backlight()\n'
+    '                if bl:\n'
+    '                    cur = (bl / "brightness").read_text().strip()\n'
+    '                    if cur.isdigit() and int(cur) > 0:\n'
+    '                        BRIGHTNESS_SAVE.write_text(cur + "\\n", encoding="utf-8")\n'
+    '                    (bl / "brightness").write_text("0\\n", encoding="utf-8")\n'
+    '                    if (bl / "bl_power").exists():\n'
+    '                        (bl / "bl_power").write_text("4\\n", encoding="utf-8")\n'
+    '                subprocess.Popen(["waydroid", "shell", "--", "input", "keyevent", "223"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n'
+    '                self._send_json(HTTPStatus.OK, {"ok": True})'
+)
+if old_screen_off in src:
+    src = src.replace(old_screen_off, new_screen_off, 1)
+    changed = True
+
+if changed:
     p.write_text(src, encoding="utf-8", newline="\n")
-    print("Patched w737-device-control with /api/rotate + Xoay Ngang / Xoay Doc")
+    print("Patched w737-device-control with Android-native /api/rotate + bl_power sleep")
 ROTPATCH
   systemctl restart w737-device-control.service || true
 fi
 
-echo "=== [4/6] Fixing persistent Waydroid input props (no double-typing) ==="
+echo "=== [4/7] Fixing persistent Waydroid input props (no double-typing) ==="
 if [[ -f /usr/local/sbin/w737-waydroid-init ]]; then
   python3 - << 'WDINITPATCH'
 from pathlib import Path
@@ -385,10 +414,10 @@ for prop_path in (
     print(f"Updated {prop_path}: cursor_on_subsurface=true, uevent=false")
 CURSORPROP
 
-echo "=== [5/6] Updating button daemon (screen-off touch lock + native Android volume) ==="
+echo "=== [5/7] Updating button daemon (bl_power=4 + KEYCODE_SLEEP/WAKEUP + touch lock + native volume) ==="
 cat << 'BTNDMN' > /usr/local/sbin/w737-button-daemon
 #!/usr/bin/env python3
-"""Handle Galaxy Book2 physical Power (short=screen toggle + touch lock, long=poweroff).
+"""Handle Galaxy Book2 physical Power (short=bl_power+KEYCODE_SLEEP/WAKEUP+touch lock, long=poweroff).
 Volume keys pass straight through to Waydroid/Android for native Volume HUD."""
 from pathlib import Path
 import select
@@ -416,6 +445,13 @@ def is_screen_off() -> bool:
     bl = find_backlight()
     if not bl:
         return False
+    bl_pwr_path = bl / "bl_power"
+    if bl_pwr_path.exists():
+        try:
+            if int(bl_pwr_path.read_text().strip()) != 0:
+                return True
+        except (OSError, ValueError):
+            pass
     try:
         return int((bl / "brightness").read_text().strip()) == 0
     except (OSError, ValueError):
@@ -431,10 +467,35 @@ def toggle_screen() -> bool:
         mx = int((bl / "max_brightness").read_text().strip())
     except (OSError, ValueError):
         return False
-    if cur > 0:
+
+    bl_pwr_path = bl / "bl_power"
+    bl_pwr = 0
+    if bl_pwr_path.exists():
+        try:
+            bl_pwr = int(bl_pwr_path.read_text().strip())
+        except (OSError, ValueError):
+            bl_pwr = 0
+
+    if cur > 0 and bl_pwr == 0:
         BRIGHTNESS_SAVE.write_text(f"{cur}\n", encoding="utf-8")
         (bl / "brightness").write_text("0\n", encoding="utf-8")
+        if bl_pwr_path.exists():
+            try:
+                bl_pwr_path.write_text("4\n", encoding="utf-8")
+            except OSError:
+                pass
+        subprocess.Popen(
+            ["waydroid", "shell", "--", "input", "keyevent", "223"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         return True
+
+    if bl_pwr_path.exists():
+        try:
+            bl_pwr_path.write_text("0\n", encoding="utf-8")
+        except OSError:
+            pass
     target = max(1, round(mx * 0.45))
     if BRIGHTNESS_SAVE.is_file():
         try:
@@ -443,6 +504,11 @@ def toggle_screen() -> bool:
         except ValueError:
             pass
     (bl / "brightness").write_text(f"{min(mx, target)}\n", encoding="utf-8")
+    subprocess.Popen(
+        ["waydroid", "shell", "--", "input", "keyevent", "224"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
     return False
 
 
@@ -577,22 +643,161 @@ BTNDMN
 chmod +x /usr/local/sbin/w737-button-daemon
 systemctl restart w737-button-daemon.service || true
 
+echo "=== [6/7] Installing real battery sync + Android lockscreen + 0.5x animations ==="
+cat << 'BATSYNC' > /usr/local/sbin/w737-battery-sync
+#!/usr/bin/env python3
+"""Sync Galaxy Book2 hardware battery/charger state into Android dumpsys battery."""
+from pathlib import Path
+import subprocess
+import time
+
+POWER_SUPPLY = Path("/sys/class/power_supply")
+STATUS_MAP = {
+    "Charging": 2,
+    "Discharging": 3,
+    "Not charging": 4,
+    "Full": 5,
+}
+
+
+def read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def read_battery_state() -> tuple[int, int, int, int | None, int | None] | None:
+    if not POWER_SUPPLY.is_dir():
+        return None
+    bat_dir: Path | None = None
+    usb_online = False
+    for entry in sorted(POWER_SUPPLY.iterdir()):
+        ps_type = read_text(entry / "type")
+        if ps_type == "Battery" and bat_dir is None:
+            bat_dir = entry
+        elif ps_type in ("USB", "Mains") and read_text(entry / "online") == "1":
+            usb_online = True
+    if bat_dir is None:
+        return None
+
+    cap_str = read_text(bat_dir / "capacity")
+    if not cap_str.isdigit():
+        return None
+    cap = max(0, min(100, int(cap_str)))
+    raw_status = read_text(bat_dir / "status")
+    st_code = STATUS_MAP.get(raw_status, 1)
+    ac_on = 1 if (usb_online or raw_status in ("Charging", "Full")) else 0
+
+    temp_val: int | None = None
+    temp_str = read_text(bat_dir / "temp")
+    if temp_str.lstrip("-").isdigit():
+        temp_val = int(temp_str)
+
+    volt_mv: int | None = None
+    volt_str = read_text(bat_dir / "voltage_now")
+    if volt_str.isdigit():
+        volt_mv = int(volt_str) // 1000
+
+    return (cap, st_code, ac_on, temp_val, volt_mv)
+
+
+def waydroid_running() -> bool:
+    try:
+        r = subprocess.run(["waydroid", "status"], capture_output=True, text=True, timeout=4, check=False)
+        return "RUNNING" in r.stdout
+    except Exception:
+        return False
+
+
+def main() -> None:
+    last_core: tuple[int, int, int] | None = None
+    last_sync_at = 0.0
+
+    while True:
+        state = read_battery_state()
+        if state is None or not waydroid_running():
+            last_core = None
+            time.sleep(2.0)
+            continue
+
+        cap, st_code, ac_on, temp_val, volt_mv = state
+        core = (cap, st_code, ac_on)
+        now = time.monotonic()
+        if core != last_core or (now - last_sync_at) >= 60.0:
+            cmds = [
+                "dumpsys battery set present 1",
+                f"dumpsys battery set level {cap}",
+                f"dumpsys battery set status {st_code}",
+                f"dumpsys battery set ac {ac_on}",
+                "dumpsys battery set usb 0",
+            ]
+            if temp_val is not None:
+                cmds.append(f"dumpsys battery set temp {temp_val}")
+            if volt_mv is not None and volt_mv > 0:
+                cmds.append(f"dumpsys battery set voltage {volt_mv}")
+            try:
+                r = subprocess.run(
+                    ["waydroid", "shell", "--", "sh", "-c", "; ".join(cmds)],
+                    capture_output=True,
+                    timeout=6,
+                    check=False,
+                )
+                if r.returncode == 0:
+                    last_core = core
+                    last_sync_at = now
+            except Exception:
+                pass
+
+        time.sleep(10.0)
+
+
+if __name__ == "__main__":
+    main()
+BATSYNC
+chmod +x /usr/local/sbin/w737-battery-sync
+
+cat << 'BATSYNCSVC' > /etc/systemd/system/w737-battery-sync.service
+[Unit]
+Description=W737 Hardware Battery Sync to Android
+After=waydroid-container.service
+Wants=waydroid-container.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/w737-battery-sync
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+BATSYNCSVC
+
+systemctl daemon-reload
+systemctl enable w737-battery-sync.service
+systemctl restart w737-battery-sync.service || true
+
 if id tablet >/dev/null 2>&1; then
   TABLET_UID="$(id -u tablet)"
+  su -s /bin/sh tablet -c "XDG_RUNTIME_DIR=/run/user/$TABLET_UID WAYLAND_DISPLAY=wayland-0 wlr-randr --output DPI-1 --transform normal" >/dev/null 2>&1 || true
+  su -s /bin/sh tablet -c "XDG_RUNTIME_DIR=/run/user/$TABLET_UID WAYLAND_DISPLAY=wayland-0 wlr-randr --output DSI-1 --transform normal" >/dev/null 2>&1 || true
   su -s /bin/sh tablet -c "XDG_RUNTIME_DIR=/run/user/$TABLET_UID wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 && wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 1.0" >/dev/null 2>&1 || true
 fi
 
 if waydroid status 2>/dev/null | grep -qi RUNNING; then
+  waydroid shell -- locksettings set-disabled false >/dev/null 2>&1 || true
   for k in window_animation_scale transition_animation_scale animator_duration_scale; do
     waydroid shell -- settings put global "$k" 0.5 >/dev/null 2>&1 || true
   done
-  echo "Applied 0.5x Android animation scale"
+  echo "Enabled native Android lockscreen + 0.5x animation scale"
 fi
 
 echo ""
-echo "=== [6/6] Service status & Port 0 (lower USB-C) diagnostics ==="
+echo "=== [7/7] Service status & Port 0 (lower USB-C) diagnostics ==="
 echo "w737-device-control: $(systemctl is-active w737-device-control.service || true)"
 echo "w737-spen-bridge:    $(systemctl is-active w737-spen-bridge.service || true)"
+echo "w737-button-daemon:  $(systemctl is-active w737-button-daemon.service || true)"
+echo "w737-battery-sync:   $(systemctl is-active w737-battery-sync.service || true)"
 ls -la /sys/class/typec_mux/ || true
 dmesg | grep -iE "12-0033|12-001a|typec|sm5508|vbus_port0|registered typec port" | tail -n 35 || true
 echo ""
