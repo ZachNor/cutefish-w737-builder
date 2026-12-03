@@ -587,6 +587,8 @@ def main() -> int:
 
     print("[W737 First Boot] Updating initramfs with Qualcomm firmware (LZ4)...")
     subprocess.run(["update-initramfs", "-u", "-k", "all"], env={**os.environ, "TMPDIR": "/tmp"}, check=True)
+    if os.access("/etc/initramfs/post-update.d/99-w737-esp-sync", os.X_OK):
+        subprocess.run(["/etc/initramfs/post-update.d/99-w737-esp-sync"], check=False)
 
     digest = h.hexdigest()
     with open(HASH_STAMP, "w", encoding="utf-8") as fh:
@@ -902,7 +904,14 @@ if __name__ == "__main__":
 PEPATCH
   chmod +x /usr/local/sbin/w737-patch-vmlinuz-pe
 
-  mkdir -p /etc/initramfs/post-update.d
+  mkdir -p /etc/initramfs/post-update.d /etc/kernel/postinst.d /etc/apt/apt.conf.d /etc/modules-load.d /etc/udev/rules.d
+  cat << "UINMOD" > /etc/modules-load.d/uinput.conf
+uinput
+UINMOD
+  cat << "UINRULE" > /etc/udev/rules.d/99-w737-uinput.rules
+KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660"
+UINRULE
+
   cat << "ESPSYNC" > /etc/initramfs/post-update.d/99-w737-esp-sync
 #!/bin/sh
 set -eu
@@ -921,6 +930,11 @@ fi
 exit 0
 ESPSYNC
   chmod +x /etc/initramfs/post-update.d/99-w737-esp-sync
+  ln -sf /etc/initramfs/post-update.d/99-w737-esp-sync /etc/kernel/postinst.d/zz-w737-esp-sync
+
+  cat << "APTSYNC" > /etc/apt/apt.conf.d/99-w737-esp-sync
+DPkg::Post-Invoke { "I=$(ls -1 /boot/initrd.img-* 2>/dev/null | sort -V | tail -n 1); V=$(ls -1 /boot/vmlinuz-* 2>/dev/null | sort -V | tail -n 1); if [ -n \"$I\" ] && [ \"$I\" -nt /boot/efi/w737-boot/initrd.img ] || [ -n \"$V\" ] && [ \"$V\" -nt /boot/efi/w737-boot/vmlinuz ]; then /etc/initramfs/post-update.d/99-w737-esp-sync; fi"; };
+APTSYNC
 
   depmod -a "${KVER}"
   update-initramfs -u -k "${KVER}"

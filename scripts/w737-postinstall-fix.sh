@@ -80,6 +80,16 @@ dkms install -m gb2-power -v 1.0 -k "${KVER}" --force
 depmod -a "${KVER}"
 TMPDIR=/tmp update-initramfs -u -k "${KVER}"
 
+mkdir -p /etc/kernel/postinst.d /etc/apt/apt.conf.d
+if [[ -x /etc/initramfs/post-update.d/99-w737-esp-sync ]]; then
+  /etc/initramfs/post-update.d/99-w737-esp-sync || true
+  ln -sf /etc/initramfs/post-update.d/99-w737-esp-sync /etc/kernel/postinst.d/zz-w737-esp-sync
+fi
+
+cat << 'APTSYNC' > /etc/apt/apt.conf.d/99-w737-esp-sync
+DPkg::Post-Invoke { "I=$(ls -1 /boot/initrd.img-* 2>/dev/null | sort -V | tail -n 1); V=$(ls -1 /boot/vmlinuz-* 2>/dev/null | sort -V | tail -n 1); if [ -n \"$I\" ] && [ \"$I\" -nt /boot/efi/w737-boot/initrd.img ] || [ -n \"$V\" ] && [ \"$V\" -nt /boot/efi/w737-boot/vmlinuz ]; then /etc/initramfs/post-update.d/99-w737-esp-sync; fi"; };
+APTSYNC
+
 echo "=== [4/6] Installing S Pen (W9013) cursor bridge service ==="
 cat << 'SPEN' > /usr/local/sbin/w737-spen-bridge
 #!/usr/bin/env python3
