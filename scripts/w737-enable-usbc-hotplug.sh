@@ -168,9 +168,9 @@ def set_own_prop(node_text: str, prop: str, stmt: str, indent: str = "\t\t\t\t\t
                         closing_idx = len(out) - 1
 
     if not replaced:
-        if closing_idx < 0:
-            raise RuntimeError(f"Could not find closing brace while setting {prop}")
-        out.insert(closing_idx, f"{indent}{stmt}\n")
+        if closing_idx < 0 or not out or "{" not in out[0]:
+            raise RuntimeError(f"Could not find opening/closing brace while setting {prop}")
+        out.insert(1, f"{indent}{stmt}\n")
     return "".join(out)
 
 
