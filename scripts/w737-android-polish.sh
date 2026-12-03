@@ -6,7 +6,7 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
-echo "=== [1/3] Fixing Qualcomm wcd934x audio popping (PipeWire + WirePlumber) ==="
+echo "=== [1/4] Fixing Qualcomm wcd934x audio popping (PipeWire + WirePlumber) ==="
 mkdir -p /etc/wireplumber/wireplumber.conf.d /etc/pipewire/pipewire.conf.d /etc/pipewire/pipewire-pulse.conf.d
 
 cat << 'WPNOPOP' > /etc/wireplumber/wireplumber.conf.d/51-w737-no-pop.conf
@@ -51,7 +51,7 @@ if id -u tablet >/dev/null 2>&1; then
   fi
 fi
 
-echo "=== [2/3] Installing Wacom W9013 S Pen direct touch bridge for Cage + Waydroid ==="
+echo "=== [2/4] Installing Wacom W9013 S Pen direct touch bridge for Cage + Waydroid ==="
 cat << 'SPEN' > /usr/local/sbin/w737-spen-bridge
 #!/usr/bin/env python3
 """Bridge Wacom W9013 stylus events to a direct MT touch uinput device for Cage + Waydroid."""
@@ -95,24 +95,36 @@ def run_bridge() -> None:
             continue
 
         ui: UInput | None = None
+        grabbed = False
         try:
             abs_x = dev.absinfo(ecodes.ABS_X)
             abs_y = dev.absinfo(ecodes.ABS_Y)
             x_info = AbsInfo(0, abs_x.min, abs_x.max, 0, 0, abs_x.resolution)
             y_info = AbsInfo(0, abs_y.min, abs_y.max, 0, 0, abs_y.resolution)
 
+            try:
+                dev.grab()
+                grabbed = True
+            except OSError:
+                grabbed = False
+
             cap = {
                 ecodes.EV_KEY: [ecodes.BTN_TOUCH],
                 ecodes.EV_ABS: [
                     (ecodes.ABS_X, x_info),
                     (ecodes.ABS_Y, y_info),
-                    (ecodes.ABS_MT_SLOT, AbsInfo(0, 0, 0, 0, 0, 0)),
+                    (ecodes.ABS_MT_SLOT, AbsInfo(0, 0, 9, 0, 0, 0)),
                     (ecodes.ABS_MT_TRACKING_ID, AbsInfo(0, 0, 65535, 0, 0, 0)),
                     (ecodes.ABS_MT_POSITION_X, x_info),
                     (ecodes.ABS_MT_POSITION_Y, y_info),
                 ],
             }
             ui = UInput(cap, name="W737 S Pen Touch", input_props=[ecodes.INPUT_PROP_DIRECT])
+            print(
+                f"w737-spen-bridge: grabbed={grabbed} {dev.path} ({dev.name}) "
+                f"X={abs_x.min}..{abs_x.max} Y={abs_y.min}..{abs_y.max}",
+                flush=True,
+            )
 
             cur_x = abs_x.value
             cur_y = abs_y.value
@@ -168,6 +180,11 @@ def run_bridge() -> None:
                     ui.close()
                 except OSError:
                     pass
+            if grabbed:
+                try:
+                    dev.ungrab()
+                except OSError:
+                    pass
             try:
                 dev.close()
             except OSError:
@@ -196,10 +213,35 @@ WantedBy=multi-user.target
 SPENSVC
 
 systemctl daemon-reload
-systemctl enable --now w737-spen-bridge.service w737-device-control.service
+systemctl enable w737-spen-bridge.service w737-device-control.service
+systemctl restart w737-spen-bridge.service
+
+echo "=== [3/4] Fixing wlan0 IP display in W737 Control ==="
+if [[ -f /usr/local/sbin/w737-device-control ]]; then
+  python3 - << 'IPPATCH'
+from pathlib import Path
+
+p = Path("/usr/local/sbin/w737-device-control")
+src = p.read_text(encoding="utf-8")
+old = (
+    '    _, ip_out, _ = run_cmd(["hostname", "-I"])\n'
+    '    return {"state": state, "ssid": conn, "ip": ip_out.split()[0] if ip_out else ""}'
+)
+new = (
+    '    _, ip_out, _ = run_cmd(["ip", "-4", "-o", "addr", "show", "dev", "wlan0"])\n'
+    '    m_ip = re.search(r"\\binet\\s+(\\d+\\.\\d+\\.\\d+\\.\\d+)", ip_out)\n'
+    '    ip = m_ip.group(1) if m_ip else ""\n'
+    '    return {"state": state, "ssid": conn, "ip": ip}'
+)
+if old in src:
+    p.write_text(src.replace(old, new, 1), encoding="utf-8", newline="\n")
+    print("Patched w737-device-control to show wlan0 IP")
+IPPATCH
+  systemctl restart w737-device-control.service || true
+fi
 
 echo ""
-echo "=== [3/3] Service status & Port 0 (lower USB-C) diagnostics ==="
+echo "=== [4/4] Service status & Port 0 (lower USB-C) diagnostics ==="
 echo "w737-device-control: $(systemctl is-active w737-device-control.service || true)"
 echo "w737-spen-bridge:    $(systemctl is-active w737-spen-bridge.service || true)"
 ls -la /sys/class/typec_mux/ || true
