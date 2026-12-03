@@ -544,33 +544,87 @@ from pathlib import Path
 usbc_path = Path("/usr/src/gb2-power-1.0/usbc/gb2_usbc.c")
 src = usbc_path.read_text(encoding="utf-8")
 
-old = (
-    "\t\t\tif (s->slot != 0) {\n"
-    "\t\t\t\tgb2_s2m_provider_switch(s, true);\n"
-    "\t\t\t\tgb2_path_update(s);\n"
-    "\t\t\t}"
-)
-new = (
-    "\t\t\tif (s->slot != 0) {\n"
-    "\t\t\t\tmutex_lock(&gb2_path_lock);\n"
-    "\t\t\t\tgb2_s2m_consumer_switch(s, false);\n"
-    "\t\t\t\tif (gb2_path_owner == s) {\n"
-    "\t\t\t\t\tgb2_path_owner = NULL;\n"
-    "\t\t\t\t\tpower_supply_changed(s->psy);\n"
-    "\t\t\t\t}\n"
-    "\t\t\t\tmsleep(50);\n"
-    "\t\t\t\tgb2_s2m_provider_switch(s, true);\n"
-    "\t\t\t\tmutex_unlock(&gb2_path_lock);\n"
-    "\t\t\t\tgb2_path_update(s);\n"
-    "\t\t\t}"
-)
+patches = [
+    (
+        "Port 1 consumer/path-owner release before provider_switch(true)",
+        (
+            "\t\t\tif (s->slot != 0) {\n"
+            "\t\t\t\tgb2_s2m_provider_switch(s, true);\n"
+            "\t\t\t\tgb2_path_update(s);\n"
+            "\t\t\t}"
+        ),
+        (
+            "\t\t\tif (s->slot != 0) {\n"
+            "\t\t\t\tmutex_lock(&gb2_path_lock);\n"
+            "\t\t\t\tgb2_s2m_consumer_switch(s, false);\n"
+            "\t\t\t\tif (gb2_path_owner == s) {\n"
+            "\t\t\t\t\tgb2_path_owner = NULL;\n"
+            "\t\t\t\t\tpower_supply_changed(s->psy);\n"
+            "\t\t\t\t}\n"
+            "\t\t\t\tmsleep(50);\n"
+            "\t\t\t\tgb2_s2m_provider_switch(s, true);\n"
+            "\t\t\t\tmutex_unlock(&gb2_path_lock);\n"
+            "\t\t\t\tgb2_path_update(s);\n"
+            "\t\t\t}"
+        ),
+    ),
+    (
+        "-EPROBE_DEFER handling for fwnode_typec_switch_get / fwnode_typec_mux_get",
+        (
+            "\ts->sw = fwnode_typec_switch_get(dev_fwnode(dev));\n"
+            "\tif (IS_ERR(s->sw)) {\n"
+            "\t\tdev_dbg(dev, \"no typec switch: %ld\\n\", PTR_ERR(s->sw));\n"
+            "\t\ts->sw = NULL;\n"
+            "\t}\n"
+            "\ts->mux = fwnode_typec_mux_get(dev_fwnode(dev));\n"
+            "\tif (IS_ERR(s->mux)) {\n"
+            "\t\tdev_dbg(dev, \"no typec mux: %ld\\n\", PTR_ERR(s->mux));\n"
+            "\t\ts->mux = NULL;\n"
+            "\t}"
+        ),
+        (
+            "\ts->sw = fwnode_typec_switch_get(dev_fwnode(dev));\n"
+            "\tif (IS_ERR(s->sw)) {\n"
+            "\t\tret = PTR_ERR(s->sw);\n"
+            "\t\ts->sw = NULL;\n"
+            "\t\tif (ret == -EPROBE_DEFER) {\n"
+            "\t\t\tfwnode_handle_put(connector);\n"
+            "\t\t\treturn dev_err_probe(dev, ret, \"waiting for typec switch\\n\");\n"
+            "\t\t}\n"
+            "\t\tdev_dbg(dev, \"no typec switch: %d\\n\", ret);\n"
+            "\t}\n"
+            "\ts->mux = fwnode_typec_mux_get(dev_fwnode(dev));\n"
+            "\tif (IS_ERR(s->mux)) {\n"
+            "\t\tret = PTR_ERR(s->mux);\n"
+            "\t\ts->mux = NULL;\n"
+            "\t\tif (ret == -EPROBE_DEFER) {\n"
+            "\t\t\ttypec_switch_put(s->sw);\n"
+            "\t\t\ts->sw = NULL;\n"
+            "\t\t\tfwnode_handle_put(connector);\n"
+            "\t\t\treturn dev_err_probe(dev, ret, \"waiting for typec mux\\n\");\n"
+            "\t\t}\n"
+            "\t\tdev_dbg(dev, \"no typec mux: %d\\n\", ret);\n"
+            "\t}"
+        ),
+    ),
+    (
+        "probe diagnostic handles log",
+        "\tdev_info(dev, \"registered typec port\\n\");",
+        (
+            "\tdev_info(dev, \"registered typec port (sw=%d mux=%d vbus=%d muic=%d)\\n\",\n"
+            "\t\t !!s->sw, !!s->mux, !!s->vbus, !!s->muic);"
+        ),
+    ),
+]
 
-count = src.count(old)
-if count != 1:
-    raise RuntimeError(f"Expected 1 occurrence of Port 1 provider/path snippet in gb2_usbc.c, found {count}")
+for desc, old, new in patches:
+    count = src.count(old)
+    if count != 1:
+        raise RuntimeError(f"Expected 1 occurrence for {desc} in gb2_usbc.c, found {count}")
+    src = src.replace(old, new, 1)
+    print(f"Patched gb2_usbc.c: {desc}")
 
-usbc_path.write_text(src.replace(old, new, 1), encoding="utf-8", newline="\n")
-print("Patched gb2_usbc.c: released Port 1 consumer switch & path owner before provider_switch(true)")
+usbc_path.write_text(src, encoding="utf-8", newline="\n")
 USBCPATCH
 
 if ! grep -q "req_mv == 0 && req_ma == 0" /usr/src/gb2-power-1.0/charger/gb2-charger.c; then
