@@ -2182,22 +2182,25 @@ fi
 
 ROOT_DEV="$(findmnt -n -o SOURCE /)"
 SRC_DISK="/dev/$(lsblk -no pkname "${ROOT_DEV}" | head -n 1)"
-TARGET_DISK="/dev/sda"
+TARGET_DISK="$(lsblk -bdnrpo NAME,SIZE,TYPE,MODEL | awk '$3=="disk" && $2 > 80000000000 && $0 ~ /KLUDG4U1EA/ {print $1}' | head -n 1)"
+
+if [[ -z "${TARGET_DISK}" || ! -b "${TARGET_DISK}" ]]; then
+  echo "ERROR: Main >80 GiB SAMSUNG KLUDG4U1EA UFS disk not found!" >&2
+  lsblk -d -o NAME,SIZE,MODEL >&2
+  exit 1
+fi
 
 if [[ "${SRC_DISK}" == "${TARGET_DISK}" ]]; then
   echo "ERROR: Already running from ${TARGET_DISK}!" >&2
   exit 1
 fi
 
-if [[ ! -b "${TARGET_DISK}" ]]; then
-  echo "ERROR: Internal UFS disk ${TARGET_DISK} not found!" >&2
+WIN_ESP_PART="${TARGET_DISK}1"
+if [[ ! -b "${WIN_ESP_PART}" ]] || [[ "$(blkid -s TYPE -o value "${WIN_ESP_PART}" || true)" != "vfat" ]]; then
+  echo "ERROR: Windows FAT32 EFI partition ${WIN_ESP_PART} not found on ${TARGET_DISK}!" >&2
   exit 1
 fi
-
-if [[ ! -b /dev/sda1 ]]; then
-  echo "ERROR: Windows EFI partition /dev/sda1 not found on ${TARGET_DISK}!" >&2
-  exit 1
-fi
+echo "Detected main UFS disk: ${TARGET_DISK} (Windows ESP: ${WIN_ESP_PART})"
 
 echo "=== [1/6] Locating unallocated free space (>= 20 GiB) on ${TARGET_DISK} ==="
 FREE_INFO="$(python3 - "${TARGET_DISK}" << 'FINDFREE'
@@ -2359,7 +2362,7 @@ menuentry "3. Windows 11 ARM" {
 EOF
 cp -f "${UFS_MNT}/boot/efi/EFI/BOOT/grub.cfg" "${UFS_MNT}/boot/grub/grub.cfg"
 
-echo "=== [5/6] Installing standalone GRUB chainloader onto sda1:\\EFI\\w737android\\BOOTAA64.EFI ==="
+echo "=== [5/6] Installing standalone GRUB chainloader onto ${WIN_ESP_PART}:\\EFI\\w737android\\BOOTAA64.EFI ==="
 cat << 'UFSEMBED' > /tmp/w737-ufs-embed.cfg
 insmod part_gpt
 insmod fat
@@ -2382,7 +2385,7 @@ grub-mkstandalone \
   --output="${UFS_MNT}/boot/efi/EFI/BOOT/BOOTAA64.EFI" \
   "boot/grub/grub.cfg=/tmp/w737-ufs-embed.cfg"
 
-mount /dev/sda1 "${WIN_ESP_MNT}"
+mount "${WIN_ESP_PART}" "${WIN_ESP_MNT}"
 mkdir -p "${WIN_ESP_MNT}/EFI/w737android"
 cp -f "${UFS_MNT}/boot/efi/EFI/BOOT/BOOTAA64.EFI" "${WIN_ESP_MNT}/EFI/w737android/BOOTAA64.EFI"
 rm -f /tmp/w737-ufs-embed.cfg
