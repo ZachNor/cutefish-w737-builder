@@ -16,7 +16,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OUT_DIR="${OUT_DIR:-${REPO_DIR}/out}"
 IMAGE_NAME="${IMAGE_NAME:-android13-w737-arm64}"
-IMAGE_SIZE_MB="${IMAGE_SIZE_MB:-7168}"
+IMAGE_SIZE_MB="${IMAGE_SIZE_MB:-9216}"
 ESP_FS="${ESP_FS:-fat32}"
 INCLUDE_GAPPS="${INCLUDE_GAPPS:-true}"
 
@@ -144,64 +144,6 @@ echo "=== Downloading and verifying gb2-hw_1.1.9+valadis6_arm64.zip ==="
 curl -fsSL -o "${ROOT_MNT}/tmp/gb2-hw.zip" "${GB2_HW_URL}"
 echo "${GB2_HW_SHA256}  ${ROOT_MNT}/tmp/gb2-hw.zip" | sha256sum -c -
 
-echo "=== Pre-downloading LineageOS 20 (Android 13) ARM64 ${WAYDROID_VARIANT} images ==="
-rm -rf "${DL_DIR}"
-mkdir -p "${DL_DIR}" "${ROOT_MNT}/usr/share/waydroid-extra/images"
-
-python3 - "${WAYDROID_VARIANT}" "${DL_DIR}" << 'WAYDROID_OTA'
-import json
-import os
-import sys
-import urllib.request
-
-variant = sys.argv[1]
-dl_dir = sys.argv[2]
-
-feeds = {
-    "system": f"https://ota.waydro.id/system/lineage/waydroid_arm64/{variant}.json",
-    "vendor": "https://ota.waydro.id/vendor/waydroid_arm64/MAINLINE.json",
-}
-
-for kind, url in feeds.items():
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    items = data.get("response") or []
-    if not items:
-        raise RuntimeError(f"Empty OTA response for {kind} from {url}")
-    entry = items[0]
-    dl_url = entry["url"]
-    filename = entry.get("filename", f"{kind}.zip")
-    print(f"Resolved {kind}: {filename} ({round(entry.get('size', 0) / 1048576, 1)} MiB)")
-    with open(os.path.join(dl_dir, f"{kind}.url"), "w", encoding="utf-8") as fh:
-        fh.write(dl_url + "\n")
-    with open(os.path.join(dl_dir, f"{kind}.id"), "w", encoding="utf-8") as fh:
-        fh.write(str(entry.get("id", "")) + "\n")
-WAYDROID_OTA
-
-SYS_URL="$(cat "${DL_DIR}/system.url")"
-VEN_URL="$(cat "${DL_DIR}/vendor.url")"
-curl -fSL --retry 5 -L -o "${DL_DIR}/system.zip" "${SYS_URL}"
-curl -fSL --retry 5 -L -o "${DL_DIR}/vendor.zip" "${VEN_URL}"
-
-unzip -o "${DL_DIR}/system.zip" -d "${ROOT_MNT}/usr/share/waydroid-extra/images"
-unzip -o "${DL_DIR}/vendor.zip" -d "${ROOT_MNT}/usr/share/waydroid-extra/images"
-rm -rf "${DL_DIR}"
-
-for img_name in system.img vendor.img; do
-  IMG_PATH="${ROOT_MNT}/usr/share/waydroid-extra/images/${img_name}"
-  if [[ ! -s "${IMG_PATH}" ]]; then
-    echo "ERROR: Missing unpacked ${IMG_PATH}" >&2
-    exit 1
-  fi
-  IMG_SZ="$(stat -c %s "${IMG_PATH}")"
-  if [[ "${IMG_SZ}" -lt 52428800 ]]; then
-    echo "ERROR: Unpacked ${IMG_PATH} unexpectedly small (${IMG_SZ} bytes)" >&2
-    exit 1
-  fi
-  echo "Verified ${img_name}: ${IMG_SZ} bytes"
-done
-
 df -h "${ROOT_MNT}" "${ROOT_MNT}/boot/efi"
 
 echo "=== Writing chroot setup script ==="
@@ -222,6 +164,8 @@ apt-get install -y --no-install-recommends \
   network-manager wpasupplicant bluez ntfs-3g exfatprogs systemd-timesyncd \
   pipewire-audio pipewire-pulse alsa-ucm-conf alsa-utils wireplumber systemd-zram-generator \
   sudo locales usbutils pciutils i2c-tools brightnessctl curl ca-certificates nano htop openssh-server
+
+apt-get clean
 
 if ! apt-get install -y -t trixie-backports --no-install-recommends waydroid; then
   echo "Waydroid not found in trixie-backports; adding repo.waydro.id..."
@@ -2602,6 +2546,66 @@ chroot "${ROOT_MNT}" /usr/bin/env \
   /bin/bash -euxo pipefail /tmp/chroot-setup.sh
 
 rm -f "${ROOT_MNT}/tmp/chroot-setup.sh"
+
+echo "=== Pre-downloading LineageOS 20 (Android 13) ARM64 ${WAYDROID_VARIANT} images ==="
+rm -rf "${DL_DIR}"
+mkdir -p "${DL_DIR}" "${ROOT_MNT}/usr/share/waydroid-extra/images"
+
+python3 - "${WAYDROID_VARIANT}" "${DL_DIR}" << 'WAYDROID_OTA'
+import json
+import os
+import sys
+import urllib.request
+
+variant = sys.argv[1]
+dl_dir = sys.argv[2]
+
+feeds = {
+    "system": f"https://ota.waydro.id/system/lineage/waydroid_arm64/{variant}.json",
+    "vendor": "https://ota.waydro.id/vendor/waydroid_arm64/MAINLINE.json",
+}
+
+for kind, url in feeds.items():
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    items = data.get("response") or []
+    if not items:
+        raise RuntimeError(f"Empty OTA response for {kind} from {url}")
+    entry = items[0]
+    dl_url = entry["url"]
+    filename = entry.get("filename", f"{kind}.zip")
+    print(f"Resolved {kind}: {filename} ({round(entry.get('size', 0) / 1048576, 1)} MiB)")
+    with open(os.path.join(dl_dir, f"{kind}.url"), "w", encoding="utf-8") as fh:
+        fh.write(dl_url + "\n")
+    with open(os.path.join(dl_dir, f"{kind}.id"), "w", encoding="utf-8") as fh:
+        fh.write(str(entry.get("id", "")) + "\n")
+WAYDROID_OTA
+
+SYS_URL="$(cat "${DL_DIR}/system.url")"
+VEN_URL="$(cat "${DL_DIR}/vendor.url")"
+curl -fSL --retry 5 -L -o "${DL_DIR}/system.zip" "${SYS_URL}"
+curl -fSL --retry 5 -L -o "${DL_DIR}/vendor.zip" "${VEN_URL}"
+
+unzip -o "${DL_DIR}/system.zip" -d "${ROOT_MNT}/usr/share/waydroid-extra/images"
+unzip -o "${DL_DIR}/vendor.zip" -d "${ROOT_MNT}/usr/share/waydroid-extra/images"
+rm -rf "${DL_DIR}"
+
+for img_name in system.img vendor.img; do
+  IMG_PATH="${ROOT_MNT}/usr/share/waydroid-extra/images/${img_name}"
+  if [[ ! -s "${IMG_PATH}" ]]; then
+    echo "ERROR: Missing unpacked ${IMG_PATH}" >&2
+    exit 1
+  fi
+  IMG_SZ="$(stat -c %s "${IMG_PATH}")"
+  if [[ "${IMG_SZ}" -lt 52428800 ]]; then
+    echo "ERROR: Unpacked ${IMG_PATH} unexpectedly small (${IMG_SZ} bytes)" >&2
+    exit 1
+  fi
+  echo "Verified ${img_name}: ${IMG_SZ} bytes"
+done
+
+df -h "${ROOT_MNT}" "${ROOT_MNT}/boot/efi"
 
 echo "=== Compacting free blocks for compression ==="
 dd if=/dev/zero of="${ROOT_MNT}/zero.fill" bs=4M status=none || true

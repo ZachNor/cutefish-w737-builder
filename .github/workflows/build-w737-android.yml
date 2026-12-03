@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       image_size_mb:
-        description: 'Raw GPT disk image size in MiB (7168 = 7 GiB; fits 8GB+ USB with Debian minimal + Android 13 GAPPS)'
+        description: 'Raw GPT disk image size in MiB (9216 = 9 GiB; fits 16GB+ USB with Debian minimal + Android 13 GAPPS)'
         required: false
-        default: '7168'
+        default: '9216'
       esp_fs:
         description: 'EFI System Partition filesystem (fat32 standard UEFI; fat16 optional)'
         required: false
