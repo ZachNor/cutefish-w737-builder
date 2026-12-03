@@ -7,11 +7,11 @@ if [[ "${EUID}" -ne 0 ]]; then
 fi
 
 echo "=== [1/5] Checking dependencies for GRUB theme & Wayland splash ==="
-if ! python3 -c "import PIL, gi, cairo; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk, Gdk, GdkPixbuf, GLib" >/dev/null 2>&1; then
+if ! python3 -c "import PIL, gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk, Gdk, GdkPixbuf, GLib" >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
   apt-get install -y --no-install-recommends \
-    python3-pil python3-gi gir1.2-gtk-3.0 python3-cairo fonts-dejavu-core
+    python3-pil python3-gi gir1.2-gtk-3.0 fonts-dejavu-core
 fi
 
 THEME_DIR="/boot/efi/EFI/BOOT/themes/w737"
@@ -359,18 +359,15 @@ RemainAfterExit=yes
 WantedBy=sysinit.target
 FBSPLASHSVC
 
-echo "=== [5/5] Installing smooth 60fps Wayland animated boot splash ==="
+echo "=== [5/5] Installing smooth pure-GTK3 AMOLED Wayland animated boot splash ==="
 cat << 'WLSPLASH' > /usr/local/bin/w737-boot-splash-ui
 #!/usr/bin/env python3
-"""Fullscreen 60fps AMOLED Galaxy Book2 + Android boot splash inside Cage."""
-import math
+"""Fullscreen pure-GTK3 AMOLED Galaxy Book2 + Android boot splash inside Cage."""
 import os
 import signal
-import time
 
 os.environ.setdefault("GDK_BACKEND", "wayland")
 
-import cairo
 import gi
 
 gi.require_version("Gtk", "3.0")
@@ -378,30 +375,73 @@ from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
 
 SPLASH_PATH = "/usr/share/w737-boot/splash.png"
 
+CSS = b"""
+window, overlay, box, image {
+    background-color: #000000;
+    background-image: none;
+}
+progressbar trough {
+    background-color: #1a202e;
+    border-radius: 4px;
+    border: none;
+    min-height: 6px;
+}
+progressbar progress {
+    background-color: #8ab4f8;
+    border-radius: 4px;
+    border: none;
+    min-height: 6px;
+}
+"""
+
 
 class BootSplashWindow(Gtk.Window):
     def __init__(self) -> None:
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
         self.set_decorated(False)
         self.fullscreen()
-        self.start_at = time.monotonic()
 
-        self.pixbuf = None
+        css = Gtk.CssProvider()
+        css.load_from_data(CSS)
+        screen = Gdk.Screen.get_default()
+        if screen is not None:
+            Gtk.StyleContext.add_provider_for_screen(
+                screen, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+        w, h = 2160, 1440
+        display = Gdk.Display.get_default()
+        if display is not None:
+            mon = display.get_monitor(0)
+            if mon is not None:
+                geom = mon.get_geometry()
+                if geom.width > 0 and geom.height > 0:
+                    w, h = geom.width, geom.height
+
+        overlay = Gtk.Overlay()
+        self.add(overlay)
+
+        img = Gtk.Image()
         if os.path.isfile(SPLASH_PATH):
             try:
-                self.pixbuf = GdkPixbuf.Pixbuf.new_from_file(SPLASH_PATH)
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(SPLASH_PATH, w, h, True)
+                img.set_from_pixbuf(pb)
             except Exception:
-                self.pixbuf = None
-        self.scaled_pb = None
-        self.scaled_size = (0, 0)
+                pass
+        overlay.add(img)
 
-        self.area = Gtk.DrawingArea()
-        self.area.connect("draw", self.on_draw)
-        self.add(self.area)
+        self.progress = Gtk.ProgressBar()
+        self.progress.set_size_request(280, 6)
+        self.progress.set_halign(Gtk.Align.CENTER)
+        self.progress.set_valign(Gtk.Align.CENTER)
+        self.progress.set_margin_top(160)
+        self.progress.set_pulse_step(0.03)
+        overlay.add_overlay(self.progress)
+
         self.connect("realize", self.on_realize)
         self.connect("destroy", Gtk.main_quit)
 
-        GLib.timeout_add(16, self.on_tick)
+        GLib.timeout_add(33, self.on_tick)
 
     def on_realize(self, _widget: Gtk.Widget) -> None:
         win = self.get_window()
@@ -410,59 +450,15 @@ class BootSplashWindow(Gtk.Window):
             win.set_cursor(Gdk.Cursor.new_from_name(display, "none"))
 
     def on_tick(self) -> bool:
-        self.area.queue_draw()
+        self.progress.pulse()
         return True
-
-    def on_draw(self, widget: Gtk.Widget, cr: cairo.Context) -> bool:
-        w = widget.get_allocated_width()
-        h = widget.get_allocated_height()
-
-        cr.set_source_rgb(0.0, 0.0, 0.0)
-        cr.paint()
-
-        if self.pixbuf is not None and w > 0 and h > 0:
-            if self.scaled_pb is None or self.scaled_size != (w, h):
-                self.scaled_pb = self.pixbuf.scale_simple(w, h, GdkPixbuf.InterpType.BILINEAR)
-                self.scaled_size = (w, h)
-            if self.scaled_pb is not None:
-                Gdk.cairo_set_source_pixbuf(cr, self.scaled_pb, 0, 0)
-                cr.paint()
-
-        # Animated Material You pill progress bar under "GALAXY BOOK2"
-        bar_w = max(180.0, w * 0.14)
-        bar_h = 6.0
-        bx = (w - bar_w) / 2.0
-        by = h * 0.525
-        rad = bar_h / 2.0
-
-        self._round_rect(cr, bx, by, bar_w, bar_h, rad)
-        cr.set_source_rgb(0.102, 0.125, 0.180)
-        cr.fill()
-
-        phase = (time.monotonic() - self.start_at) * 1.45
-        t = 0.5 - 0.5 * math.cos(phase * math.pi)
-        ind_w = bar_w * 0.34
-        ix = bx + t * (bar_w - ind_w)
-
-        self._round_rect(cr, ix, by, ind_w, bar_h, rad)
-        cr.set_source_rgb(0.541, 0.706, 0.973)
-        cr.fill()
-        return False
-
-    @staticmethod
-    def _round_rect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
-        cr.new_sub_path()
-        cr.arc(x + w - r, y + r, r, -math.pi / 2.0, 0.0)
-        cr.arc(x + w - r, y + h - r, r, 0.0, math.pi / 2.0)
-        cr.arc(x + r, y + h - r, r, math.pi / 2.0, math.pi)
-        cr.arc(x + r, y + r, r, math.pi, 1.5 * math.pi)
-        cr.close_path()
 
 
 def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: Gtk.main_quit())
     signal.signal(signal.SIGINT, lambda *_: Gtk.main_quit())
-    GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, Gtk.main_quit)
+    GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, lambda *_: (Gtk.main_quit(), False)[1])
+    GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, lambda *_: (Gtk.main_quit(), False)[1])
     win = BootSplashWindow()
     win.show_all()
     Gtk.main()
@@ -500,17 +496,10 @@ for _ in $(seq 1 45); do
   sleep 1
 done
 
-for _ in $(seq 1 20); do
-  if [[ "$(sudo -n waydroid shell -- getprop sys.boot_completed 2>/dev/null | tr -d '\r\n')" == "1" ]]; then
-    break
-  fi
-  sleep 0.5
-done
-
 waydroid show-full-ui &
 UI_PID=$!
 
-sleep 0.8
+sleep 1.0
 cleanup_splash
 SPLASH_PID=""
 
