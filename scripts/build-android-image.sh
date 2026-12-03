@@ -1329,8 +1329,8 @@ lines = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
 desired = {
     "ro.sf.lcd_density": "240",
     "persist.waydroid.multi_windows": "false",
-    "persist.waydroid.uevent": "true",
-    "persist.waydroid.cursor_on_subsurface": "false",
+    "persist.waydroid.uevent": "false",
+    "persist.waydroid.cursor_on_subsurface": "true",
     "persist.waydroid.width_padding": "0",
     "persist.waydroid.height_padding": "0",
 }

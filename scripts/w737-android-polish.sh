@@ -278,18 +278,25 @@ from pathlib import Path
 
 p = Path("/var/lib/waydroid/waydroid_base.prop")
 lines = p.read_text(encoding="utf-8").splitlines()
+desired = {
+    "persist.waydroid.cursor_on_subsurface": "true",
+    "persist.waydroid.uevent": "false",
+}
 out = []
-found = False
+seen = set()
 for line in lines:
-    if line.split("=", 1)[0].strip() == "persist.waydroid.cursor_on_subsurface":
-        out.append("persist.waydroid.cursor_on_subsurface=true")
-        found = True
-    else:
-        out.append(line)
-if not found:
-    out.append("persist.waydroid.cursor_on_subsurface=true")
+    if "=" in line and not line.lstrip().startswith("#"):
+        k = line.split("=", 1)[0].strip()
+        if k in desired:
+            out.append(f"{k}={desired[k]}")
+            seen.add(k)
+            continue
+    out.append(line)
+for k, v in desired.items():
+    if k not in seen:
+        out.append(f"{k}={v}")
 p.write_text("\n".join(out) + "\n", encoding="utf-8")
-print("Enabled persist.waydroid.cursor_on_subsurface=true")
+print("Updated Waydroid props: cursor_on_subsurface=true, uevent=false")
 CURSORPROP
 fi
 
