@@ -248,7 +248,7 @@ systemctl daemon-reload
 systemctl enable w737-spen-bridge.service w737-device-control.service
 systemctl restart w737-spen-bridge.service
 
-echo "=== [3/4] Fixing wlan0 IP display in W737 Control ==="
+echo "=== [3/6] Fixing wlan0 IP, adding Rotate toggle in W737 Control ==="
 if [[ -f /usr/local/sbin/w737-device-control ]]; then
   python3 - << 'IPPATCH'
 from pathlib import Path
@@ -269,39 +269,328 @@ if old in src:
     p.write_text(src.replace(old, new, 1), encoding="utf-8", newline="\n")
     print("Patched w737-device-control to show wlan0 IP")
 IPPATCH
+  python3 - << 'ROTPATCH'
+from pathlib import Path
+
+p = Path("/usr/local/sbin/w737-device-control")
+src = p.read_text(encoding="utf-8")
+if "def rotate_display(" not in src:
+    replacements = [
+        (
+            'def find_backlight() -> Path | None:',
+            'def rotate_display(transform: str) -> tuple[bool, str]:\n'
+            '    valid = {"normal", "90", "180", "270"}\n'
+            '    if transform not in valid:\n'
+            '        return False, "invalid transform"\n'
+            '    try:\n'
+            '        pw = pwd.getpwnam("tablet")\n'
+            '        env_prefix = f"XDG_RUNTIME_DIR=/run/user/{pw.pw_uid} WAYLAND_DISPLAY=wayland-0 "\n'
+            '        _, out, _ = run_cmd(["su", "-s", "/bin/sh", "tablet", "-c", env_prefix + "wlr-randr"], timeout=4)\n'
+            '        output_name = "DSI-1"\n'
+            '        for line in out.splitlines():\n'
+            '            if line and not line[0].isspace():\n'
+            '                cand = re.sub(r"[^A-Za-z0-9_.:-]", "", line.split()[0])\n'
+            '                if cand:\n'
+            '                    output_name = cand\n'
+            '                break\n'
+            '        rc, _, err = run_cmd(\n'
+            '            ["su", "-s", "/bin/sh", "tablet", "-c", f"{env_prefix}wlr-randr --output {output_name} --transform {transform}"],\n'
+            '            timeout=5,\n'
+            '        )\n'
+            '        return rc == 0, err\n'
+            '    except Exception as exc:\n'
+            '        return False, str(exc)\n\n\n'
+            'def find_backlight() -> Path | None:',
+        ),
+        (
+            '        elif path == "/api/power":',
+            '        elif path == "/api/rotate":\n'
+            '            tr = str(body.get("transform", "normal")).strip()\n'
+            '            ok, err = rotate_display(tr)\n'
+            '            self._send_json(HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST, {"ok": ok, "transform": tr, "error": err})\n'
+            '        elif path == "/api/power":',
+        ),
+        (
+            '        <button onclick="pwr(\'screen_off\')">Tắt màn hình</button>\n      </div>',
+            '        <button onclick="pwr(\'screen_off\')">Tắt màn hình</button>\n'
+            '      </div>\n'
+            '      <div class="row">\n'
+            '        <button onclick="rot(\'normal\')">Xoay Ngang</button>\n'
+            '        <button onclick="rot(\'90\')">Xoay Dọc</button>\n'
+            '      </div>',
+        ),
+        (
+            'async function pwr(action) {',
+            'async function rot(transform) {\n'
+            '  await api("/api/rotate", "POST", { transform });\n'
+            '}\n\n'
+            'async function pwr(action) {',
+        ),
+    ]
+    missing = [old for old, _ in replacements if old not in src]
+    if missing:
+        raise RuntimeError(f"ROTPATCH target(s) missing: {missing}")
+    for old, new in replacements:
+        src = src.replace(old, new, 1)
+    p.write_text(src, encoding="utf-8", newline="\n")
+    print("Patched w737-device-control with /api/rotate + Xoay Ngang / Xoay Doc")
+ROTPATCH
   systemctl restart w737-device-control.service || true
 fi
 
-if [[ -f /var/lib/waydroid/waydroid_base.prop ]]; then
-  python3 - << 'CURSORPROP'
+echo "=== [4/6] Fixing persistent Waydroid input props (no double-typing) ==="
+if [[ -f /usr/local/sbin/w737-waydroid-init ]]; then
+  python3 - << 'WDINITPATCH'
 from pathlib import Path
 
-p = Path("/var/lib/waydroid/waydroid_base.prop")
-lines = p.read_text(encoding="utf-8").splitlines()
+p = Path("/usr/local/sbin/w737-waydroid-init")
+src = p.read_text(encoding="utf-8")
+updated = src
+updated = updated.replace('"persist.waydroid.uevent": "true"', '"persist.waydroid.uevent": "false"')
+updated = updated.replace('"persist.waydroid.cursor_on_subsurface": "false"', '"persist.waydroid.cursor_on_subsurface": "true"')
+if updated != src:
+    p.write_text(updated, encoding="utf-8", newline="\n")
+    print("Patched /usr/local/sbin/w737-waydroid-init defaults")
+WDINITPATCH
+fi
+
+python3 - << 'CURSORPROP'
+from pathlib import Path
+
 desired = {
     "persist.waydroid.cursor_on_subsurface": "true",
     "persist.waydroid.uevent": "false",
 }
-out = []
-seen = set()
-for line in lines:
-    if "=" in line and not line.lstrip().startswith("#"):
-        k = line.split("=", 1)[0].strip()
-        if k in desired:
-            out.append(f"{k}={desired[k]}")
-            seen.add(k)
-            continue
-    out.append(line)
-for k, v in desired.items():
-    if k not in seen:
-        out.append(f"{k}={v}")
-p.write_text("\n".join(out) + "\n", encoding="utf-8")
-print("Updated Waydroid props: cursor_on_subsurface=true, uevent=false")
+for prop_path in (
+    Path("/var/lib/waydroid/waydroid_base.prop"),
+    Path("/var/lib/waydroid/waydroid.prop"),
+):
+    if not prop_path.is_file():
+        continue
+    lines = prop_path.read_text(encoding="utf-8").splitlines()
+    out = []
+    seen = set()
+    for line in lines:
+        if "=" in line and not line.lstrip().startswith("#"):
+            k = line.split("=", 1)[0].strip()
+            if k in desired:
+                out.append(f"{k}={desired[k]}")
+                seen.add(k)
+                continue
+        out.append(line)
+    for k, v in desired.items():
+        if k not in seen:
+            out.append(f"{k}={v}")
+    prop_path.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
+    print(f"Updated {prop_path}: cursor_on_subsurface=true, uevent=false")
 CURSORPROP
+
+echo "=== [5/6] Updating button daemon (screen-off touch lock + native Android volume) ==="
+cat << 'BTNDMN' > /usr/local/sbin/w737-button-daemon
+#!/usr/bin/env python3
+"""Handle Galaxy Book2 physical Power (short=screen toggle + touch lock, long=poweroff).
+Volume keys pass straight through to Waydroid/Android for native Volume HUD."""
+from pathlib import Path
+import select
+import subprocess
+import time
+from evdev import InputDevice, ecodes, list_devices
+
+BRIGHTNESS_SAVE = Path("/run/w737-saved-brightness")
+WATCH_KEYS = {ecodes.KEY_POWER}
+
+
+def find_backlight() -> Path | None:
+    base = Path("/sys/class/backlight")
+    if not base.is_dir():
+        return None
+    entries = sorted(base.iterdir())
+    for preferred in ("w737_bl", "backlight"):
+        for e in entries:
+            if e.name == preferred:
+                return e
+    return entries[0] if entries else None
+
+
+def is_screen_off() -> bool:
+    bl = find_backlight()
+    if not bl:
+        return False
+    try:
+        return int((bl / "brightness").read_text().strip()) == 0
+    except (OSError, ValueError):
+        return False
+
+
+def toggle_screen() -> bool:
+    bl = find_backlight()
+    if not bl:
+        return False
+    try:
+        cur = int((bl / "brightness").read_text().strip())
+        mx = int((bl / "max_brightness").read_text().strip())
+    except (OSError, ValueError):
+        return False
+    if cur > 0:
+        BRIGHTNESS_SAVE.write_text(f"{cur}\n", encoding="utf-8")
+        (bl / "brightness").write_text("0\n", encoding="utf-8")
+        return True
+    target = max(1, round(mx * 0.45))
+    if BRIGHTNESS_SAVE.is_file():
+        try:
+            saved = int(BRIGHTNESS_SAVE.read_text().strip())
+            target = max(saved, max(1, round(mx * 0.10)))
+        except ValueError:
+            pass
+    (bl / "brightness").write_text(f"{min(mx, target)}\n", encoding="utf-8")
+    return False
+
+
+def sync_touch_lock(locked: bool, grabbed: dict[str, InputDevice]) -> None:
+    if not locked:
+        for path in list(grabbed.keys()):
+            dev = grabbed.pop(path)
+            try:
+                dev.ungrab()
+            except OSError:
+                pass
+            try:
+                dev.close()
+            except OSError:
+                pass
+        return
+
+    for path in list(grabbed.keys()):
+        if not Path(path).exists():
+            dev = grabbed.pop(path)
+            try:
+                dev.close()
+            except OSError:
+                pass
+
+    for path in list_devices():
+        if path in grabbed:
+            continue
+        try:
+            dev = InputDevice(path)
+        except OSError:
+            continue
+        try:
+            caps = dev.capabilities()
+            keys = set(caps.get(ecodes.EV_KEY, []))
+            abs_codes = {c for c, _ in caps.get(ecodes.EV_ABS, [])}
+            is_touch = (
+                ecodes.KEY_POWER not in keys
+                and (
+                    (ecodes.BTN_TOUCH in keys and ecodes.ABS_MT_POSITION_X in abs_codes)
+                    or dev.name in ("W737 S Pen Touch", "W737 S Pen")
+                )
+            )
+            if is_touch:
+                dev.grab()
+                grabbed[path] = dev
+            else:
+                dev.close()
+        except OSError:
+            try:
+                dev.close()
+            except OSError:
+                pass
+
+
+def open_key_devices() -> dict[int, InputDevice]:
+    devs: dict[int, InputDevice] = {}
+    for path in list_devices():
+        try:
+            dev = InputDevice(path)
+            caps = dev.capabilities()
+            keys = set(caps.get(ecodes.EV_KEY, []))
+            if keys & WATCH_KEYS:
+                devs[dev.fd] = dev
+            else:
+                dev.close()
+        except OSError:
+            continue
+    return devs
+
+
+def main() -> None:
+    power_down_at: float | None = None
+    long_triggered = False
+    grabbed_touch: dict[str, InputDevice] = {}
+
+    try:
+        while True:
+            sync_touch_lock(is_screen_off(), grabbed_touch)
+            devs = open_key_devices()
+            if not devs:
+                time.sleep(1.5)
+                continue
+            rescan_at = time.monotonic() + 15.0
+            try:
+                while devs and time.monotonic() < rescan_at:
+                    timeout = 0.25 if power_down_at is not None else 1.5
+                    rlist, _, _ = select.select(list(devs.keys()), [], [], timeout)
+
+                    if power_down_at is not None and not long_triggered:
+                        if time.monotonic() - power_down_at >= 3.0:
+                            long_triggered = True
+                            subprocess.run(["systemctl", "poweroff"], check=False)
+
+                    for fd in rlist:
+                        dev = devs.get(fd)
+                        if dev is None:
+                            continue
+                        try:
+                            events = list(dev.read())
+                        except OSError:
+                            dev.close()
+                            devs.pop(fd, None)
+                            continue
+                        for ev in events:
+                            if ev.type != ecodes.EV_KEY or ev.code != ecodes.KEY_POWER:
+                                continue
+                            if ev.value == 1:
+                                power_down_at = time.monotonic()
+                                long_triggered = False
+                            elif ev.value == 0 and power_down_at is not None:
+                                if not long_triggered and (time.monotonic() - power_down_at) < 1.5:
+                                    screen_off = toggle_screen()
+                                    sync_touch_lock(screen_off, grabbed_touch)
+                                power_down_at = None
+                                long_triggered = False
+
+                    sync_touch_lock(is_screen_off(), grabbed_touch)
+            finally:
+                for dev in devs.values():
+                    try:
+                        dev.close()
+                    except OSError:
+                        pass
+    finally:
+        sync_touch_lock(False, grabbed_touch)
+
+
+if __name__ == "__main__":
+    main()
+BTNDMN
+chmod +x /usr/local/sbin/w737-button-daemon
+systemctl restart w737-button-daemon.service || true
+
+if id tablet >/dev/null 2>&1; then
+  TABLET_UID="$(id -u tablet)"
+  su -s /bin/sh tablet -c "XDG_RUNTIME_DIR=/run/user/$TABLET_UID wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 && wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 1.0" >/dev/null 2>&1 || true
+fi
+
+if waydroid status 2>/dev/null | grep -qi RUNNING; then
+  for k in window_animation_scale transition_animation_scale animator_duration_scale; do
+    waydroid shell -- settings put global "$k" 0.5 >/dev/null 2>&1 || true
+  done
+  echo "Applied 0.5x Android animation scale"
 fi
 
 echo ""
-echo "=== [4/4] Service status & Port 0 (lower USB-C) diagnostics ==="
+echo "=== [6/6] Service status & Port 0 (lower USB-C) diagnostics ==="
 echo "w737-device-control: $(systemctl is-active w737-device-control.service || true)"
 echo "w737-spen-bridge:    $(systemctl is-active w737-spen-bridge.service || true)"
 ls -la /sys/class/typec_mux/ || true
