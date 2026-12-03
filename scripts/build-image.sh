@@ -29,7 +29,6 @@ ALLOW_LID_S2IDLE="${ALLOW_LID_S2IDLE:-false}"
 
 GB2_HW_URL="${GB2_HW_URL:-https://github.com/user-attachments/files/35511631/gb2-hw_1.1.9%2Bvaladis6_arm64.zip}"
 GB2_HW_SHA256="${GB2_HW_SHA256:-63eaec29192d5880446e2741a838dd3885d7bf959e1b6c89126e9d69fc425b66}"
-GALAXYBOOK2_LINUX_SHA="${GALAXYBOOK2_LINUX_SHA:-9e2d524b402c71e507c53a270487f8328f6fdbf9}"
 CUTEFISH_FPR="5F527F0CB9764BA0AF99BAE5F4A430BC9E1091A7"
 
 if [[ "${IMAGE_SIZE_MB}" -lt 6144 ]]; then
@@ -164,21 +163,20 @@ echo "=== Installing Cutefish 1.0, Debian kernel, and W737 hardware stack in chr
 chroot "${ROOT_MNT}" /usr/bin/env \
   INCLUDE_GB2_HW="${INCLUDE_GB2_HW}" \
   ALLOW_LID_S2IDLE="${ALLOW_LID_S2IDLE}" \
-  GALAXYBOOK2_LINUX_SHA="${GALAXYBOOK2_LINUX_SHA}" \
   ROOT_UUID="${ROOT_UUID}" \
   /bin/bash -euxo pipefail -c '
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
   apt-get install -y --no-install-recommends \
     linux-image-arm64 linux-headers-arm64 linux-source-6.12 \
-    dkms build-essential bc bison flex libssl-dev libelf-dev python3 xz-utils unzip \
+    dkms build-essential bc bison flex libssl-dev libelf-dev python3 python3-evdev xz-utils unzip \
     grub-efi-arm64-bin grub2-common efibootmgr dosfstools gdisk device-tree-compiler lz4 file \
     firmware-qcom-soc firmware-atheros firmware-linux-nonfree bluez-firmware \
     cutefish-desktop xwayland xdg-user-dirs mesa-vulkan-drivers mesa-va-drivers \
     qt6-wayland qt6-svg-plugins qtwayland5 librsvg2-common at-spi2-core \
     fonts-inter fonts-noto-core fonts-noto-color-emoji \
-    network-manager wpasupplicant bluez ntfs-3g exfatprogs \
-    pipewire-audio alsa-ucm-conf wireplumber pipewire-libcamera \
+    network-manager wpasupplicant bluez ntfs-3g exfatprogs systemd-timesyncd \
+    pipewire-audio alsa-ucm-conf alsa-utils wireplumber pipewire-libcamera \
     systemd-zram-generator cloud-guest-utils e2fsprogs parted \
     sudo locales usbutils pciutils i2c-tools mesa-utils vulkan-tools libinput-tools \
     brightnessctl curl ca-certificates nano htop
@@ -256,13 +254,8 @@ SYSWRAP
     apt-get purge -y gdm3 gnome-shell libpam-fprintd || true
     apt-get autoremove -y --purge || true
 
-    # Apply updated USB-C (no boot-drive disconnect) and charger fallback sources
-    RAW_BASE="https://raw.githubusercontent.com/Valadis2701/GalaxyBook2-Linux/${GALAXYBOOK2_LINUX_SHA}"
-    curl -fsSL --retry 3 "${RAW_BASE}/dkms/gb2-power-1.0/usbc/gb2_usbc.c" -o /usr/src/gb2-power-1.0/usbc/gb2_usbc.c
-    curl -fsSL --retry 3 "${RAW_BASE}/dkms/gb2-power-1.0/charger/gb2-charger.c" -o /usr/src/gb2-power-1.0/charger/gb2-charger.c
-    if ! grep -q "req_mv == 0 && req_ma == 0" /usr/src/gb2-power-1.0/charger/gb2-charger.c; then
-      python3 /tmp/patch-gb2-charger.py /usr/src/gb2-power-1.0/charger/gb2-charger.c
-    fi
+    # Apply Hyoko-Mos SM-W737 SDI gauge (0/0 request) charger fallback while keeping matched 1.1.9 gb2_usbc.c
+    python3 /tmp/patch-gb2-charger.py /usr/src/gb2-power-1.0/charger/gb2-charger.c
     dkms remove -m gb2-power -v 1.0 --all || true
     dkms add -m gb2-power -v 1.0
     dkms install -m gb2-power -v 1.0 -k "${KVER}" --force
@@ -327,15 +320,11 @@ if __name__ == "__main__":
     raise SystemExit(main())
 VBUSINJ
 
-    curl -fsSL --retry 3 "${RAW_BASE}/kernel/dts/trial-usbc.dts" -o /tmp/trial-usbc.dts
-    python3 /tmp/inject-vbus-boot-on.py /tmp/trial-usbc.dts
-    dtc -q -I dts -O dtb -o /boot/dtb/w737.dtb /tmp/trial-usbc.dts
+    dtc -q -I dtb -O dts -o /tmp/w737.dts /usr/lib/gb2-hw/dtbs/w737.dtb
+    python3 /tmp/inject-vbus-boot-on.py /tmp/w737.dts
+    dtc -q -I dts -O dtb -o /boot/dtb/w737.dtb /tmp/w737.dts
 
-    dtc -q -I dtb -O dts -o /tmp/w737-stock119.dts /usr/lib/gb2-hw/dtbs/w737.dtb
-    python3 /tmp/inject-vbus-boot-on.py /tmp/w737-stock119.dts
-    dtc -q -I dts -O dtb -o /boot/dtb/w737-stock119.dtb /tmp/w737-stock119.dts
-
-    rm -f /tmp/trial-usbc.dts /tmp/w737-stock119.dts /tmp/inject-vbus-boot-on.py
+    rm -f /tmp/w737.dts /tmp/inject-vbus-boot-on.py
     cp -f /usr/lib/gb2-hw/dtbs/w737-safe.dtb /boot/dtb/w737-safe.dtb
 
     if [[ "${ALLOW_LID_S2IDLE}" == "true" ]]; then
@@ -486,10 +475,19 @@ def ntfs_candidates() -> list[str]:
     return devs
 
 
+def atomic_copy(src: str, dst: str) -> None:
+    tmp = f"{dst}.tmp"
+    with open(src, "rb") as src_fh, open(tmp, "wb") as dst_fh:
+        shutil.copyfileobj(src_fh, dst_fh, 1024 * 1024)
+        dst_fh.flush()
+        os.fsync(dst_fh.fileno())
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, dst)
+
+
 def mount_ntfs_ro(dev: str) -> bool:
     os.makedirs(WIN_MNT, exist_ok=True)
     attempts = (
-        ["mount", "-t", "ntfs3", "-o", "ro,norecover", dev, WIN_MNT],
         ["mount", "-t", "ntfs3", "-o", "ro", dev, WIN_MNT],
         ["ntfs-3g", "-o", "ro", dev, WIN_MNT],
     )
@@ -538,8 +536,7 @@ def extract_from_windows_ro() -> None:
             for canonical, (_score, src_path) in best.items():
                 dst_path = os.path.join(SRC_DIR, canonical)
                 if not nonempty(dst_path):
-                    shutil.copyfile(src_path, dst_path)
-                    os.chmod(dst_path, 0o644)
+                    atomic_copy(src_path, dst_path)
                     copied += 1
             print(f"[W737 First Boot] Extracted {copied} firmware file(s) from {dev} (read-only).")
         finally:
@@ -571,8 +568,7 @@ def main() -> int:
     for name in REQ_FILES:
         src_path = os.path.join(SRC_DIR, name)
         dst_path = os.path.join(FW_W737, name)
-        shutil.copyfile(src_path, dst_path)
-        os.chmod(dst_path, 0o644)
+        atomic_copy(src_path, dst_path)
         with open(src_path, "rb") as fh:
             while True:
                 chunk = fh.read(1024 * 1024)
@@ -581,20 +577,16 @@ def main() -> int:
                 h.update(chunk)
 
     ath_dst = os.path.join(FW_ATH, "wlanmdsp.mbn")
-    shutil.copyfile(os.path.join(SRC_DIR, "wlanmdsp.mbn"), ath_dst)
-    os.chmod(ath_dst, 0o644)
+    atomic_copy(os.path.join(SRC_DIR, "wlanmdsp.mbn"), ath_dst)
 
     gpu_dst = os.path.join(FW_SDM845, "a630_zap.mbn")
-    shutil.copyfile(os.path.join(SRC_DIR, "qcdxkmsuc850.mbn"), gpu_dst)
-    os.chmod(gpu_dst, 0o644)
+    atomic_copy(os.path.join(SRC_DIR, "qcdxkmsuc850.mbn"), gpu_dst)
 
     if shutil.which("gb2-firmware"):
         subprocess.run(["gb2-firmware", "check"], check=False)
 
     print("[W737 First Boot] Updating initramfs with Qualcomm firmware (LZ4)...")
-    subprocess.run(["update-initramfs", "-u", "-k", "all"], check=True)
-    if os.access("/etc/initramfs/post-update.d/99-w737-esp-sync", os.X_OK):
-        subprocess.run(["/etc/initramfs/post-update.d/99-w737-esp-sync"], check=False)
+    subprocess.run(["update-initramfs", "-u", "-k", "all"], env={**os.environ, "TMPDIR": "/tmp"}, check=True)
 
     digest = h.hexdigest()
     with open(HASH_STAMP, "w", encoding="utf-8") as fh:
@@ -681,25 +673,12 @@ set -eu
 UCM_DIR="/usr/share/alsa/ucm2/conf.d/sdm845"
 TEMPLATE="$UCM_DIR/SAMSUNGELECTRONICSCO.LTD.-GalaxyBook2-2.1-SM_W737YZSBTEL.conf"
 [ -f "$TEMPLATE" ] || exit 0
+[ -r /proc/asound/cards ] || exit 0
 
-for card in /sys/class/sound/card*; do
-  [ -r "$card/id" ] || continue
-  id="$(cat "$card/id")"
-  case "$id" in
-    Samsung*W737*|*GalaxyBook2*)
-      if [ -r "$card/longname" ]; then
-        lname="$(cat "$card/longname" | tr "/" "_")"
-      elif command -v aplay >/dev/null 2>&1; then
-        lname="$(aplay -l 2>/dev/null | sed -n "s/^card [0-9]*: $id \[\([^]]*\)\].*/\1/p" | head -n 1)"
-      else
-        lname=""
-      fi
-      if [ -n "$lname" ] && [ ! -e "$UCM_DIR/$lname.conf" ]; then
-        ln -s "$(basename "$TEMPLATE")" "$UCM_DIR/$lname.conf" || true
-      fi
-      ;;
-  esac
-done
+lname="$(sed -n "2s/^[[:space:]]*//p" /proc/asound/cards | tr "/" "_")"
+if [ -n "$lname" ] && [ ! -e "$UCM_DIR/$lname.conf" ]; then
+  ln -s "$(basename "$TEMPLATE")" "$UCM_DIR/$lname.conf" || true
+fi
 UCMLINK
   chmod +x /usr/local/sbin/w737-ucm-link
 
@@ -766,11 +745,109 @@ esac
 SLEEPHELPER
   chmod +x /usr/local/sbin/w737-sleep-mode
 
+  # Bridge Wacom W9013 S Pen tablet events to absolute uinput pointer for Cutefish compositor
+  cat << "SPEN" > /usr/local/sbin/w737-spen-bridge
+#!/usr/bin/env python3
+"""Bridge Wacom W9013 tablet events to an absolute uinput pointer for Cutefish."""
+import time
+from evdev import AbsInfo, InputDevice, UInput, ecodes, list_devices
+
+
+def find_stylus() -> InputDevice | None:
+    fallback: InputDevice | None = None
+    for path in list_devices():
+        try:
+            dev = InputDevice(path)
+        except OSError:
+            continue
+        name_low = (dev.name or "").lower()
+        caps = dev.capabilities()
+        has_abs = (
+            ecodes.EV_ABS in caps
+            and any(code == ecodes.ABS_X for code, _ in caps[ecodes.EV_ABS])
+            and any(code == ecodes.ABS_Y for code, _ in caps[ecodes.EV_ABS])
+        )
+        has_pen = ecodes.EV_KEY in caps and ecodes.BTN_TOOL_PEN in caps[ecodes.EV_KEY]
+        if "w9013" in name_low and "stylus" in name_low and has_abs:
+            if fallback is not None:
+                fallback.close()
+            return dev
+        if fallback is None and has_pen and has_abs:
+            fallback = dev
+        else:
+            dev.close()
+    return fallback
+
+
+def run_bridge() -> None:
+    while True:
+        dev = find_stylus()
+        if dev is None:
+            time.sleep(2)
+            continue
+
+        ui: UInput | None = None
+        try:
+            abs_x = dev.absinfo(ecodes.ABS_X)
+            abs_y = dev.absinfo(ecodes.ABS_Y)
+            cap = {
+                ecodes.EV_KEY: [ecodes.BTN_LEFT, ecodes.BTN_RIGHT, ecodes.BTN_MIDDLE],
+                ecodes.EV_ABS: [
+                    (ecodes.ABS_X, AbsInfo(0, abs_x.min, abs_x.max, 0, 0, abs_x.resolution)),
+                    (ecodes.ABS_Y, AbsInfo(0, abs_y.min, abs_y.max, 0, 0, abs_y.resolution)),
+                ],
+            }
+            ui = UInput(cap, name="W737 S Pen Pointer")
+            for event in dev.read_loop():
+                if event.type == ecodes.EV_ABS and event.code in (ecodes.ABS_X, ecodes.ABS_Y):
+                    ui.write(ecodes.EV_ABS, event.code, event.value)
+                elif event.type == ecodes.EV_KEY:
+                    if event.code == ecodes.BTN_TOUCH:
+                        ui.write(ecodes.EV_KEY, ecodes.BTN_LEFT, event.value)
+                    elif event.code in (ecodes.BTN_STYLUS, ecodes.BTN_STYLUS2):
+                        ui.write(ecodes.EV_KEY, ecodes.BTN_RIGHT, event.value)
+                elif event.type == ecodes.EV_SYN and event.code == ecodes.SYN_REPORT:
+                    ui.syn()
+        except OSError:
+            time.sleep(2)
+        finally:
+            if ui is not None:
+                try:
+                    ui.close()
+                except OSError:
+                    pass
+            try:
+                dev.close()
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    run_bridge()
+SPEN
+  chmod +x /usr/local/sbin/w737-spen-bridge
+
+  cat << "SPENSVC" > /etc/systemd/system/w737-spen-bridge.service
+[Unit]
+Description=Bridge Wacom W9013 S Pen events to uinput pointer for Cutefish
+After=systemd-udev-settle.service
+
+[Service]
+Type=simple
+ExecStartPre=/sbin/modprobe uinput
+ExecStart=/usr/local/sbin/w737-spen-bridge
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+SPENSVC
+
   if [[ ! -e /lib/systemd/system/cutefish-dm.service && ! -e /usr/lib/systemd/system/cutefish-dm.service ]]; then
     echo "ERROR: cutefish-dm.service unit not found!" >&2
     exit 1
   fi
-  systemctl enable cutefish-dm.service w737-firmware-sync.service w737-firstboot-growfs.service w737-ucm-link.service NetworkManager.service bluetooth.service
+  systemctl enable cutefish-dm.service w737-firmware-sync.service w737-firstboot-growfs.service w737-ucm-link.service w737-spen-bridge.service systemd-timesyncd.service NetworkManager.service bluetooth.service
   systemctl disable NetworkManager-wait-online.service || true
   if [[ -e /usr/lib/systemd/system/networking.service || -e /lib/systemd/system/networking.service ]]; then
     systemctl disable networking.service || true
@@ -874,17 +951,13 @@ ESPSYNC
 
   if [[ "${INCLUDE_GB2_HW}" == "true" ]]; then
     cp -f /boot/dtb/w737.dtb /boot/efi/w737-boot/w737.dtb
-    cp -f /boot/dtb/w737-stock119.dtb /boot/efi/w737-boot/w737-stock119.dtb
     cp -f /boot/dtb/w737-safe.dtb /boot/efi/w737-boot/w737-safe.dtb
     NATIVE_DTB_ESP="/w737-boot/w737.dtb"
-    STOCK119_DTB_ESP="/w737-boot/w737-stock119.dtb"
     SAFE_DTB_ESP="/w737-boot/w737-safe.dtb"
   else
     cp -f /boot/dtb/sdm850-samsung-w737-mainline.dtb /boot/efi/w737-boot/w737.dtb
-    cp -f /boot/dtb/sdm850-samsung-w737-mainline.dtb /boot/efi/w737-boot/w737-stock119.dtb
     cp -f /boot/dtb/sdm850-samsung-w737-mainline.dtb /boot/efi/w737-boot/w737-safe.dtb
     NATIVE_DTB_ESP="/w737-boot/sdm850-samsung-w737-mainline.dtb"
-    STOCK119_DTB_ESP="/w737-boot/sdm850-samsung-w737-mainline.dtb"
     SAFE_DTB_ESP="/w737-boot/sdm850-samsung-w737-mainline.dtb"
   fi
 
@@ -904,7 +977,7 @@ for %i in 0 1 2 3 4 5 6 7
     fs%i:
     echo "Launching Cutefish W737 kernel directly via UEFI Shell..."
     stall 2000000
-    \w737-boot\vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime dtb=${NATIVE_DTB_WIN} initrd=\w737-boot\initrd.img clk_ignore_unused pd_ignore_unused module_blacklist=ipa,qcrypto mem_sleep_default=s2idle gb2entry=display systemd.mask=gb2-touch-power.service console=tty0
+    \w737-boot\vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime dtb=${NATIVE_DTB_WIN} initrd=\w737-boot\initrd.img clk_ignore_unused pd_ignore_unused regulator_ignore_unused module_blacklist=ipa,qcrypto,gb2_usbc usbcore.autosuspend=-1 mem_sleep_default=s2idle gb2entry=display systemd.mask=gb2-touch-power.service quiet loglevel=3 console=tty0
     echo "Kernel exited with lasterror = %lasterror%"
     goto END
   endif
@@ -971,32 +1044,32 @@ set default=0
 
 search --no-floppy --file --set=root /w737-boot/vmlinuz
 
-menuentry "1. Cutefish 1.0 - Galaxy Book2 W737 (Dual USB-C + 2160x1440 AMOLED + Adreno 630)" {
-    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime clk_ignore_unused pd_ignore_unused module_blacklist=ipa,qcrypto mem_sleep_default=s2idle gb2entry=display systemd.mask=gb2-touch-power.service console=tty0
+menuentry "1. Cutefish 1.0 - Galaxy Book2 W737 (USB-Boot Safe + Native 2160x1440 + Adreno 630)" {
+    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime clk_ignore_unused pd_ignore_unused regulator_ignore_unused module_blacklist=ipa,qcrypto,gb2_usbc mem_sleep_default=s2idle usbcore.autosuspend=-1 gb2entry=display systemd.mask=gb2-touch-power.service quiet loglevel=3 console=tty0
     initrd /w737-boot/initrd.img
     devicetree ${NATIVE_DTB_ESP}
 }
 
-menuentry "2. Cutefish 1.0 - Stock 1.1.9 DTB Fallback (Upper USB-C + VBUS boot-on)" {
-    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime clk_ignore_unused pd_ignore_unused module_blacklist=ipa,qcrypto mem_sleep_default=s2idle gb2entry=display systemd.mask=gb2-touch-power.service console=tty0
+menuentry "2. Cutefish 1.0 - Galaxy Book2 W737 (Full USB-C Hotplug + Charging + Adreno 630)" {
+    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime clk_ignore_unused pd_ignore_unused regulator_ignore_unused module_blacklist=ipa,qcrypto mem_sleep_default=s2idle gb2entry=display systemd.mask=gb2-touch-power.service quiet loglevel=3 console=tty0
     initrd /w737-boot/initrd.img
-    devicetree ${STOCK119_DTB_ESP}
+    devicetree ${NATIVE_DTB_ESP}
 }
 
 menuentry "3. Cutefish 1.0 - Safe Display (panel-w737)" {
-    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime clk_ignore_unused pd_ignore_unused module_blacklist=ipa,qcrypto,ti_sn65dsi86 mem_sleep_default=s2idle gb2entry=display systemd.mask=gb2-touch-power.service console=tty0
+    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime clk_ignore_unused pd_ignore_unused regulator_ignore_unused module_blacklist=ipa,qcrypto,gb2_usbc,ti_sn65dsi86 mem_sleep_default=s2idle usbcore.autosuspend=-1 gb2entry=display systemd.mask=gb2-touch-power.service console=tty0
     initrd /w737-boot/initrd.img
     devicetree ${SAFE_DTB_ESP}
 }
 
 menuentry "4. Cutefish 1.0 - Mainline Upstream DTB Fallback (1280p)" {
-    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime clk_ignore_unused pd_ignore_unused module_blacklist=ipa,qcrypto console=tty0
+    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime clk_ignore_unused pd_ignore_unused regulator_ignore_unused module_blacklist=ipa,qcrypto console=tty0
     initrd /w737-boot/initrd.img
     devicetree /w737-boot/sdm850-samsung-w737-mainline.dtb
 }
 
-menuentry "5. Cutefish 1.0 - Verbose Debug + Capture kmsg to ESP" {
-    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime clk_ignore_unused pd_ignore_unused module_blacklist=ipa,qcrypto mem_sleep_default=s2idle loglevel=7 ignore_loglevel gb2kmsg console=tty0
+menuentry "5. Cutefish 1.0 - Verbose Debug + Debug Shell F9 + Capture kmsg" {
+    linux /w737-boot/vmlinuz root=UUID=${ROOT_UUID} rw rootwait nokaslr efi=noruntime clk_ignore_unused pd_ignore_unused regulator_ignore_unused module_blacklist=ipa,qcrypto,gb2_usbc mem_sleep_default=s2idle usbcore.autosuspend=-1 loglevel=7 ignore_loglevel systemd.debug-shell=1 gb2kmsg console=tty0
     initrd /w737-boot/initrd.img
     devicetree ${NATIVE_DTB_ESP}
 }
