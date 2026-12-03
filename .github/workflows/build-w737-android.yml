@@ -1,0 +1,80 @@
+name: Build Android 13 Tablet W737 ARM64 Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_size_mb:
+        description: 'Raw GPT disk image size in MiB (7168 = 7 GiB; fits 8GB+ USB with Debian minimal + Android 13 GAPPS)'
+        required: false
+        default: '7168'
+      esp_fs:
+        description: 'EFI System Partition filesystem (fat32 standard UEFI; fat16 optional)'
+        required: false
+        type: choice
+        default: 'fat32'
+        options:
+          - fat32
+          - fat16
+      include_gapps:
+        description: 'Include LineageOS 20 Android 13 GAPPS (Play Store); false = VANILLA'
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    name: Build Debian 13 + Android 13 Tablet ARM64 Image
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache || true
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build disk image inside Debian Trixie ARM64 container
+        env:
+          IMAGE_SIZE_MB: ${{ inputs.image_size_mb }}
+          ESP_FS: ${{ inputs.esp_fs }}
+          INCLUDE_GAPPS: ${{ inputs.include_gapps }}
+        run: |
+          mkdir -p out
+          docker run --rm --privileged \
+            -v /dev:/dev \
+            -v "$PWD:/work" \
+            -w /work \
+            -e IMAGE_SIZE_MB \
+            -e ESP_FS \
+            -e INCLUDE_GAPPS \
+            debian:trixie \
+            bash -euxo pipefail -c '
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                ca-certificates curl gnupg debootstrap gdisk dosfstools e2fsprogs \
+                parted util-linux kpartx xz-utils udev python3 unzip
+              chmod +x /work/scripts/build-android-image.sh
+              /work/scripts/build-android-image.sh
+            '
+          sudo chown -R "$(id -u):$(id -g)" out
+
+      - name: Verify generated artifacts
+        run: |
+          ls -lh out/
+          (cd out && sha256sum -c android13-w737-arm64.img.xz.sha256)
+          cat out/build-summary.txt
+
+      - name: Upload image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android13-w737-arm64-${{ github.run_number }}
+          path: |
+            out/android13-w737-arm64.img.xz
+            out/android13-w737-arm64.img.xz.sha256
+            out/build-summary.txt
+            scripts/copy-w737-firmware.ps1
+          if-no-files-found: error
+          retention-days: 14
