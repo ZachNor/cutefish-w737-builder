@@ -94,7 +94,9 @@ def run_bridge() -> None:
             time.sleep(2)
             continue
 
-        ui: UInput | None = None
+        ui_touch: UInput | None = None
+        ui_hover: UInput | None = None
+        ui_keys: UInput | None = None
         grabbed = False
         try:
             abs_x = dev.absinfo(ecodes.ABS_X)
@@ -108,7 +110,7 @@ def run_bridge() -> None:
             except OSError:
                 grabbed = False
 
-            cap = {
+            touch_cap = {
                 ecodes.EV_KEY: [ecodes.BTN_TOUCH],
                 ecodes.EV_ABS: [
                     (ecodes.ABS_X, x_info),
@@ -119,7 +121,20 @@ def run_bridge() -> None:
                     (ecodes.ABS_MT_POSITION_Y, y_info),
                 ],
             }
-            ui = UInput(cap, name="W737 S Pen Touch", input_props=[ecodes.INPUT_PROP_DIRECT])
+            hover_cap = {
+                ecodes.EV_KEY: [ecodes.BTN_LEFT, ecodes.BTN_RIGHT],
+                ecodes.EV_ABS: [
+                    (ecodes.ABS_X, x_info),
+                    (ecodes.ABS_Y, y_info),
+                ],
+            }
+            keys_cap = {
+                ecodes.EV_KEY: [ecodes.KEY_ESC, ecodes.KEY_BACK],
+            }
+
+            ui_touch = UInput(touch_cap, name="W737 S Pen Touch", input_props=[ecodes.INPUT_PROP_DIRECT])
+            ui_hover = UInput(hover_cap, name="W737 S Pen Hover")
+            ui_keys = UInput(keys_cap, name="W737 S Pen Keys")
             print(
                 f"w737-spen-bridge: grabbed={grabbed} {dev.path} ({dev.name}) "
                 f"X={abs_x.min}..{abs_x.max} Y={abs_y.min}..{abs_y.max}",
@@ -131,6 +146,7 @@ def run_bridge() -> None:
             touching = False
             pending_touch: bool | None = None
             moved = False
+            last_back = 0.0
 
             for event in dev.read_loop():
                 if event.type == ecodes.EV_ABS:
@@ -145,41 +161,57 @@ def run_bridge() -> None:
                         pending_touch = bool(event.value)
                     elif event.code == ecodes.BTN_TOOL_PEN and event.value == 0 and touching:
                         pending_touch = False
+                    elif event.code == ecodes.BTN_STYLUS and event.value == 1:
+                        now = time.monotonic()
+                        if now - last_back >= 0.30:
+                            last_back = now
+                            ui_keys.write(ecodes.EV_KEY, ecodes.KEY_ESC, 1)
+                            ui_keys.syn()
+                            ui_keys.write(ecodes.EV_KEY, ecodes.KEY_ESC, 0)
+                            ui_keys.syn()
                 elif event.type == ecodes.EV_SYN and event.code == ecodes.SYN_REPORT:
                     if pending_touch is True and not touching:
                         touching = True
+                        ui_hover.write(ecodes.EV_ABS, ecodes.ABS_X, cur_x)
+                        ui_hover.write(ecodes.EV_ABS, ecodes.ABS_Y, cur_y)
+                        ui_hover.syn()
                         tracking_id = (tracking_id % 32000) + 1
-                        ui.write(ecodes.EV_ABS, ecodes.ABS_MT_SLOT, 0)
-                        ui.write(ecodes.EV_ABS, ecodes.ABS_MT_TRACKING_ID, tracking_id)
-                        ui.write(ecodes.EV_ABS, ecodes.ABS_MT_POSITION_X, cur_x)
-                        ui.write(ecodes.EV_ABS, ecodes.ABS_MT_POSITION_Y, cur_y)
-                        ui.write(ecodes.EV_KEY, ecodes.BTN_TOUCH, 1)
-                        ui.write(ecodes.EV_ABS, ecodes.ABS_X, cur_x)
-                        ui.write(ecodes.EV_ABS, ecodes.ABS_Y, cur_y)
-                        ui.syn()
+                        ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_SLOT, 0)
+                        ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_TRACKING_ID, tracking_id)
+                        ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_POSITION_X, cur_x)
+                        ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_POSITION_Y, cur_y)
+                        ui_touch.write(ecodes.EV_KEY, ecodes.BTN_TOUCH, 1)
+                        ui_touch.write(ecodes.EV_ABS, ecodes.ABS_X, cur_x)
+                        ui_touch.write(ecodes.EV_ABS, ecodes.ABS_Y, cur_y)
+                        ui_touch.syn()
                     elif pending_touch is False and touching:
                         touching = False
-                        ui.write(ecodes.EV_ABS, ecodes.ABS_MT_SLOT, 0)
-                        ui.write(ecodes.EV_ABS, ecodes.ABS_MT_TRACKING_ID, -1)
-                        ui.write(ecodes.EV_KEY, ecodes.BTN_TOUCH, 0)
-                        ui.syn()
+                        ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_SLOT, 0)
+                        ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_TRACKING_ID, -1)
+                        ui_touch.write(ecodes.EV_KEY, ecodes.BTN_TOUCH, 0)
+                        ui_touch.syn()
                     elif touching and moved:
-                        ui.write(ecodes.EV_ABS, ecodes.ABS_MT_SLOT, 0)
-                        ui.write(ecodes.EV_ABS, ecodes.ABS_MT_POSITION_X, cur_x)
-                        ui.write(ecodes.EV_ABS, ecodes.ABS_MT_POSITION_Y, cur_y)
-                        ui.write(ecodes.EV_ABS, ecodes.ABS_X, cur_x)
-                        ui.write(ecodes.EV_ABS, ecodes.ABS_Y, cur_y)
-                        ui.syn()
+                        ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_SLOT, 0)
+                        ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_POSITION_X, cur_x)
+                        ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_POSITION_Y, cur_y)
+                        ui_touch.write(ecodes.EV_ABS, ecodes.ABS_X, cur_x)
+                        ui_touch.write(ecodes.EV_ABS, ecodes.ABS_Y, cur_y)
+                        ui_touch.syn()
+                    elif not touching and moved:
+                        ui_hover.write(ecodes.EV_ABS, ecodes.ABS_X, cur_x)
+                        ui_hover.write(ecodes.EV_ABS, ecodes.ABS_Y, cur_y)
+                        ui_hover.syn()
                     pending_touch = None
                     moved = False
         except OSError:
             time.sleep(2)
         finally:
-            if ui is not None:
-                try:
-                    ui.close()
-                except OSError:
-                    pass
+            for u in (ui_touch, ui_hover, ui_keys):
+                if u is not None:
+                    try:
+                        u.close()
+                    except OSError:
+                        pass
             if grabbed:
                 try:
                     dev.ungrab()
@@ -238,6 +270,27 @@ if old in src:
     print("Patched w737-device-control to show wlan0 IP")
 IPPATCH
   systemctl restart w737-device-control.service || true
+fi
+
+if [[ -f /var/lib/waydroid/waydroid_base.prop ]]; then
+  python3 - << 'CURSORPROP'
+from pathlib import Path
+
+p = Path("/var/lib/waydroid/waydroid_base.prop")
+lines = p.read_text(encoding="utf-8").splitlines()
+out = []
+found = False
+for line in lines:
+    if line.split("=", 1)[0].strip() == "persist.waydroid.cursor_on_subsurface":
+        out.append("persist.waydroid.cursor_on_subsurface=true")
+        found = True
+    else:
+        out.append(line)
+if not found:
+    out.append("persist.waydroid.cursor_on_subsurface=true")
+p.write_text("\n".join(out) + "\n", encoding="utf-8")
+print("Enabled persist.waydroid.cursor_on_subsurface=true")
+CURSORPROP
 fi
 
 echo ""
