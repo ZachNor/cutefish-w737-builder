@@ -55,9 +55,12 @@ import sys
 import time
 from pathlib import Path
 
+os.environ["QT_ENABLE_HIGHDPI_SCALING"] = "0"
+os.environ["QT_AUTO_SCREEN_SCALE_FACTOR"] = "0"
+os.environ["QT_SCALE_FACTOR"] = "1"
 os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 
-from evdev import InputDevice, UInput, ecodes, list_devices
+from evdev import AbsInfo, InputDevice, UInput, ecodes, list_devices
 from PyQt6.QtCore import QPoint, QThread, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
@@ -185,6 +188,62 @@ def find_touchscreen() -> InputDevice | None:
     return None
 
 
+def _log(msg: str) -> None:
+    line = f"[w737-osk] {msg}"
+    print(line, file=sys.stderr, flush=True)
+    try:
+        with open("/tmp/w737-osk.log", "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+ALLOWED_ABS_CODES = {
+    ecodes.ABS_X,
+    ecodes.ABS_Y,
+    ecodes.ABS_MT_SLOT,
+    ecodes.ABS_MT_TRACKING_ID,
+    ecodes.ABS_MT_POSITION_X,
+    ecodes.ABS_MT_POSITION_Y,
+    ecodes.ABS_MT_TOUCH_MAJOR,
+    ecodes.ABS_MT_TOUCH_MINOR,
+    ecodes.ABS_MT_WIDTH_MAJOR,
+    ecodes.ABS_MT_PRESSURE,
+}
+
+ALLOWED_TOOL_KEYS = {
+    ecodes.BTN_TOOL_FINGER,
+    ecodes.BTN_TOOL_DOUBLETAP,
+    ecodes.BTN_TOOL_TRIPLETAP,
+    ecodes.BTN_TOOL_QUADTAP,
+    ecodes.BTN_TOOL_QUINTTAP,
+}
+
+
+def build_passthrough_uinput(dev: InputDevice) -> UInput:
+    """Create a sanitized passthrough UInput device preserving touch capabilities."""
+    raw_caps = dev.capabilities(absinfo=True)
+    orig_keys = set(raw_caps.get(ecodes.EV_KEY, []))
+    keep_keys = sorted({ecodes.BTN_TOUCH} | (orig_keys & ALLOWED_TOOL_KEYS))
+
+    keep_abs = []
+    for code, info in raw_caps.get(ecodes.EV_ABS, []):
+        if code in ALLOWED_ABS_CODES:
+            keep_abs.append(
+                (code, AbsInfo(0, info.min, info.max, info.fuzz, info.flat, info.resolution))
+            )
+
+    ui_caps: dict[int, object] = {ecodes.EV_KEY: keep_keys}
+    if keep_abs:
+        ui_caps[ecodes.EV_ABS] = keep_abs
+
+    return UInput(
+        ui_caps,
+        name="W737 Touch Passthrough",
+        input_props=[ecodes.INPUT_PROP_DIRECT],
+    )
+
+
 class TouchInterceptor(QThread):
     """Grab touchscreen via evdev, swallowing OSK taps and forwarding others."""
 
@@ -205,21 +264,31 @@ class TouchInterceptor(QThread):
         while not self._stop:
             dev = find_touchscreen()
             if dev is None:
+                _log("Touch grab ERROR: no physical touchscreen device found")
                 time.sleep(2.0)
                 continue
 
             touch_ui: UInput | None = None
             grabbed = False
             try:
-                touch_ui = UInput.from_device(dev, name="W737 Touch Passthrough")
+                touch_ui = build_passthrough_uinput(dev)
                 dev.grab()
                 grabbed = True
 
                 ax = dev.absinfo(ecodes.ABS_MT_POSITION_X)
+                if ax.max == 0:
+                    ax = dev.absinfo(ecodes.ABS_X)
                 ay = dev.absinfo(ecodes.ABS_MT_POSITION_Y)
+                if ay.max == 0:
+                    ay = dev.absinfo(ecodes.ABS_Y)
                 min_x, span_x = ax.min, max(1, ax.max - ax.min)
                 min_y, span_y = ay.min, max(1, ay.max - ay.min)
                 sg_x, sg_y, sg_w, sg_h = self._screen_geo
+
+                _log(
+                    f"Touch grab ACTIVE on {dev.path} ({dev.name}) "
+                    f"rect={self._win.current_rect()} screen={self._screen_geo}"
+                )
 
                 cur_x, cur_y = min_x, min_y
                 slot = 0
@@ -293,7 +362,8 @@ class TouchInterceptor(QThread):
                                 frame.append(ev)
                 finally:
                     sel.close()
-            except OSError:
+            except OSError as exc:
+                _log(f"Touch grab ERROR: {exc}")
                 time.sleep(1.0)
             finally:
                 if grabbed:
@@ -340,9 +410,11 @@ class DragBar(QWidget):
 class VirtualKeyboard(QWidget):
     """Touch-friendly floating Cutefish OSK sending keystrokes via /dev/uinput."""
 
-    def __init__(self, ui: UInput) -> None:
+    def __init__(self, ui: UInput, btn_h: int = 56, font_px: int = 19) -> None:
         super().__init__()
         self._ui = ui
+        self._btn_h = btn_h
+        self._font_px = font_px
         self._active_mods: set[int] = set()
         self._pressed_btn: QPushButton | None = None
         self._key_buttons: list[tuple[QPushButton, str, str, int, str]] = []
@@ -370,22 +442,26 @@ class VirtualKeyboard(QWidget):
         outer.addWidget(panel)
 
         root = QVBoxLayout(panel)
-        root.setContentsMargins(12, 8, 12, 12)
-        root.setSpacing(6)
+        root.setContentsMargins(14, 10, 14, 14)
+        root.setSpacing(8)
 
+        bar_h = max(34, int(self._btn_h * 0.6))
         self._bar = DragBar(self)
+        self._bar.setFixedHeight(bar_h)
         bar_layout = QHBoxLayout(self._bar)
-        bar_layout.setContentsMargins(6, 0, 0, 0)
+        bar_layout.setContentsMargins(8, 0, 0, 0)
         title = QLabel("W737 Keyboard — drag to move", self._bar)
         title.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        title.setStyleSheet("color: #cfd8e3; font-size: 13px; font-weight: 600;")
+        title.setStyleSheet(
+            f"color: #cfd8e3; font-size: {max(14, self._font_px - 3)}px; font-weight: 600;"
+        )
         self._close_btn = QPushButton("✕", self._bar)
         self._close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._close_btn.setFixedSize(38, 28)
+        self._close_btn.setFixedSize(max(44, bar_h + 10), max(30, bar_h - 4))
         self._close_btn.setStyleSheet(
-            "QPushButton { background: rgba(255,255,255,0.10); color: #ffffff; border: none; "
-            "border-radius: 7px; font-size: 15px; font-weight: 700; }"
-            "QPushButton:pressed { background: #e5484d; }"
+            f"QPushButton {{ background: rgba(255,255,255,0.10); color: #ffffff; border: none; "
+            f"border-radius: 8px; font-size: {max(16, self._font_px - 1)}px; font-weight: 700; }}"
+            f"QPushButton:pressed {{ background: #e5484d; }}"
         )
         self._close_btn.clicked.connect(QApplication.quit)
         bar_layout.addWidget(title)
@@ -395,11 +471,11 @@ class VirtualKeyboard(QWidget):
 
         for row in ROWS:
             h = QHBoxLayout()
-            h.setSpacing(6)
+            h.setSpacing(8)
             for label, shift_label, code, stretch, kind in row:
                 btn = QPushButton(label, panel)
                 btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-                btn.setMinimumHeight(50)
+                btn.setMinimumHeight(self._btn_h)
                 btn.clicked.connect(
                     lambda _checked=False, c=code, k=kind: self._handle_key(c, k)
                 )
@@ -470,35 +546,38 @@ class VirtualKeyboard(QWidget):
 
     def _refresh_buttons(self) -> None:
         shifted = ecodes.KEY_LEFTSHIFT in self._active_mods
+        norm_px = self._font_px
+        acc_px = max(15, norm_px - 1)
+        mod_px = max(14, norm_px - 2)
         for btn, label, shift_label, code, kind in self._key_buttons:
             btn.setText(shift_label if shifted else label)
             if btn is self._pressed_btn:
                 btn.setStyleSheet(
-                    "QPushButton { background: #60a5fa; color: #ffffff; border: none; "
-                    "border-radius: 10px; font-size: 17px; font-weight: 700; }"
+                    f"QPushButton {{ background: #60a5fa; color: #ffffff; border: none; "
+                    f"border-radius: 10px; font-size: {norm_px}px; font-weight: 700; }}"
                 )
             elif kind == "accent":
                 btn.setStyleSheet(
-                    "QPushButton { background: #2f7df6; color: #ffffff; border: none; "
-                    "border-radius: 10px; font-size: 16px; font-weight: 700; }"
-                    "QPushButton:pressed { background: #5a9bff; }"
+                    f"QPushButton {{ background: #2f7df6; color: #ffffff; border: none; "
+                    f"border-radius: 10px; font-size: {acc_px}px; font-weight: 700; }}"
+                    f"QPushButton:pressed {{ background: #5a9bff; }}"
                 )
             elif kind == "mod" and code in self._active_mods:
                 btn.setStyleSheet(
-                    "QPushButton { background: #3b82f6; color: #ffffff; border: 1px solid #93c5fd; "
-                    "border-radius: 10px; font-size: 15px; font-weight: 700; }"
+                    f"QPushButton {{ background: #3b82f6; color: #ffffff; border: 1px solid #93c5fd; "
+                    f"border-radius: 10px; font-size: {mod_px}px; font-weight: 700; }}"
                 )
             elif kind == "mod":
                 btn.setStyleSheet(
-                    "QPushButton { background: rgba(255,255,255,0.16); color: #e2e8f0; border: none; "
-                    "border-radius: 10px; font-size: 15px; font-weight: 600; }"
-                    "QPushButton:pressed { background: rgba(255,255,255,0.30); }"
+                    f"QPushButton {{ background: rgba(255,255,255,0.16); color: #e2e8f0; border: none; "
+                    f"border-radius: 10px; font-size: {mod_px}px; font-weight: 600; }}"
+                    f"QPushButton:pressed {{ background: rgba(255,255,255,0.30); }}"
                 )
             else:
                 btn.setStyleSheet(
-                    "QPushButton { background: rgba(255,255,255,0.10); color: #f8fafc; border: none; "
-                    "border-radius: 10px; font-size: 17px; font-weight: 500; }"
-                    "QPushButton:pressed { background: rgba(255,255,255,0.28); }"
+                    f"QPushButton {{ background: rgba(255,255,255,0.10); color: #f8fafc; border: none; "
+                    f"border-radius: 10px; font-size: {norm_px}px; font-weight: 500; }}"
+                    f"QPushButton:pressed {{ background: rgba(255,255,255,0.28); }}"
                 )
 
     def _handle_key(self, code: int, kind: str) -> None:
@@ -540,15 +619,19 @@ def main() -> int:
         signal.signal(signal.SIGTERM, lambda *_args: app.quit())
         signal.signal(signal.SIGINT, lambda *_args: app.quit())
 
-        win = VirtualKeyboard(ui)
         full_screen = app.primaryScreen().geometry()
-        avail = app.primaryScreen().availableGeometry()
-        width = min(avail.width() - 40, 1280)
-        height = 350
-        x = avail.x() + (avail.width() - width) // 2
-        y = avail.y() + avail.height() - height - 12
+        width = min(full_screen.width() - 120, 1760)
+        height = min(max(int(full_screen.height() * 0.34), 340), 500)
+        x = full_screen.x() + (full_screen.width() - width) // 2
+        y = full_screen.y() + full_screen.height() - height - 120
+        btn_h = max(48, (height - 76) // 5)
+        font_px = max(16, int(btn_h * 0.34))
+
+        win = VirtualKeyboard(ui, btn_h=btn_h, font_px=font_px)
         win.setGeometry(x, y, width, height)
         win.show()
+        win.move(x, y)
+        win._sync_rect()
 
         screen_tuple = (
             full_screen.x(),
