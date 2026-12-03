@@ -643,15 +643,27 @@ BTNDMN
 chmod +x /usr/local/sbin/w737-button-daemon
 systemctl restart w737-button-daemon.service || true
 
-echo "=== [6/7] Installing real battery sync + Android lockscreen + 0.5x animations ==="
+echo "=== [6/7] Installing battery sync + auto tablet-compat for all apps + lockscreen + 0.5x animations ==="
 cat << 'BATSYNC' > /usr/local/sbin/w737-battery-sync
 #!/usr/bin/env python3
-"""Sync Galaxy Book2 hardware battery/charger state into Android dumpsys battery."""
+"""Sync Galaxy Book2 battery/charger state and auto-apply Android tablet full-screen compat to all user apps."""
 from pathlib import Path
+import re
 import subprocess
+import sys
 import time
 
 POWER_SUPPLY = Path("/sys/class/power_supply")
+COMPAT_STATE = Path("/var/lib/waydroid/.w737-compat-applied")
+COMPAT_EXCLUDE = Path("/etc/w737-compat-exclude.txt")
+COMPAT_FLAGS = (
+    "FORCE_RESIZE_APP",
+    "OVERRIDE_ANY_ORIENTATION",
+    "OVERRIDE_ENABLE_COMPAT_IGNORE_REQUESTED_ORIENTATION",
+    "OVERRIDE_ENABLE_COMPAT_IGNORE_ORIENTATION_REQUEST_WHEN_LOOP_DETECTED",
+    "OVERRIDE_USE_DISPLAY_LANDSCAPE_NATURAL_ORIENTATION",
+)
+PKG_RE = re.compile(r"^[A-Za-z0-9_.]+$")
 STATUS_MAP = {
     "Charging": 2,
     "Discharging": 3,
@@ -665,6 +677,25 @@ def read_text(path: Path) -> str:
         return path.read_text(encoding="utf-8").strip()
     except OSError:
         return ""
+
+
+def load_set(path: Path) -> set[str]:
+    if not path.is_file():
+        return set()
+    items: set[str] = set()
+    for line in read_text(path).splitlines():
+        s = line.strip()
+        if s and not s.startswith("#"):
+            items.add(s)
+    return items
+
+
+def save_set(path: Path, items: set[str]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(sorted(items)) + ("\n" if items else ""), encoding="utf-8", newline="\n")
+    except OSError:
+        pass
 
 
 def read_battery_state() -> tuple[int, int, int, int | None, int | None] | None:
@@ -710,44 +741,127 @@ def waydroid_running() -> bool:
         return False
 
 
+def sync_tablet_compat(global_done: bool, applied: set[str]) -> tuple[bool, set[str], int]:
+    if not global_done:
+        try:
+            r = subprocess.run(
+                [
+                    "waydroid", "shell", "--", "sh", "-c",
+                    "wm set-ignore-orientation-request true; "
+                    "settings put global force_resizable_activities 1; "
+                    "settings put global enable_non_resizable_multi_window 1",
+                ],
+                capture_output=True,
+                timeout=8,
+                check=False,
+            )
+            global_done = r.returncode == 0
+        except Exception:
+            pass
+
+    try:
+        r = subprocess.run(
+            ["waydroid", "shell", "--", "pm", "list", "packages", "-3"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except Exception:
+        return global_done, applied, 0
+
+    if r.returncode != 0:
+        return global_done, applied, 0
+
+    pkgs: set[str] = set()
+    for line in r.stdout.splitlines():
+        s = line.strip()
+        if s.startswith("package:"):
+            pkg = s[8:].strip()
+            if PKG_RE.match(pkg):
+                pkgs.add(pkg)
+
+    excluded = load_set(COMPAT_EXCLUDE) | {"com.w737.control"}
+    new_pkgs = sorted(pkgs - applied - excluded)
+    applied_count = 0
+
+    for i in range(0, len(new_pkgs), 15):
+        chunk = new_pkgs[i:i + 15]
+        cmds = [
+            f"am compat enable {flag} {pkg}"
+            for pkg in chunk
+            for flag in COMPAT_FLAGS
+        ]
+        try:
+            res = subprocess.run(
+                ["waydroid", "shell", "--", "sh", "-c", "; ".join(cmds)],
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            if res.returncode == 0:
+                applied.update(chunk)
+                applied_count += len(chunk)
+                save_set(COMPAT_STATE, applied)
+        except Exception:
+            break
+
+    return global_done, applied, applied_count
+
+
 def main() -> None:
+    applied = load_set(COMPAT_STATE)
+    if "--once-compat" in sys.argv[1:]:
+        if waydroid_running():
+            _, applied, count = sync_tablet_compat(False, applied)
+            print(f"Applied tablet full-screen compat to {count} app(s) (total tracked: {len(applied)})")
+        return
+
     last_core: tuple[int, int, int] | None = None
     last_sync_at = 0.0
+    global_done = False
+    last_compat_at = 0.0
 
     while True:
-        state = read_battery_state()
-        if state is None or not waydroid_running():
+        if not waydroid_running():
             last_core = None
+            global_done = False
             time.sleep(2.0)
             continue
 
-        cap, st_code, ac_on, temp_val, volt_mv = state
-        core = (cap, st_code, ac_on)
         now = time.monotonic()
-        if core != last_core or (now - last_sync_at) >= 60.0:
-            cmds = [
-                "dumpsys battery set present 1",
-                f"dumpsys battery set level {cap}",
-                f"dumpsys battery set status {st_code}",
-                f"dumpsys battery set ac {ac_on}",
-                "dumpsys battery set usb 0",
-            ]
-            if temp_val is not None:
-                cmds.append(f"dumpsys battery set temp {temp_val}")
-            if volt_mv is not None and volt_mv > 0:
-                cmds.append(f"dumpsys battery set voltage {volt_mv}")
-            try:
-                r = subprocess.run(
-                    ["waydroid", "shell", "--", "sh", "-c", "; ".join(cmds)],
-                    capture_output=True,
-                    timeout=6,
-                    check=False,
-                )
-                if r.returncode == 0:
-                    last_core = core
-                    last_sync_at = now
-            except Exception:
-                pass
+        state = read_battery_state()
+        if state is not None:
+            cap, st_code, ac_on, temp_val, volt_mv = state
+            core = (cap, st_code, ac_on)
+            if core != last_core or (now - last_sync_at) >= 60.0:
+                cmds = [
+                    "dumpsys battery set present 1",
+                    f"dumpsys battery set level {cap}",
+                    f"dumpsys battery set status {st_code}",
+                    f"dumpsys battery set ac {ac_on}",
+                    "dumpsys battery set usb 0",
+                ]
+                if temp_val is not None:
+                    cmds.append(f"dumpsys battery set temp {temp_val}")
+                if volt_mv is not None and volt_mv > 0:
+                    cmds.append(f"dumpsys battery set voltage {volt_mv}")
+                try:
+                    r = subprocess.run(
+                        ["waydroid", "shell", "--", "sh", "-c", "; ".join(cmds)],
+                        capture_output=True,
+                        timeout=6,
+                        check=False,
+                    )
+                    if r.returncode == 0:
+                        last_core = core
+                        last_sync_at = now
+                except Exception:
+                    pass
+
+        if not global_done or (now - last_compat_at) >= 20.0:
+            global_done, applied, _ = sync_tablet_compat(global_done, applied)
+            last_compat_at = now
 
         time.sleep(10.0)
 
@@ -759,7 +873,7 @@ chmod +x /usr/local/sbin/w737-battery-sync
 
 cat << 'BATSYNCSVC' > /etc/systemd/system/w737-battery-sync.service
 [Unit]
-Description=W737 Hardware Battery Sync to Android
+Description=W737 Hardware Battery + Tablet App Compat Sync to Android
 After=waydroid-container.service
 Wants=waydroid-container.service
 
@@ -773,10 +887,6 @@ RestartSec=5
 WantedBy=multi-user.target
 BATSYNCSVC
 
-systemctl daemon-reload
-systemctl enable w737-battery-sync.service
-systemctl restart w737-battery-sync.service || true
-
 if id tablet >/dev/null 2>&1; then
   TABLET_UID="$(id -u tablet)"
   su -s /bin/sh tablet -c "XDG_RUNTIME_DIR=/run/user/$TABLET_UID WAYLAND_DISPLAY=wayland-0 wlr-randr --output DPI-1 --transform normal" >/dev/null 2>&1 || true
@@ -785,12 +895,18 @@ if id tablet >/dev/null 2>&1; then
 fi
 
 if waydroid status 2>/dev/null | grep -qi RUNNING; then
+  /usr/local/sbin/w737-battery-sync --once-compat || true
+  waydroid shell -- sh -c 'am force-stop com.facebook.katana; am force-stop com.facebook.orca' >/dev/null 2>&1 || true
   waydroid shell -- locksettings set-disabled false >/dev/null 2>&1 || true
   for k in window_animation_scale transition_animation_scale animator_duration_scale; do
     waydroid shell -- settings put global "$k" 0.5 >/dev/null 2>&1 || true
   done
-  echo "Enabled native Android lockscreen + 0.5x animation scale"
+  echo "Enabled native Android lockscreen + 0.5x animation scale + tablet full-screen compat"
 fi
+
+systemctl daemon-reload
+systemctl enable w737-battery-sync.service
+systemctl restart w737-battery-sync.service || true
 
 echo ""
 echo "=== [7/7] Service status & Port 0 (lower USB-C) diagnostics ==="
