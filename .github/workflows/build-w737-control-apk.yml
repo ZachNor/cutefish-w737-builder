@@ -1,0 +1,44 @@
+name: Build W737Control Android APK
+
+on:
+  push:
+    paths:
+      - 'android-app/**'
+      - '.github/workflows/build-w737-control-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build W737Control.apk
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and sign W737Control.apk
+        run: |
+          chmod +x android-app/build-apk.sh
+          ./android-app/build-apk.sh
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: W737Control-apk
+          path: android-app/build/W737Control.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish W737Control.apk to release w737-control-latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view w737-control-latest >/dev/null 2>&1; then
+            gh release create w737-control-latest \
+              --title "W737Control Android APK (Latest)" \
+              --notes "Native Android 13 Quick Settings Tiles + AMOLED Brightness Sync + W737 Control app for Samsung Galaxy Book2 SM-W737 Waydroid."
+          fi
+          gh release upload w737-control-latest android-app/build/W737Control.apk --clobber

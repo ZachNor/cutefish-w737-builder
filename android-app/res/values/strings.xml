@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">W737 Control</string>
+    <string name="tile_wifi_label">W737 Wi-Fi</string>
+    <string name="tile_bt_label">W737 Bluetooth</string>
+    <string name="tile_win_label">Windows 11</string>
+</resources>
