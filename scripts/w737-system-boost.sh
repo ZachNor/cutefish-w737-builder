@@ -6,7 +6,7 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
-echo "=== [1/5] Keeping YouTube PiP & background apps alive (Sleep/LMK/SurfaceFlinger/zram) ==="
+echo "=== [1/6] Keeping YouTube PiP & background apps alive (Sleep/LMK/SurfaceFlinger/zram) ==="
 mkdir -p /etc/systemd /etc/sysctl.d
 
 cat << 'ZRAMCONF' > /etc/systemd/zram-generator.conf
@@ -105,6 +105,10 @@ new_cmd_block = (
     '                    "wm set-ignore-orientation-request true; "\n'
     '                    "settings put global force_resizable_activities 1; "\n'
     '                    "settings put global enable_non_resizable_multi_window 1; "\n'
+    '                    "settings put global enable_freeform_support 0; "\n'
+    '                    "settings put secure accessibility_display_magnification_enabled 0; "\n'
+    '                    "settings put secure accessibility_display_magnification_navbar_enabled 0; "\n'
+    '                    "settings put secure stylus_handwriting_enabled 1; "\n'
     '                    "settings put system screen_off_timeout 1800000; "\n'
     '                    "settings put global stay_on_while_plugged_in 3; "\n'
     '                    "device_config put activity_manager max_phantom_processes 64; "\n'
@@ -140,7 +144,7 @@ if updated != src:
 BATSYNCPATCH
 fi
 
-echo "=== [2/5] Eliminating 5s USB-C Hub delay (usbcore autosuspend=-1 & 100ms PD poll) ==="
+echo "=== [2/6] Eliminating 5s USB-C Hub delay (usbcore autosuspend=-1 & 100ms PD poll) ==="
 mkdir -p /etc/modprobe.d /etc/udev/rules.d
 cat << 'USBMOD' > /etc/modprobe.d/w737-usb-fast.conf
 options usbcore autosuspend=-1
@@ -220,14 +224,85 @@ import re
 p = Path("/usr/local/sbin/w737-button-daemon")
 src = p.read_text(encoding="utf-8")
 updated = re.sub(r"(rescan_at\s*=\s*time\.monotonic\(\)\s*\+\s*)15\.0\b", r"\g<1>2.0", src)
+
+new_sync_fn = (
+    'def sync_touch_lock(locked: bool, grabbed: dict[str, InputDevice]) -> None:\n'
+    '    if not locked:\n'
+    '        for path in list(grabbed.keys()):\n'
+    '            dev = grabbed.pop(path)\n'
+    '            try:\n'
+    '                dev.ungrab()\n'
+    '            except OSError:\n'
+    '                pass\n'
+    '            try:\n'
+    '                dev.close()\n'
+    '            except OSError:\n'
+    '                pass\n'
+    '        return\n\n'
+    '    for path in list(grabbed.keys()):\n'
+    '        if not Path(path).exists():\n'
+    '            dev = grabbed.pop(path)\n'
+    '            try:\n'
+    '                dev.close()\n'
+    '            except OSError:\n'
+    '                pass\n\n'
+    '    all_devs: list[InputDevice] = []\n'
+    '    has_proxy = any(d.name == "W737 Touch Proxy" for d in grabbed.values())\n'
+    '    for path in list_devices():\n'
+    '        if path in grabbed:\n'
+    '            continue\n'
+    '        try:\n'
+    '            dev = InputDevice(path)\n'
+    '            if dev.name == "W737 Touch Proxy":\n'
+    '                has_proxy = True\n'
+    '            all_devs.append(dev)\n'
+    '        except OSError:\n'
+    '            continue\n\n'
+    '    for dev in all_devs:\n'
+    '        path = dev.path\n'
+    '        try:\n'
+    '            caps = dev.capabilities()\n'
+    '            keys = set(caps.get(ecodes.EV_KEY, []))\n'
+    '            abs_codes = {c for c, _ in caps.get(ecodes.EV_ABS, [])}\n'
+    '            if has_proxy:\n'
+    '                is_touch = dev.name in ("W737 Touch Proxy", "W737 S Pen Stylus", "W737 S Pen Touch", "W737 S Pen")\n'
+    '            else:\n'
+    '                is_touch = (\n'
+    '                    ecodes.KEY_POWER not in keys\n'
+    '                    and (\n'
+    '                        (ecodes.BTN_TOUCH in keys and ecodes.ABS_MT_POSITION_X in abs_codes)\n'
+    '                        or dev.name in ("W737 S Pen Touch", "W737 S Pen")\n'
+    '                    )\n'
+    '                )\n'
+    '            if is_touch:\n'
+    '                dev.grab()\n'
+    '                grabbed[path] = dev\n'
+    '            else:\n'
+    '                dev.close()\n'
+    '        except OSError:\n'
+    '            try:\n'
+    '                dev.close()\n'
+    '            except OSError:\n'
+    '                pass\n\n\n'
+)
+
+if 'dev.name == "W737 Touch Proxy"' not in updated and "def sync_touch_lock(" in updated:
+    updated = re.sub(
+        r"def sync_touch_lock\(.*?(?=\ndef open_key_devices\()",
+        new_sync_fn,
+        updated,
+        count=1,
+        flags=re.S,
+    )
+
 if updated != src:
     p.write_text(updated, encoding="utf-8", newline="\n")
-    print("Patched w737-button-daemon input rescan interval 15.0s -> 2.0s")
+    print("Patched w737-button-daemon (2.0s rescan + W737 Touch Proxy lock priority)")
 BTNFASPATCH
   systemctl restart w737-button-daemon.service 2>/dev/null || true
 fi
 
-echo "=== [3/5] Tuning CPU/GPU responsiveness & 0.85x smooth animations ==="
+echo "=== [3/6] Tuning CPU/GPU responsiveness & 0.85x smooth animations ==="
 cat << 'PERFTUNE' > /usr/local/sbin/w737-perf-tune
 #!/usr/bin/env python3
 """Responsive SDM850 schedutil + Adreno devfreq tuning for Galaxy Book2 SM-W737."""
@@ -294,6 +369,10 @@ if waydroid status 2>/dev/null | grep -qi RUNNING; then
   waydroid shell -- sh -c '
     settings put system screen_off_timeout 1800000;
     settings put global stay_on_while_plugged_in 3;
+    settings put global enable_freeform_support 0;
+    settings put secure accessibility_display_magnification_enabled 0;
+    settings put secure accessibility_display_magnification_navbar_enabled 0;
+    settings put secure stylus_handwriting_enabled 1;
     device_config put activity_manager max_phantom_processes 64;
     settings put global window_animation_scale 0.85;
     settings put global transition_animation_scale 0.85;
@@ -306,14 +385,885 @@ if waydroid status 2>/dev/null | grep -qi RUNNING; then
   ' >/dev/null 2>&1 || true
 fi
 
-echo "=== [4/5] Reloading services ==="
+echo "=== [4/6] Installing True S-Pen (SOURCE_STYLUS + 4096 Pressure + Eraser) & Hardware Palm Rejection ==="
+mkdir -p /etc/udev/rules.d
+cat << 'SPENUDEV' > /etc/udev/rules.d/99-w737-spen.rules
+ATTRS{name}=="W737 S Pen Stylus", ENV{LIBINPUT_IGNORE_DEVICE}="1", MODE="0666"
+ATTRS{name}=="W737 Touch Proxy", MODE="0666"
+SPENUDEV
+udevadm control --reload-rules >/dev/null 2>&1 || true
+
+for cfg in /var/lib/waydroid/lxc/waydroid/config_nodes /var/lib/waydroid/lxc/waydroid/config; do
+  if [[ -f "${cfg}" ]]; then
+    if ! grep -q "c 13:\* rwm" /var/lib/waydroid/lxc/waydroid/config /var/lib/waydroid/lxc/waydroid/config_nodes 2>/dev/null; then
+      if [[ -d /sys/fs/cgroup/cgroup.controllers || -e /sys/fs/cgroup/cgroup.controllers ]]; then
+        echo "lxc.cgroup2.devices.allow = c 13:* rwm" >> "${cfg}"
+      else
+        echo "lxc.cgroup.devices.allow = c 13:* rwm" >> "${cfg}"
+      fi
+    fi
+    break
+  fi
+done
+
+cat << 'SPEN' > /usr/local/sbin/w737-spen-bridge
+#!/usr/bin/env python3
+"""Native S-Pen (SOURCE_STYLUS + pressure + hover + eraser) & capacitive Touch Proxy with hardware palm rejection."""
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import threading
+import time
+from evdev import AbsInfo, InputDevice, UInput, ecodes, list_devices
+
+MT_TOOL_PALM = getattr(ecodes, "MT_TOOL_PALM", 2)
+
+
+def _sysfs_is_virtual(ev_path: str) -> bool:
+    name = Path(ev_path).name
+    dev_link = Path("/sys/class/input") / name / "device"
+    try:
+        return "/devices/virtual/" in os.path.realpath(dev_link)
+    except OSError:
+        return False
+
+
+def _clone_abs(info: AbsInfo, *, min_val: int | None = None, max_val: int | None = None) -> AbsInfo:
+    mn = info.min if min_val is None else min(info.min, min_val)
+    mx = info.max if max_val is None else max(info.max, max_val)
+    return AbsInfo(0, mn, mx, info.fuzz, info.flat, info.resolution)
+
+
+def find_stylus() -> InputDevice | None:
+    fallback: InputDevice | None = None
+    for path in list_devices():
+        try:
+            dev = InputDevice(path)
+        except OSError:
+            continue
+        name = dev.name or ""
+        name_low = name.lower()
+        if name.startswith("W737 ") or _sysfs_is_virtual(path):
+            dev.close()
+            continue
+        caps = dev.capabilities()
+        has_abs = (
+            ecodes.EV_ABS in caps
+            and any(code == ecodes.ABS_X for code, _ in caps[ecodes.EV_ABS])
+            and any(code == ecodes.ABS_Y for code, _ in caps[ecodes.EV_ABS])
+        )
+        has_pen = ecodes.EV_KEY in caps and ecodes.BTN_TOOL_PEN in caps[ecodes.EV_KEY]
+        if "w9013" in name_low and "stylus" in name_low and has_abs:
+            if fallback is not None:
+                fallback.close()
+            return dev
+        if fallback is None and has_pen and has_abs:
+            fallback = dev
+        else:
+            dev.close()
+    return fallback
+
+
+def find_touchscreen() -> InputDevice | None:
+    best: InputDevice | None = None
+    best_score = -1
+    for path in list_devices():
+        try:
+            dev = InputDevice(path)
+        except OSError:
+            continue
+        name = dev.name or ""
+        name_low = name.lower()
+        if name.startswith("W737 ") or name_low.startswith("wayland") or _sysfs_is_virtual(path):
+            dev.close()
+            continue
+        try:
+            caps = dev.capabilities()
+            keys = set(caps.get(ecodes.EV_KEY, []))
+            abs_codes = {c for c, _ in caps.get(ecodes.EV_ABS, [])}
+            props = set(dev.input_props())
+        except OSError:
+            dev.close()
+            continue
+        is_touch = (
+            ecodes.BTN_TOUCH in keys
+            and ecodes.ABS_MT_POSITION_X in abs_codes
+            and ecodes.ABS_MT_POSITION_Y in abs_codes
+            and ecodes.BTN_TOOL_PEN not in keys
+            and ecodes.BTN_LEFT not in keys
+            and ecodes.KEY_POWER not in keys
+            and ecodes.INPUT_PROP_POINTER not in props
+        )
+        if not is_touch:
+            dev.close()
+            continue
+        score = 1
+        if ecodes.INPUT_PROP_DIRECT in props:
+            score += 2
+        if "sec_ts" in name_low or "touchscreen" in name_low or "w9013" in name_low:
+            score += 4
+        if score > best_score:
+            if best is not None:
+                best.close()
+            best = dev
+            best_score = score
+        else:
+            dev.close()
+    return best
+
+
+def find_virtual_event_node(target_name: str) -> str | None:
+    base = Path("/sys/devices/virtual/input")
+    if not base.is_dir():
+        return None
+    for inp_dir in sorted(base.iterdir()):
+        name_file = inp_dir / "name"
+        try:
+            if name_file.read_text(encoding="utf-8").strip() != target_name:
+                continue
+        except OSError:
+            continue
+        for child in sorted(inp_dir.iterdir()):
+            if child.name.startswith("event"):
+                ev_path = f"/dev/input/{child.name}"
+                if Path(ev_path).exists():
+                    return ev_path
+    return None
+
+
+def _read_screen_off() -> bool:
+    base = Path("/sys/class/backlight")
+    if not base.is_dir():
+        return False
+    entries = sorted(base.iterdir())
+    bl = next((e for e in entries if e.name in ("w737_bl", "backlight")), entries[0] if entries else None)
+    if bl is None:
+        return False
+    bl_pwr = bl / "bl_power"
+    if bl_pwr.exists():
+        try:
+            if int(bl_pwr.read_text(encoding="utf-8").strip()) != 0:
+                return True
+        except (OSError, ValueError):
+            pass
+    try:
+        return int((bl / "brightness").read_text(encoding="utf-8").strip()) == 0
+    except (OSError, ValueError):
+        return False
+
+
+class PalmRejectRouter:
+    """Routes native stylus + MT touch proxy while deterministically suppressing palm contacts."""
+
+    def __init__(
+        self,
+        ui_touch: object | None,
+        ui_stylus: object,
+        *,
+        touch_has_finger: bool = True,
+        touch_has_abs_xy: bool = True,
+        touch_bounds: tuple[int, int, int, int] = (0, 4095, 0, 4095),
+        stylus_bounds: tuple[int, int, int, int] = (0, 25000, 0, 17000),
+        palm_tail_sec: float = 0.55,
+        screen_off_fn: object | None = None,
+    ) -> None:
+        self.ui_touch = ui_touch
+        self.ui_stylus = ui_stylus
+        self.touch_has_finger = touch_has_finger
+        self.touch_has_abs_xy = touch_has_abs_xy
+        self.tx_min, self.tx_max, self.ty_min, self.ty_max = touch_bounds
+        self.sx_min, self.sx_max, self.sy_min, self.sy_max = stylus_bounds
+        self.palm_tail_sec = palm_tail_sec
+        self.screen_off_fn = screen_off_fn if screen_off_fn is not None else _read_screen_off
+
+        self.native_stylus_ready = False
+        self._last_screen_check = 0.0
+        self.screen_off = False
+
+        # Stylus hardware + active emitted tool state
+        self.raw_pen = False
+        self.raw_rubber = False
+        self.barrel_held = False
+        self.barrel2_held = False
+        self.tip_down = False
+        self.eraser_latched = False
+        self.active_tool: int | None = None
+        self.emitted_tip = False
+        self.stylus_x = self.sx_min
+        self.stylus_y = self.sy_min
+        self.stylus_pressure = 0
+        self.stylus_distance = 0
+        self.stylus_tilt_x = 0
+        self.stylus_tilt_y = 0
+        self.stylus_dirty_abs: set[int] = set()
+        self.fallback_slot_active = False
+        self.fallback_tid = 60001
+        self.palm_hold_until = -1.0
+
+        # Physical MT touchscreen tracking
+        self.phys_cur_slot = 0
+        self.phys_active_slots: set[int] = set()
+        self.blocked_phys_slots: set[int] = set()
+        self.phys_slot_is_palm: dict[int, bool] = {}
+        self.frame_slot_events: dict[int, list[tuple[int, int, int]]] = {}
+        self.frame_slot_tids: dict[int, int] = {}
+        self.frame_slot_order: list[int] = []
+        self.slot_coords: dict[int, tuple[int, int]] = {}
+
+        # Proxy uinput emitted MT state
+        self.proxy_active_slots: set[int] = set()
+        self.proxy_btn_touch = False
+        self.proxy_btn_finger = False
+
+    def is_screen_off(self, now: float) -> bool:
+        if (now - self._last_screen_check) >= 0.25:
+            self._last_screen_check = now
+            self.screen_off = bool(self.screen_off_fn())
+        return self.screen_off
+
+    @property
+    def pen_in_range(self) -> bool:
+        return self.raw_pen or self.raw_rubber or self.tip_down
+
+    def palm_reject_active(self, now: float) -> bool:
+        return self.is_screen_off(now) or self.pen_in_range or (now < self.palm_hold_until)
+
+    def _scale_to_touch(self, sx: int, sy: int) -> tuple[int, int]:
+        s_w = max(1, self.sx_max - self.sx_min)
+        s_h = max(1, self.sy_max - self.sy_min)
+        t_w = max(1, self.tx_max - self.tx_min)
+        t_h = max(1, self.ty_max - self.ty_min)
+        tx = self.tx_min + round((max(self.sx_min, min(self.sx_max, sx)) - self.sx_min) * t_w / s_w)
+        ty = self.ty_min + round((max(self.sy_min, min(self.sy_max, sy)) - self.sy_min) * t_h / s_h)
+        return tx, ty
+
+    def cancel_all_proxy_touches(self, *, release_fallback: bool = False) -> None:
+        if self.ui_touch is None:
+            return
+        self.blocked_phys_slots.update(self.phys_active_slots)
+        wrote = False
+        for slot in sorted(self.proxy_active_slots):
+            self.ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_SLOT, slot)
+            self.ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_TRACKING_ID, -1)
+            wrote = True
+        self.proxy_active_slots.clear()
+
+        if release_fallback and self.fallback_slot_active:
+            self.ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_SLOT, 9)
+            self.ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_TRACKING_ID, -1)
+            self.fallback_slot_active = False
+            wrote = True
+
+        if not self.fallback_slot_active:
+            if self.touch_has_finger and self.proxy_btn_finger:
+                self.ui_touch.write(ecodes.EV_KEY, ecodes.BTN_TOOL_FINGER, 0)
+                self.proxy_btn_finger = False
+                wrote = True
+            if self.proxy_btn_touch:
+                self.ui_touch.write(ecodes.EV_KEY, ecodes.BTN_TOUCH, 0)
+                self.proxy_btn_touch = False
+                wrote = True
+
+        if wrote:
+            self.ui_touch.syn()
+
+    def _enter_pen_proximity(self, now: float) -> None:
+        self.palm_hold_until = max(self.palm_hold_until, now + self.palm_tail_sec)
+        self.cancel_all_proxy_touches(release_fallback=False)
+
+    def _sync_proxy_buttons(self) -> bool:
+        if self.ui_touch is None:
+            return False
+        want = bool(self.proxy_active_slots) or self.fallback_slot_active
+        wrote = False
+        if self.touch_has_finger and want != self.proxy_btn_finger:
+            self.ui_touch.write(ecodes.EV_KEY, ecodes.BTN_TOOL_FINGER, 1 if want else 0)
+            self.proxy_btn_finger = want
+            wrote = True
+        if want != self.proxy_btn_touch:
+            self.ui_touch.write(ecodes.EV_KEY, ecodes.BTN_TOUCH, 1 if want else 0)
+            self.proxy_btn_touch = want
+            wrote = True
+        return wrote
+
+    def on_stylus_event(self, etype: int, code: int, value: int, now: float) -> None:
+        if etype == ecodes.EV_ABS:
+            if code == ecodes.ABS_X:
+                self.stylus_x = value
+                self.stylus_dirty_abs.add(code)
+            elif code == ecodes.ABS_Y:
+                self.stylus_y = value
+                self.stylus_dirty_abs.add(code)
+            elif code == ecodes.ABS_PRESSURE:
+                self.stylus_pressure = value
+                self.stylus_dirty_abs.add(code)
+            elif code == ecodes.ABS_DISTANCE:
+                self.stylus_distance = value
+                self.stylus_dirty_abs.add(code)
+            elif code == ecodes.ABS_TILT_X:
+                self.stylus_tilt_x = value
+                self.stylus_dirty_abs.add(code)
+            elif code == ecodes.ABS_TILT_Y:
+                self.stylus_tilt_y = value
+                self.stylus_dirty_abs.add(code)
+            return
+
+        if etype == ecodes.EV_KEY:
+            was_in_range = self.pen_in_range
+            if code == ecodes.BTN_TOOL_PEN:
+                self.raw_pen = bool(value)
+                if not self.raw_pen and not self.raw_rubber:
+                    self.tip_down = False
+                    self.eraser_latched = self.barrel_held
+            elif code == ecodes.BTN_TOOL_RUBBER:
+                self.raw_rubber = bool(value)
+                if not self.raw_pen and not self.raw_rubber:
+                    self.tip_down = False
+            elif code == ecodes.BTN_STYLUS:
+                self.barrel_held = bool(value)
+                if not self.tip_down:
+                    self.eraser_latched = self.barrel_held
+            elif code == ecodes.BTN_STYLUS2:
+                self.barrel2_held = bool(value)
+            elif code == ecodes.BTN_TOUCH:
+                new_tip = bool(value)
+                if new_tip and not self.tip_down:
+                    self.eraser_latched = self.barrel_held or self.raw_rubber
+                elif not new_tip and self.tip_down:
+                    self.eraser_latched = self.barrel_held
+                self.tip_down = new_tip
+
+            if self.pen_in_range and not was_in_range:
+                self._enter_pen_proximity(now)
+            elif not self.pen_in_range and was_in_range:
+                self.palm_hold_until = max(self.palm_hold_until, now + self.palm_tail_sec)
+            return
+
+        if etype == ecodes.EV_SYN and code == ecodes.SYN_REPORT:
+            self._commit_stylus_frame(now)
+
+    def _commit_stylus_frame(self, now: float) -> None:
+        if self.is_screen_off(now):
+            self.raw_pen = False
+            self.raw_rubber = False
+            self.tip_down = False
+            self.eraser_latched = False
+            self.stylus_dirty_abs.clear()
+            self._flush_stylus_off()
+            self.cancel_all_proxy_touches(release_fallback=True)
+            return
+
+        in_range = self.pen_in_range
+        if not in_range:
+            desired_tool: int | None = None
+        elif self.raw_rubber or self.eraser_latched:
+            desired_tool = ecodes.BTN_TOOL_RUBBER
+        else:
+            desired_tool = ecodes.BTN_TOOL_PEN
+
+        # Native Waydroid SOURCE_STYLUS path
+        wrote_stylus = False
+        if desired_tool != self.active_tool:
+            if self.emitted_tip:
+                self.ui_stylus.write(ecodes.EV_KEY, ecodes.BTN_TOUCH, 0)
+                self.emitted_tip = False
+            if self.active_tool is not None:
+                self.ui_stylus.write(ecodes.EV_KEY, self.active_tool, 0)
+            if desired_tool is not None:
+                self.ui_stylus.write(ecodes.EV_KEY, desired_tool, 1)
+            self.active_tool = desired_tool
+            wrote_stylus = True
+
+        if desired_tool is not None:
+            for code in (ecodes.ABS_X, ecodes.ABS_Y, ecodes.ABS_PRESSURE, ecodes.ABS_DISTANCE, ecodes.ABS_TILT_X, ecodes.ABS_TILT_Y):
+                if code in self.stylus_dirty_abs:
+                    val = {
+                        ecodes.ABS_X: self.stylus_x,
+                        ecodes.ABS_Y: self.stylus_y,
+                        ecodes.ABS_PRESSURE: self.stylus_pressure if self.tip_down else 0,
+                        ecodes.ABS_DISTANCE: self.stylus_distance,
+                        ecodes.ABS_TILT_X: self.stylus_tilt_x,
+                        ecodes.ABS_TILT_Y: self.stylus_tilt_y,
+                    }[code]
+                    self.ui_stylus.write(ecodes.EV_ABS, code, val)
+                    wrote_stylus = True
+
+            if self.tip_down != self.emitted_tip:
+                if not self.tip_down and ecodes.ABS_PRESSURE not in self.stylus_dirty_abs:
+                    self.ui_stylus.write(ecodes.EV_ABS, ecodes.ABS_PRESSURE, 0)
+                self.ui_stylus.write(ecodes.EV_KEY, ecodes.BTN_TOUCH, 1 if self.tip_down else 0)
+                self.emitted_tip = self.tip_down
+                wrote_stylus = True
+        elif self.emitted_tip:
+            self.ui_stylus.write(ecodes.EV_ABS, ecodes.ABS_PRESSURE, 0)
+            self.ui_stylus.write(ecodes.EV_KEY, ecodes.BTN_TOUCH, 0)
+            self.emitted_tip = False
+            wrote_stylus = True
+
+        if wrote_stylus:
+            self.ui_stylus.syn()
+
+        # Pre-Waydroid / fallback touch proxy path (slot 9) when Waydroid has not attached native stylus yet
+        if self.ui_touch is not None and not self.native_stylus_ready:
+            wrote_fb = False
+            if self.tip_down:
+                tx, ty = self._scale_to_touch(self.stylus_x, self.stylus_y)
+                self.ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_SLOT, 9)
+                if not self.fallback_slot_active:
+                    self.fallback_tid = 60001 + ((self.fallback_tid - 60000) % 5000)
+                    self.ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_TRACKING_ID, self.fallback_tid)
+                    self.fallback_slot_active = True
+                self.ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_POSITION_X, tx)
+                self.ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_POSITION_Y, ty)
+                wrote_fb = True
+                wrote_fb |= self._sync_proxy_buttons()
+                if self.touch_has_abs_xy:
+                    self.ui_touch.write(ecodes.EV_ABS, ecodes.ABS_X, tx)
+                    self.ui_touch.write(ecodes.EV_ABS, ecodes.ABS_Y, ty)
+            elif self.fallback_slot_active:
+                self.ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_SLOT, 9)
+                self.ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_TRACKING_ID, -1)
+                self.fallback_slot_active = False
+                wrote_fb = True
+                wrote_fb |= self._sync_proxy_buttons()
+            if wrote_fb:
+                self.ui_touch.syn()
+        elif self.ui_touch is not None and self.fallback_slot_active:
+            self.ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_SLOT, 9)
+            self.ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_TRACKING_ID, -1)
+            self.fallback_slot_active = False
+            self._sync_proxy_buttons()
+            self.ui_touch.syn()
+
+        self.stylus_dirty_abs.clear()
+
+    def _flush_stylus_off(self) -> None:
+        wrote = False
+        if self.emitted_tip:
+            self.ui_stylus.write(ecodes.EV_ABS, ecodes.ABS_PRESSURE, 0)
+            self.ui_stylus.write(ecodes.EV_KEY, ecodes.BTN_TOUCH, 0)
+            self.emitted_tip = False
+            wrote = True
+        if self.active_tool is not None:
+            self.ui_stylus.write(ecodes.EV_KEY, self.active_tool, 0)
+            self.active_tool = None
+            wrote = True
+        if wrote:
+            self.ui_stylus.syn()
+
+    def _queue_slot_event(self, slot: int, etype: int, code: int, value: int) -> None:
+        if slot not in self.frame_slot_events:
+            self.frame_slot_events[slot] = []
+            self.frame_slot_order.append(slot)
+        self.frame_slot_events[slot].append((etype, code, value))
+
+    def on_touch_event(self, etype: int, code: int, value: int, now: float) -> None:
+        if self.ui_touch is None:
+            return
+        if etype == ecodes.EV_ABS:
+            if code == ecodes.ABS_MT_SLOT:
+                self.phys_cur_slot = value
+                if self.phys_cur_slot not in self.frame_slot_events:
+                    self.frame_slot_events[self.phys_cur_slot] = []
+                    self.frame_slot_order.append(self.phys_cur_slot)
+                return
+            if code == ecodes.ABS_MT_TRACKING_ID:
+                slot = self.phys_cur_slot
+                if value >= 0:
+                    self.phys_active_slots.add(slot)
+                else:
+                    self.phys_active_slots.discard(slot)
+                self.frame_slot_tids[slot] = value
+                self._queue_slot_event(slot, etype, code, value)
+                return
+            if code == ecodes.ABS_MT_TOOL_TYPE:
+                slot = self.phys_cur_slot
+                self.phys_slot_is_palm[slot] = (value == MT_TOOL_PALM)
+                self._queue_slot_event(slot, etype, code, value)
+                return
+            if code in (ecodes.ABS_MT_POSITION_X, ecodes.ABS_MT_POSITION_Y):
+                slot = self.phys_cur_slot
+                prev_x, prev_y = self.slot_coords.get(slot, (self.tx_min, self.ty_min))
+                self.slot_coords[slot] = (value, prev_y) if code == ecodes.ABS_MT_POSITION_X else (prev_x, value)
+                self._queue_slot_event(slot, etype, code, value)
+                return
+            if code >= ecodes.ABS_MT_SLOT and code <= 0x3E:
+                self._queue_slot_event(self.phys_cur_slot, etype, code, value)
+                return
+            return
+
+        if etype == ecodes.EV_SYN and code == ecodes.SYN_REPORT:
+            self._commit_touch_frame(now)
+
+    def _commit_touch_frame(self, now: float) -> None:
+        if self.ui_touch is None:
+            self.frame_slot_events.clear()
+            self.frame_slot_tids.clear()
+            self.frame_slot_order.clear()
+            return
+
+        reject = self.palm_reject_active(now)
+        if reject and (self.proxy_active_slots or self.proxy_btn_touch):
+            self.cancel_all_proxy_touches(release_fallback=False)
+
+        wrote = False
+        for slot in self.frame_slot_order:
+            tid = self.frame_slot_tids.get(slot)
+            if tid == -1:
+                self.phys_slot_is_palm.pop(slot, None)
+                self.slot_coords.pop(slot, None)
+                if slot in self.blocked_phys_slots:
+                    self.blocked_phys_slots.discard(slot)
+                    continue
+                if slot in self.proxy_active_slots:
+                    self.ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_SLOT, slot)
+                    self.ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_TRACKING_ID, -1)
+                    self.proxy_active_slots.discard(slot)
+                    wrote = True
+                continue
+
+            is_palm_slot = self.phys_slot_is_palm.get(slot, False)
+            if slot in self.blocked_phys_slots or reject or is_palm_slot:
+                self.blocked_phys_slots.add(slot)
+                if slot in self.proxy_active_slots:
+                    self.ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_SLOT, slot)
+                    self.ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_TRACKING_ID, -1)
+                    self.proxy_active_slots.discard(slot)
+                    wrote = True
+                continue
+
+            ev_list = self.frame_slot_events.get(slot, [])
+            if not ev_list:
+                continue
+            self.proxy_active_slots.add(slot)
+            self.ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_SLOT, slot)
+            for etype, code, val in ev_list:
+                self.ui_touch.write(etype, code, val)
+            wrote = True
+
+        wrote |= self._sync_proxy_buttons()
+        if self.touch_has_abs_xy and self.proxy_active_slots:
+            lead_slot = min(self.proxy_active_slots)
+            if lead_slot in self.slot_coords:
+                lx, ly = self.slot_coords[lead_slot]
+                self.ui_touch.write(ecodes.EV_ABS, ecodes.ABS_X, lx)
+                self.ui_touch.write(ecodes.EV_ABS, ecodes.ABS_Y, ly)
+                wrote = True
+
+        if wrote:
+            self.ui_touch.syn()
+
+        self.frame_slot_events.clear()
+        self.frame_slot_tids.clear()
+        self.frame_slot_order.clear()
+
+
+def _waydroid_running() -> bool:
+    try:
+        r = subprocess.run(["waydroid", "status"], capture_output=True, text=True, timeout=4, check=False)
+        return "RUNNING" in r.stdout
+    except Exception:
+        return False
+
+
+def _cleanup_waydroid_node(ev_node: str | None) -> None:
+    if not ev_node or not _waydroid_running():
+        return
+    try:
+        subprocess.run(["waydroid", "shell", "--", "rm", "-f", ev_node], capture_output=True, timeout=4, check=False)
+    except Exception:
+        pass
+
+
+def _waydroid_stylus_watcher(router: PalmRejectRouter, stop_evt: threading.Event) -> None:
+    attached_node: str | None = None
+    last_check = 0.0
+    while not stop_evt.is_set():
+        now = time.monotonic()
+        if (now - last_check) < 2.0:
+            stop_evt.wait(0.4)
+            continue
+        last_check = now
+
+        ev_node = find_virtual_event_node("W737 S Pen Stylus")
+        if not ev_node or not Path(ev_node).exists():
+            router.native_stylus_ready = False
+            stop_evt.wait(1.0)
+            continue
+        try:
+            os.chmod(ev_node, 0o666)
+        except OSError:
+            pass
+
+        if not _waydroid_running():
+            router.native_stylus_ready = False
+            attached_node = None
+            stop_evt.wait(2.0)
+            continue
+
+        try:
+            st = os.stat(ev_node)
+            maj, min_n = os.major(st.st_rdev), os.minor(st.st_rdev)
+            if attached_node != ev_node:
+                subprocess.run(
+                    ["lxc-device", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "add", ev_node],
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+            subprocess.run(
+                [
+                    "waydroid", "shell", "--", "sh", "-c",
+                    f"CUR=$(stat -c '%t:%T' {ev_node} 2>/dev/null || true); "
+                    f"EXP=$(printf '%x:%x' {maj} {min_n}); "
+                    f"if [ ! -c {ev_node} ] || [ \"$CUR\" != \"$EXP\" ]; then "
+                    f"rm -f {ev_node}; mkdir -p /dev/input; mknod -m 0666 {ev_node} c {maj} {min_n}; "
+                    f"else chmod 0666 {ev_node}; fi",
+                ],
+                capture_output=True,
+                timeout=6,
+                check=False,
+            )
+            r = subprocess.run(
+                ["waydroid", "shell", "--", "dumpsys", "input"],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                check=False,
+            )
+            if "W737 S Pen Stylus" in r.stdout:
+                router.native_stylus_ready = True
+                attached_node = ev_node
+            else:
+                router.native_stylus_ready = False
+        except Exception:
+            router.native_stylus_ready = False
+    _cleanup_waydroid_node(attached_node)
+
+
+def run_bridge() -> None:
+    stopping = False
+
+    def _on_sig(_signum: int, _frame: object) -> None:
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, _on_sig)
+    signal.signal(signal.SIGINT, _on_sig)
+
+    while not stopping:
+        stylus_dev = find_stylus()
+        touch_dev = find_touchscreen()
+        if stylus_dev is None and touch_dev is None:
+            time.sleep(2.0)
+            continue
+
+        ui_touch: UInput | None = None
+        ui_stylus: UInput | None = None
+        stylus_grabbed = False
+        touch_grabbed = False
+        stop_evt = threading.Event()
+        watcher: threading.Thread | None = None
+
+        try:
+            if stylus_dev is not None:
+                try:
+                    stylus_dev.grab()
+                    stylus_grabbed = True
+                except OSError:
+                    stylus_grabbed = False
+
+                s_caps = stylus_dev.capabilities()
+                s_abs_map = dict(s_caps.get(ecodes.EV_ABS, []))
+                abs_x = stylus_dev.absinfo(ecodes.ABS_X)
+                abs_y = stylus_dev.absinfo(ecodes.ABS_Y)
+                s_abs_cap: list[tuple[int, AbsInfo]] = [
+                    (ecodes.ABS_X, _clone_abs(abs_x)),
+                    (ecodes.ABS_Y, _clone_abs(abs_y)),
+                ]
+                if ecodes.ABS_PRESSURE in s_abs_map:
+                    s_abs_cap.append((ecodes.ABS_PRESSURE, _clone_abs(stylus_dev.absinfo(ecodes.ABS_PRESSURE))))
+                else:
+                    s_abs_cap.append((ecodes.ABS_PRESSURE, AbsInfo(0, 0, 4095, 0, 0, 0)))
+                for opt_code in (ecodes.ABS_DISTANCE, ecodes.ABS_TILT_X, ecodes.ABS_TILT_Y):
+                    if opt_code in s_abs_map:
+                        s_abs_cap.append((opt_code, _clone_abs(stylus_dev.absinfo(opt_code))))
+
+                stylus_cap = {
+                    ecodes.EV_KEY: [
+                        ecodes.BTN_TOUCH,
+                        ecodes.BTN_TOOL_PEN,
+                        ecodes.BTN_TOOL_RUBBER,
+                        ecodes.BTN_STYLUS,
+                        ecodes.BTN_STYLUS2,
+                    ],
+                    ecodes.EV_ABS: s_abs_cap,
+                }
+                ui_stylus = UInput(stylus_cap, name="W737 S Pen Stylus", input_props=[ecodes.INPUT_PROP_DIRECT])
+                stylus_bounds = (abs_x.min, abs_x.max, abs_y.min, abs_y.max)
+            else:
+                stylus_bounds = (0, 25000, 0, 17000)
+
+            touch_has_finger = True
+            touch_has_abs_xy = False
+            touch_bounds = (0, 4095, 0, 4095)
+            if touch_dev is not None:
+                try:
+                    touch_dev.grab()
+                    touch_grabbed = True
+                except OSError:
+                    touch_grabbed = False
+
+                t_caps = touch_dev.capabilities()
+                t_keys = sorted(set(t_caps.get(ecodes.EV_KEY, [])) | {ecodes.BTN_TOUCH})
+                touch_has_finger = ecodes.BTN_TOOL_FINGER in t_keys
+                t_abs_list: list[tuple[int, AbsInfo]] = []
+                for code, info in t_caps.get(ecodes.EV_ABS, []):
+                    if code == ecodes.ABS_MT_SLOT:
+                        t_abs_list.append((code, _clone_abs(info, max_val=9)))
+                    elif code == ecodes.ABS_MT_TRACKING_ID:
+                        t_abs_list.append((code, _clone_abs(info, max_val=65535)))
+                    else:
+                        t_abs_list.append((code, _clone_abs(info)))
+                t_abs_codes = {c for c, _ in t_abs_list}
+                touch_has_abs_xy = ecodes.ABS_X in t_abs_codes and ecodes.ABS_Y in t_abs_codes
+                t_abs_map = dict(t_abs_list)
+                if ecodes.ABS_MT_POSITION_X in t_abs_map and ecodes.ABS_MT_POSITION_Y in t_abs_map:
+                    txi = t_abs_map[ecodes.ABS_MT_POSITION_X]
+                    tyi = t_abs_map[ecodes.ABS_MT_POSITION_Y]
+                    touch_bounds = (txi.min, txi.max, tyi.min, tyi.max)
+                ui_touch = UInput(
+                    {ecodes.EV_KEY: t_keys, ecodes.EV_ABS: t_abs_list},
+                    name="W737 Touch Proxy",
+                    input_props=[ecodes.INPUT_PROP_DIRECT],
+                )
+
+            if ui_stylus is None:
+                ui_stylus = UInput(
+                    {
+                        ecodes.EV_KEY: [ecodes.BTN_TOUCH, ecodes.BTN_TOOL_PEN, ecodes.BTN_TOOL_RUBBER, ecodes.BTN_STYLUS],
+                        ecodes.EV_ABS: [
+                            (ecodes.ABS_X, AbsInfo(0, 0, 25000, 0, 0, 100)),
+                            (ecodes.ABS_Y, AbsInfo(0, 0, 17000, 0, 0, 100)),
+                            (ecodes.ABS_PRESSURE, AbsInfo(0, 0, 4095, 0, 0, 0)),
+                        ],
+                    },
+                    name="W737 S Pen Stylus",
+                    input_props=[ecodes.INPUT_PROP_DIRECT],
+                )
+
+            router = PalmRejectRouter(
+                ui_touch=ui_touch,
+                ui_stylus=ui_stylus,
+                touch_has_finger=touch_has_finger,
+                touch_has_abs_xy=touch_has_abs_xy,
+                touch_bounds=touch_bounds,
+                stylus_bounds=stylus_bounds,
+            )
+
+            if stylus_dev is not None:
+                watcher = threading.Thread(target=_waydroid_stylus_watcher, args=(router, stop_evt), daemon=True)
+                watcher.start()
+
+            print(
+                f"w737-spen-bridge: stylus={stylus_dev.path if stylus_dev else 'none'}(grab={stylus_grabbed}) "
+                f"touch={touch_dev.path if touch_dev else 'none'}(grab={touch_grabbed})",
+                flush=True,
+            )
+
+            fd_map: dict[int, tuple[str, InputDevice]] = {}
+            if stylus_dev is not None:
+                fd_map[stylus_dev.fd] = ("stylus", stylus_dev)
+            if touch_dev is not None:
+                fd_map[touch_dev.fd] = ("touch", touch_dev)
+
+            last_scan = time.monotonic()
+            while not stopping:
+                if (stylus_dev is None or touch_dev is None) and (time.monotonic() - last_scan) >= 2.5:
+                    last_scan = time.monotonic()
+                    missing_st = stylus_dev is None and find_stylus() is not None
+                    missing_td = touch_dev is None and find_touchscreen() is not None
+                    if missing_st or missing_td:
+                        break
+                rlist, _, _ = select.select(list(fd_map.keys()), [], [], 1.0)
+                now = time.monotonic()
+                for fd in rlist:
+                    kind, dev = fd_map[fd]
+                    for ev in dev.read():
+                        if kind == "stylus":
+                            router.on_stylus_event(ev.type, ev.code, ev.value, now)
+                        else:
+                            router.on_touch_event(ev.type, ev.code, ev.value, now)
+        except OSError:
+            if not stopping:
+                time.sleep(2.0)
+        finally:
+            stop_evt.set()
+            if watcher is not None:
+                watcher.join(timeout=2.5)
+            for u in (ui_touch, ui_stylus):
+                if u is not None:
+                    try:
+                        u.close()
+                    except OSError:
+                        pass
+            if stylus_dev is not None:
+                if stylus_grabbed:
+                    try:
+                        stylus_dev.ungrab()
+                    except OSError:
+                        pass
+                try:
+                    stylus_dev.close()
+                except OSError:
+                    pass
+            if touch_dev is not None:
+                if touch_grabbed:
+                    try:
+                        touch_dev.ungrab()
+                    except OSError:
+                        pass
+                try:
+                    touch_dev.close()
+                except OSError:
+                    pass
+
+
+if __name__ == "__main__":
+    run_bridge()
+SPEN
+chmod +x /usr/local/sbin/w737-spen-bridge
+
+cat << 'SPENSVC' > /etc/systemd/system/w737-spen-bridge.service
+[Unit]
+Description=Galaxy Book2 S-Pen Native Stylus & Palm-Reject Touch Proxy for Cage + Waydroid
+After=systemd-udev-settle.service
+
+[Service]
+Type=simple
+ExecStartPre=/sbin/modprobe uinput
+ExecStart=/usr/local/sbin/w737-spen-bridge
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+SPENSVC
+
+systemctl daemon-reload
+systemctl enable w737-spen-bridge.service
+systemctl restart w737-spen-bridge.service || true
+
+echo "=== [5/6] Reloading services ==="
 systemctl daemon-reload
 systemctl restart w737-battery-sync.service 2>/dev/null || true
 if systemctl is-enabled --quiet w737-device-control.service 2>/dev/null; then
   systemctl restart w737-device-control.service 2>/dev/null || true
 fi
 
-echo "=== [5/5] Egis ET510 (TrustZone) Fingerprint Hardware Readiness Probe ==="
+echo "=== [6/6] Egis ET510 (TrustZone) Fingerprint Hardware Readiness Probe ==="
 echo "kernel: $(uname -r)"
 echo "dev_nodes: $(ls -la /dev/qseecom /dev/ion 2>/dev/null | tr '\n' ' ' || echo none)"
 echo "kallsyms_qseecom: $(grep -E 'qcom_scm_qseecom|qseecom' /proc/kallsyms 2>/dev/null | head -n 5 | tr '\n' ';' || echo unavailable)"
@@ -323,5 +1273,5 @@ echo "lsmod_sec: $(lsmod 2>/dev/null | grep -iE 'qsee|egis|fp|tz|scm' | tr '\n' 
 echo "kheaders: $(test -d /lib/modules/$(uname -r)/build && echo present || echo missing)"
 
 echo ""
-echo "w737-system-boost complete!"
-echo "Paste section [5/5] output in chat, then run 'sudo reboot' to load the new USB-C + SurfaceFlinger/LMK tuning."
+echo "w737-system-boost + True S-Pen Palm Rejection complete!"
+echo "Paste section [6/6] output in chat, then run 'sudo reboot' to load the new USB-C + SurfaceFlinger/LMK + LXC input cgroup config."
