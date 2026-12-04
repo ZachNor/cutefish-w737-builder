@@ -274,7 +274,7 @@ mkdir -p "${OVERLAY_VENDOR}/lib"
 install -m 0644 "${BUILD_DIR}/libstagefrighthw.so" "${OUT_SO}"
 ls -lh "${OUT_SO}"
 
-echo "=== [3/4] Registering OMX.qcom.video.decoder.vp9, H.264 720p30 cap & SM-T860/SDM850 props ==="
+echo "=== [3/4] Registering OMX.qcom.video.decoder.vp9, H.264 720p30 cap & SM-T870/release-keys props ==="
 python3 - << 'VP9XMLPATCH'
 import os
 from pathlib import Path
@@ -390,16 +390,34 @@ python3 - << 'VP9PROPPATCH'
 from pathlib import Path
 import re
 
+FINGERPRINT = "samsung/gts7lwifixx/gts7lwifi:13/TP1A.220624.014/T870XXS4DWI1:user/release-keys"
 ID_PROPS = {
     "ro.product.brand": "samsung",
     "ro.product.manufacturer": "samsung",
-    "ro.product.model": "SM-T860",
+    "ro.product.model": "SM-T870",
+    "ro.product.device": "gts7lwifi",
+    "ro.product.name": "gts7lwifixx",
     "ro.product.system.brand": "samsung",
     "ro.product.system.manufacturer": "samsung",
-    "ro.product.system.model": "SM-T860",
+    "ro.product.system.model": "SM-T870",
+    "ro.product.system.device": "gts7lwifi",
+    "ro.product.system.name": "gts7lwifixx",
     "ro.product.vendor.brand": "samsung",
     "ro.product.vendor.manufacturer": "samsung",
-    "ro.product.vendor.model": "SM-T860",
+    "ro.product.vendor.model": "SM-T870",
+    "ro.product.vendor.device": "gts7lwifi",
+    "ro.product.vendor.name": "gts7lwifixx",
+    "ro.build.product": "gts7lwifi",
+    "ro.build.fingerprint": FINGERPRINT,
+    "ro.system.build.fingerprint": FINGERPRINT,
+    "ro.vendor.build.fingerprint": FINGERPRINT,
+    "ro.build.tags": "release-keys",
+    "ro.system.build.tags": "release-keys",
+    "ro.vendor.build.tags": "release-keys",
+    "ro.build.type": "user",
+    "ro.system.build.type": "user",
+    "ro.vendor.build.type": "user",
+    "ro.build.characteristics": "tablet",
     "ro.soc.manufacturer": "Qualcomm",
     "ro.soc.model": "SDM850",
 }
@@ -457,7 +475,7 @@ if init_path.is_file():
             print(f"Updated {init_path} desired property map")
 VP9PROPPATCH
 
-waydroid shell -- sh -c 'am force-stop com.google.android.youtube; rm -rf /data/data/com.google.android.youtube/cache/* /data/data/com.google.android.youtube/code_cache/*' 2>/dev/null || true
+waydroid shell -- sh -c 'am force-stop com.google.android.youtube; rm -rf /data/data/com.google.android.youtube/cache/* /data/data/com.google.android.youtube/code_cache/* /data/data/com.google.android.youtube/files/cfg/* /data/data/com.google.android.youtube/files/innertube/*' 2>/dev/null || true
 
 echo "=== [4/4] Done ==="
 echo "Installed /var/lib/waydroid/overlay/vendor/lib/libstagefrighthw.so (OMX.qcom.video.decoder.vp9)"
