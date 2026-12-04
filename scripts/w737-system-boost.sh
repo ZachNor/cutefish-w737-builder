@@ -145,15 +145,6 @@ if src_path is not None:
             (r'<Limit\s+name="blocks-per-second"\s+range="1-500000"\s*/>', '<Limit name="blocks-per-second" range="1-1966080" />'),
         ],
     )
-    updated = _patch_codec(
-        updated,
-        "OMX.google.h264.decoder",
-        [
-            (r'<Limit\s+name="size"\s+min="2x2"\s+max="4080x4080"\s*/>', '<Limit name="size" min="2x2" max="1280x1280" />'),
-            (r'<Limit\s+name="block-count"\s+range="1-32768"\s*/>', '<Limit name="block-count" range="1-3600" />'),
-            (r'<Limit\s+name="blocks-per-second"\s+range="1-1966080"\s*/>', '<Limit name="blocks-per-second" range="1-245760" />'),
-        ],
-    )
     ET.fromstring(updated)
     if not dst_path.is_file() or dst_path.read_text(encoding="utf-8") != updated:
         dst_path.parent.mkdir(parents=True, exist_ok=True)

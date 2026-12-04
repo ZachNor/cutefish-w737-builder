@@ -122,6 +122,25 @@ public class W737HoverOverlay {
     private static final int SIZE = 48;
     private static final float HALF = 24.0f;
     private static final int Z_LAYER = 2147483640;
+    private static boolean sTrustedOk = false;
+
+    private static boolean applyTrustedOverlay(SurfaceControl.Transaction tx, SurfaceControl sc) {
+        try {
+            Method m = SurfaceControl.Transaction.class.getMethod(
+                "setTrustedOverlay", SurfaceControl.class, boolean.class);
+            m.invoke(tx, sc, Boolean.TRUE);
+            return true;
+        } catch (Throwable ignored) {
+        }
+        try {
+            Method m = SurfaceControl.Transaction.class.getMethod(
+                "setTrustedOverlay", SurfaceControl.class, int.class);
+            m.invoke(tx, sc, Integer.valueOf(2));
+            return true;
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
 
     private static final class DispInfo {
         int width = 2160;
@@ -198,6 +217,9 @@ public class W737HoverOverlay {
         SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
         try {
             tx.setLayer(sc, Z_LAYER);
+            if (applyTrustedOverlay(tx, sc)) {
+                sTrustedOk = true;
+            }
             tx.setVisibility(sc, false);
             tx.apply();
         } finally {
@@ -274,7 +296,7 @@ public class W737HoverOverlay {
                 } finally {
                     hideTx.close();
                 }
-                System.out.println("W737_HOVER_OK");
+                System.out.println("W737_HOVER_OK trusted=" + sTrustedOk);
                 return;
             }
 
