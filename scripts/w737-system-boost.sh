@@ -38,6 +38,7 @@ BOOST_PROPS = {
     "debug.sf.latch_unsignaled": "1",
     "debug.sf.enable_hwc_vds": "1",
     "persist.sys.fflag.override.settings_enable_monitor_phantom_procs": "false",
+    "persist.debug.input.force_enable_stylus_pointer_icon": "true",
 }
 
 prop_path = Path("/var/lib/waydroid/waydroid_base.prop")
@@ -109,6 +110,7 @@ new_cmd_block = (
     '                    "settings put secure accessibility_display_magnification_enabled 0; "\n'
     '                    "settings put secure accessibility_display_magnification_navbar_enabled 0; "\n'
     '                    "settings put secure stylus_handwriting_enabled 1; "\n'
+    '                    "settings put secure stylus_pointer_icon_enabled 1; "\n'
     '                    "settings put system screen_off_timeout 1800000; "\n'
     '                    "settings put global stay_on_while_plugged_in 3; "\n'
     '                    "device_config put activity_manager max_phantom_processes 64; "\n'
@@ -373,6 +375,7 @@ if waydroid status 2>/dev/null | grep -qi RUNNING; then
     settings put secure accessibility_display_magnification_enabled 0;
     settings put secure accessibility_display_magnification_navbar_enabled 0;
     settings put secure stylus_handwriting_enabled 1;
+    settings put secure stylus_pointer_icon_enabled 1;
     device_config put activity_manager max_phantom_processes 64;
     settings put global window_animation_scale 0.85;
     settings put global transition_animation_scale 0.85;
