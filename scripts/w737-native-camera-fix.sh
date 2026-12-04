@@ -47,11 +47,14 @@ typedef __UINTPTR_TYPE__ uptr;
 typedef __SIZE_TYPE__ usize;
 
 #define BIONIC_RTLD_NEXT ((void *)0xfffffffeU)
+#define BIONIC_RTLD_LAZY 0x00001
+#define BIONIC_RTLD_NOLOAD 0x00004
 #define DMA_BUF_IOCTL_SYNC 0x40086200U
 #define DMA_BUF_SYNC_START_RW 3ULL
 #define DMA_BUF_SYNC_END_RW 7ULL
 #define MAX_DMABUF_MAPS 32
 
+void *dlopen(const char *filename, int flag);
 void *dlsym(void *handle, const char *symbol);
 int __android_log_print(int prio, const char *tag, const char *fmt, ...);
 long lseek(int fd, long offset, int whence);
@@ -370,47 +373,78 @@ int I420ToNV12(
         dst_y, dst_stride_y, dst_uv, dst_stride_uv, width, height);
 }
 
+static void *resolve_minigbm_sym(const char *sym, void *self_fn) {
+    void *p = dlsym(BIONIC_RTLD_NEXT, sym);
+    if (p && p != self_fn) {
+        return p;
+    }
+    static void *h = 0;
+    if (!h) {
+        h = dlopen("libminigbm_gralloc_gbm_mesa.so", BIONIC_RTLD_LAZY | BIONIC_RTLD_NOLOAD);
+        if (!h) {
+            h = dlopen("/vendor/lib/libminigbm_gralloc_gbm_mesa.so", BIONIC_RTLD_LAZY | BIONIC_RTLD_NOLOAD);
+        }
+    }
+    if (h) {
+        p = dlsym(h, sym);
+        if (p && p != self_fn) {
+            return p;
+        }
+    }
+    return 0;
+}
+
 int _ZN19cros_gralloc_driver4lockEPK13native_handleibPK9rectanglejPPh(
     void *self, const native_handle_t *handle, int acquire_fence,
     int close_acquire_fence, const void *rect, unsigned int map_flags, u8 **addr) {
     static fn_cros_lock real_fn = 0;
+    static int log_res = 0;
     static int log_fb = 0;
+    static int log_fail = 0;
     if (!real_fn) {
-        real_fn = (fn_cros_lock)dlsym(
-            BIONIC_RTLD_NEXT, "_ZN19cros_gralloc_driver4lockEPK13native_handleibPK9rectanglejPPh");
-    }
-    if (!real_fn) {
-        return -1;
+        real_fn = (fn_cros_lock)resolve_minigbm_sym(
+            "_ZN19cros_gralloc_driver4lockEPK13native_handleibPK9rectanglejPPh",
+            (void *)_ZN19cros_gralloc_driver4lockEPK13native_handleibPK9rectanglejPPh);
+        if (!log_res) {
+            log_res = 1;
+            __android_log_print(4, "W737CamFix", "resolved cros_gralloc_driver::lock real_fn=%p", (void *)real_fn);
+        }
     }
 
-    int ret = real_fn(self, handle, acquire_fence, close_acquire_fence, rect, map_flags, addr);
+    int ret = real_fn ? real_fn(self, handle, acquire_fence, close_acquire_fence, rect, map_flags, addr) : -1;
     if (ret == 0) {
         return 0;
     }
 
-    if (handle && handle->numFds >= 1 && addr) {
-        int fd = handle->data[0];
-        if (fd >= 0) {
-            long sz = lseek(fd, 0, 2);
-            if (sz > 0) {
-                void *p = mmap(0, (usize)sz, 3, 1, fd, 0);
-                if (p != (void *)(-1)) {
-                    dma_buf_sync_t sync_start;
-                    sync_start.flags = DMA_BUF_SYNC_START_RW;
-                    ioctl(fd, (int)DMA_BUF_IOCTL_SYNC, &sync_start);
-                    record_map(handle, p, (usize)sz, fd);
-                    addr[0] = (u8 *)p;
-                    if (log_fb < 5) {
-                        log_fb++;
-                        __android_log_print(
-                            4, "W737CamFix",
-                            "dmabuf lock fallback #%d handle=%p fd=%d sz=%u ptr=%p (real_ret=%d)",
-                            log_fb, (const void *)handle, fd, (unsigned int)sz, p, ret);
-                    }
-                    return 0;
+    int fd = (handle && handle->numFds >= 1) ? handle->data[0] : -1;
+    long sz = -1;
+    if (fd >= 0 && addr) {
+        sz = lseek(fd, 0, 2);
+        if (sz > 0) {
+            void *p = mmap(0, (usize)sz, 3, 1, fd, 0);
+            if (p != (void *)(-1)) {
+                dma_buf_sync_t sync_start;
+                sync_start.flags = DMA_BUF_SYNC_START_RW;
+                ioctl(fd, (int)DMA_BUF_IOCTL_SYNC, &sync_start);
+                record_map(handle, p, (usize)sz, fd);
+                addr[0] = (u8 *)p;
+                if (log_fb < 5) {
+                    log_fb++;
+                    __android_log_print(
+                        4, "W737CamFix",
+                        "dmabuf lock fallback #%d handle=%p fd=%d sz=%u ptr=%p (real_ret=%d)",
+                        log_fb, (const void *)handle, fd, (unsigned int)sz, p, ret);
                 }
+                return 0;
             }
         }
+    }
+    if (log_fail < 5) {
+        log_fail++;
+        __android_log_print(
+            6, "W737CamFix",
+            "dmabuf lock fallback skipped real_ret=%d handle=%p numFds=%d fd=%d sz=%ld",
+            ret, (const void *)handle, handle ? handle->numFds : -1, fd, sz);
     }
     return ret;
 }
@@ -434,8 +468,9 @@ int _ZN19cros_gralloc_driver6unlockEPK13native_handlePi(
     }
 
     if (!real_fn) {
-        real_fn = (fn_cros_unlock)dlsym(
-            BIONIC_RTLD_NEXT, "_ZN19cros_gralloc_driver6unlockEPK13native_handlePi");
+        real_fn = (fn_cros_unlock)resolve_minigbm_sym(
+            "_ZN19cros_gralloc_driver6unlockEPK13native_handlePi",
+            (void *)_ZN19cros_gralloc_driver6unlockEPK13native_handlePi);
     }
     if (!real_fn) {
         return -1;
