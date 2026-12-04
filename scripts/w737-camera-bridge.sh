@@ -221,12 +221,12 @@ def stream_camera(mode: str) -> int:
                 "<IIIIIIIII172s",
                 V4L2_BUF_TYPE_VIDEO_OUTPUT,
                 0,
-                1280,
-                720,
+                1920,
+                1080,
                 V4L2_PIX_FMT_MJPEG,
                 V4L2_FIELD_NONE,
                 0,
-                524288,
+                1048576,
                 V4L2_COLORSPACE_JPEG,
                 b"",
             )
@@ -253,9 +253,9 @@ def stream_camera(mode: str) -> int:
         cmd = [
             "gst-launch-1.0", "-q",
             "libcamerasrc", f"camera-name={cam_name}",
-            "!", "video/x-raw,width=1280,height=720",
+            "!", "video/x-raw,width=1920,height=1080",
             "!", "videoconvert",
-            "!", "video/x-raw,format=I420,width=1280,height=720",
+            "!", "video/x-raw,format=I420,width=1920,height=1080",
             "!", "jpegenc", "quality=85",
             "!", "fdsink", "fd=1",
         ]
@@ -348,6 +348,37 @@ def start_camera(mode: str, restart_hal: bool = False) -> dict[str, object]:
     return {"ok": True, "mode": mode, "running": True, "pid": proc.pid, "has_frame": FRAME_FILE.is_file()}
 
 
+def find_vcm_subdev() -> str | None:
+    base = Path("/sys/class/video4linux")
+    if not base.is_dir():
+        return None
+    for entry in sorted(base.iterdir()):
+        if not entry.name.startswith("v4l-subdev"):
+            continue
+        try:
+            name = (entry / "name").read_text(encoding="utf-8").strip().lower()
+            if "dw9807" in name:
+                return f"/dev/{entry.name}"
+        except OSError:
+            continue
+    return None
+
+
+def set_focus(val: int) -> dict[str, object]:
+    subdev = find_vcm_subdev()
+    if not subdev:
+        return {"ok": False, "error": "dw9807 VCM not found"}
+    focus_val = max(0, min(1023, int(val)))
+    r = subprocess.run(
+        ["v4l2-ctl", "-d", subdev, "--set-ctrl", f"focus_absolute={focus_val}"],
+        capture_output=True,
+        text=True,
+        timeout=4,
+        check=False,
+    )
+    return {"ok": r.returncode == 0, "focus": focus_val, "subdev": subdev, "error": r.stderr.strip()}
+
+
 def main() -> int:
     args = sys.argv[1:]
     with_hal = "--with-hal" in args
@@ -364,7 +395,16 @@ def main() -> int:
         res = start_camera(clean_args[1], restart_hal=with_hal)
         print(json.dumps(res))
         return 0 if res.get("ok") else 1
-    print(json.dumps({"ok": False, "error": "usage: w737-camera-ctl [start front|back [--with-hal] | stop | status]"}))
+    if clean_args[0] == "focus" and len(clean_args) >= 2:
+        try:
+            val = int(clean_args[1])
+        except ValueError:
+            print(json.dumps({"ok": False, "error": "invalid focus value"}))
+            return 1
+        res = set_focus(val)
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+    print(json.dumps({"ok": False, "error": "usage: w737-camera-ctl [start front|back [--with-hal] | focus 0..1023 | stop | status]"}))
     return 1
 
 
@@ -478,6 +518,15 @@ cat << 'CAMHTML' > /usr/share/w737-camera/camera.html
     border: 1px solid rgba(168,199,250,0.28);
   }
   .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .focus-pill {
+    position: absolute; bottom: 16px; left: 16px; z-index: 5;
+    display: none; align-items: center; gap: 10px;
+    background: var(--surface-glass); backdrop-filter: blur(12px);
+    padding: 8px 14px; border-radius: 999px;
+    border: 1px solid rgba(255,255,255,0.08); font-size: 12px; color: var(--muted);
+  }
+  .focus-pill.show { display: flex; }
+  .focus-pill input[type=range] { width: 150px; height: 24px; accent-color: var(--accent); margin: 0; }
 
   .rail {
     width: 126px; display: flex; flex-direction: column;
@@ -570,6 +619,11 @@ cat << 'CAMHTML' > /usr/share/w737-camera/camera.html
     <img id="stream" alt="Camera preview">
     <div class="grid-overlay" id="gridOverlay"></div>
     <div class="flash" id="flash"></div>
+    <div class="focus-pill" id="focusPill">
+      <span>Lấy nét</span>
+      <input id="focusRange" type="range" min="0" max="1023" value="350">
+      <span id="focusVal">350</span>
+    </div>
     <div class="toast" id="toast"></div>
   </div>
 
@@ -682,7 +736,14 @@ async function startCamera(mode) {
         dot.classList.add("live");
       };
       img.src = "/api/camera/stream?t=" + Date.now();
-      lbl.textContent = mode === "front" ? "Camera Trước 5MP" : "Camera Sau 8MP";
+      lbl.textContent = mode === "front" ? "Camera Trước 5MP • 1080p" : "Camera Sau 8MP • 1080p";
+      const fp = document.getElementById("focusPill");
+      if (mode === "back") {
+        fp.classList.add("show");
+        sendFocus(document.getElementById("focusRange").value);
+      } else {
+        fp.classList.remove("show");
+      }
     } else {
       lbl.textContent = "Lỗi bật camera";
       showToast(d.error || "Không mở được camera");
@@ -795,6 +856,29 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 window.addEventListener("pagehide", stopCameraBeacon);
+
+let focusTimer = null;
+function sendFocus(v) {
+  fetch("/api/camera/focus", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ value: Number(v) }),
+  }).catch(() => {});
+}
+
+const focusRange = document.getElementById("focusRange");
+const savedFocus = localStorage.getItem("w737_cam_focus");
+if (savedFocus !== null) {
+  focusRange.value = savedFocus;
+  document.getElementById("focusVal").textContent = savedFocus;
+}
+focusRange.oninput = (e) => {
+  const v = e.target.value;
+  document.getElementById("focusVal").textContent = v;
+  try { localStorage.setItem("w737_cam_focus", v); } catch (err) {}
+  clearTimeout(focusTimer);
+  focusTimer = setTimeout(() => sendFocus(v), 60);
+};
 
 applyVisualPrefs();
 refreshThumb();
@@ -1039,6 +1123,20 @@ if 'elif path == "/camera":' not in src:
     src = src.replace(old_get, new_get, 1)
     changed = True
 
+if "def set_camera_focus(" not in src:
+    focus_fn = (
+        'def set_camera_focus(value: int) -> dict[str, object]:\n'
+        '    rc, out, err = run_cmd(["/usr/local/sbin/w737-camera-ctl", "focus", str(int(value))], timeout=5)\n'
+        '    if out.strip():\n'
+        '        try:\n'
+        '            return json.loads(out)\n'
+        '        except Exception:\n'
+        '            pass\n'
+        '    return {"ok": rc == 0, "error": err}\n\n\n'
+    )
+    src = src.replace(anchor_fn, focus_fn + anchor_fn, 1)
+    changed = True
+
 if 'elif path == "/api/camera/capture":' not in src:
     old_post = (
         '        elif path == "/api/camera":\n'
@@ -1057,6 +1155,26 @@ if 'elif path == "/api/camera/capture":' not in src:
     if old_post not in src:
         raise RuntimeError("CAMPATCH POST /api/camera anchor missing")
     src = src.replace(old_post, new_post, 1)
+    changed = True
+
+if 'elif path == "/api/camera/focus":' not in src:
+    old_cap_post = (
+        '        elif path == "/api/camera/capture":\n'
+        '            rot = int(body.get("rotate", 0))\n'
+        '            mir = bool(body.get("mirror", False))\n'
+        '            res = capture_camera_photo(rot, mir)\n'
+        '            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.SERVICE_UNAVAILABLE, res)'
+    )
+    new_focus_post = (
+        old_cap_post + '\n'
+        '        elif path == "/api/camera/focus":\n'
+        '            val = int(body.get("value", 350))\n'
+        '            res = set_camera_focus(val)\n'
+        '            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)'
+    )
+    if old_cap_post not in src:
+        raise RuntimeError("CAMPATCH POST /api/camera/capture anchor missing")
+    src = src.replace(old_cap_post, new_focus_post, 1)
     changed = True
 
 if changed:
