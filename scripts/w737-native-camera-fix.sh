@@ -344,12 +344,16 @@ for ld in ("lib", "lib64"):
     src = build_dir / ld / "mapper4.orig.so"
     dst = build_dir / ld / "android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so"
     data = src.read_bytes()
-    count = data.count(old)
-    assert count == 1, f"{src}: expected 1 occurrence of {old!r}, found {count}"
-    patched = data.replace(old, new, 1)
-    assert len(patched) == len(data)
-    dst.write_bytes(patched)
-    print(f"Patched DT_NEEDED in {dst} cleanly (31-byte exact swap)")
+    if data.count(old) == 1:
+        patched = data.replace(old, new, 1)
+        assert len(patched) == len(data)
+        dst.write_bytes(patched)
+        print(f"Patched DT_NEEDED in {dst} cleanly (31-byte exact swap)")
+    elif data.count(new) == 1:
+        dst.write_bytes(data)
+        print(f"Preserved already-patched DT_NEEDED in {dst}")
+    else:
+        raise AssertionError(f"{src}: expected 1 occurrence of {old!r} or {new!r}")
 PATCHMAPPER
 
 for ld in lib lib64; do
@@ -362,13 +366,186 @@ done
 echo "Compiling streamlined 32-bit libw737_camfix.so (libyuv safety hooks)..."
 cat << 'CAMFIXC' > "${BUILD_DIR}/w737_camfix.c"
 typedef __UINT8_TYPE__ u8;
+typedef __UINT32_TYPE__ u32;
 typedef __UINTPTR_TYPE__ uptr;
 typedef __SIZE_TYPE__ usize;
 
 #define BIONIC_RTLD_NEXT ((void *)0xfffffffeU)
+#define O_CREAT_BIONIC 00000100
+#define O_TMPFILE_BIONIC 020000000
+#define ANDROID_LENS_FACING 0x00080005U
+#define ANDROID_LENS_FACING_FRONT 0U
+#define ANDROID_LENS_FACING_BACK 1U
+#define ANDROID_LENS_FACING_EXTERNAL 2U
 
 void *dlsym(void *handle, const char *symbol);
 int __android_log_print(int prio, const char *tag, const char *fmt, ...);
+
+typedef int (*fn_open)(const char *pathname, int flags, ...);
+typedef int (*fn_openat)(int dirfd, const char *pathname, int flags, ...);
+typedef int (*fn_open2)(const char *pathname, int flags);
+typedef int (*fn_add_meta)(void *dst, u32 tag, const void *data, usize data_count);
+typedef int (*fn_update_meta)(void *dst, usize index, const void *data, usize data_count, void *updated_entry);
+typedef int (*fn_get_meta)(void *src, usize index, void *entry);
+
+typedef struct {
+    usize index;
+    u32 tag;
+    u8 pad[56];
+} W737MetaEntry;
+
+static volatile int g_last_video_id = -1;
+
+static int w737_match_video_id(const char *path) {
+    static const char prefix[] = "/dev/video";
+    int i;
+    if (!path) {
+        return -1;
+    }
+    for (i = 0; i < 10; i++) {
+        if (path[i] != prefix[i]) {
+            return -1;
+        }
+    }
+    if (path[10] == '2' && path[11] == '0' && path[12] == '\0') {
+        return 20;
+    }
+    if (path[10] == '2' && path[11] == '1' && path[12] == '\0') {
+        return 21;
+    }
+    return -1;
+}
+
+static void w737_record_video_path(const char *path) {
+    int vid = w737_match_video_id(path);
+    if (vid == 20 || vid == 21) {
+        g_last_video_id = vid;
+    }
+}
+
+static int w737_override_facing(const void *data, usize data_count, u8 *out_facing) {
+    if (!data || data_count != 1 || *(const u8 *)data != ANDROID_LENS_FACING_EXTERNAL) {
+        return 0;
+    }
+    int vid = g_last_video_id;
+    if (vid == 20) {
+        *out_facing = ANDROID_LENS_FACING_BACK;
+        return 1;
+    }
+    if (vid == 21) {
+        *out_facing = ANDROID_LENS_FACING_FRONT;
+        return 1;
+    }
+    return 0;
+}
+
+int open(const char *pathname, int flags, ...) {
+    static fn_open real_fn = 0;
+    if (!real_fn) {
+        real_fn = (fn_open)dlsym(BIONIC_RTLD_NEXT, "open");
+    }
+    if (!real_fn) {
+        return -1;
+    }
+    w737_record_video_path(pathname);
+    if ((flags & O_CREAT_BIONIC) || (flags & O_TMPFILE_BIONIC) == O_TMPFILE_BIONIC) {
+        __builtin_va_list ap;
+        __builtin_va_start(ap, flags);
+        unsigned int mode = __builtin_va_arg(ap, unsigned int);
+        __builtin_va_end(ap);
+        return real_fn(pathname, flags, mode);
+    }
+    return real_fn(pathname, flags);
+}
+
+int openat(int dirfd, const char *pathname, int flags, ...) {
+    static fn_openat real_fn = 0;
+    if (!real_fn) {
+        real_fn = (fn_openat)dlsym(BIONIC_RTLD_NEXT, "openat");
+    }
+    if (!real_fn) {
+        return -1;
+    }
+    w737_record_video_path(pathname);
+    if ((flags & O_CREAT_BIONIC) || (flags & O_TMPFILE_BIONIC) == O_TMPFILE_BIONIC) {
+        __builtin_va_list ap;
+        __builtin_va_start(ap, flags);
+        unsigned int mode = __builtin_va_arg(ap, unsigned int);
+        __builtin_va_end(ap);
+        return real_fn(dirfd, pathname, flags, mode);
+    }
+    return real_fn(dirfd, pathname, flags);
+}
+
+int __open_2(const char *pathname, int flags) {
+    static fn_open2 real_fn = 0;
+    if (!real_fn) {
+        real_fn = (fn_open2)dlsym(BIONIC_RTLD_NEXT, "__open_2");
+    }
+    if (!real_fn) {
+        return -1;
+    }
+    w737_record_video_path(pathname);
+    return real_fn(pathname, flags);
+}
+
+int add_camera_metadata_entry(void *dst, u32 tag, const void *data, usize data_count) {
+    static fn_add_meta real_fn = 0;
+    static int log_cnt = 0;
+    if (!real_fn) {
+        real_fn = (fn_add_meta)dlsym(BIONIC_RTLD_NEXT, "add_camera_metadata_entry");
+    }
+    if (!real_fn) {
+        return -1;
+    }
+    u8 facing = 0;
+    if (tag == ANDROID_LENS_FACING && w737_override_facing(data, data_count, &facing)) {
+        if (log_cnt < 6) {
+            log_cnt++;
+            __android_log_print(
+                4, "W737CamFix",
+                "add_camera_metadata_entry LENS_FACING external -> %u for /dev/video%d",
+                (unsigned int)facing, g_last_video_id);
+        }
+        return real_fn(dst, tag, &facing, 1);
+    }
+    return real_fn(dst, tag, data, data_count);
+}
+
+int update_camera_metadata_entry(
+    void *dst, usize index, const void *data, usize data_count, void *updated_entry) {
+    static fn_update_meta real_fn = 0;
+    static fn_get_meta real_get = 0;
+    static int log_cnt = 0;
+    if (!real_fn) {
+        real_fn = (fn_update_meta)dlsym(BIONIC_RTLD_NEXT, "update_camera_metadata_entry");
+    }
+    if (!real_get) {
+        real_get = (fn_get_meta)dlsym(BIONIC_RTLD_NEXT, "get_camera_metadata_entry");
+    }
+    if (!real_fn) {
+        return -1;
+    }
+    u8 facing = 0;
+    if (real_get && dst) {
+        W737MetaEntry entry;
+        entry.index = 0;
+        entry.tag = 0;
+        if (real_get(dst, index, &entry) == 0 &&
+            entry.tag == ANDROID_LENS_FACING &&
+            w737_override_facing(data, data_count, &facing)) {
+            if (log_cnt < 6) {
+                log_cnt++;
+                __android_log_print(
+                    4, "W737CamFix",
+                    "update_camera_metadata_entry LENS_FACING external -> %u for /dev/video%d",
+                    (unsigned int)facing, g_last_video_id);
+            }
+            return real_fn(dst, index, &facing, 1, updated_entry);
+        }
+    }
+    return real_fn(dst, index, data, data_count, updated_entry);
+}
 
 typedef int (*fn_I420Copy)(
     const u8 *src_y, int src_stride_y,
@@ -398,7 +575,7 @@ static int ptr_sane(const u8 *p, const u8 *base, usize min_off, usize max_span) 
 
 __attribute__((constructor))
 static void w737_camfix_init(void) {
-    __android_log_print(4, "W737CamFix", "W737CamFix loaded (32-bit ARM libyuv guard)");
+    __android_log_print(4, "W737CamFix", "W737CamFix loaded (32-bit ARM libyuv + dual lens-facing guard)");
 }
 
 int I420Copy(
@@ -579,7 +756,7 @@ if grep -qE "libc\.so\.6|/tmp/" <<< "${NEEDED_OUT}"; then
 fi
 
 SYMS_OUT="$(readelf -Ws "${BUILD_DIR}/libw737_camfix.so")"
-for sym in I420Copy I420ToNV21 I420ToNV12; do
+for sym in I420Copy I420ToNV21 I420ToNV12 open openat __open_2 add_camera_metadata_entry update_camera_metadata_entry; do
   if ! grep -qw "${sym}" <<< "${SYMS_OUT}"; then
     echo "ERROR: Exported symbol missing in libw737_camfix.so: ${sym}" >&2
     exit 1

@@ -6,7 +6,7 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
-echo "=== [1/4] Installing v4l2loopback + GStreamer libcamera & configuring /dev/video20 ==="
+echo "=== [1/4] Installing v4l2loopback + GStreamer libcamera & configuring dual /dev/video20 + /dev/video21 ==="
 if ! command -v gst-launch-1.0 >/dev/null 2>&1 || ! command -v v4l2-ctl >/dev/null 2>&1 || ! modinfo v4l2loopback >/dev/null 2>&1 || ! python3 -c "import PIL" >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
@@ -17,11 +17,11 @@ fi
 
 echo "v4l2loopback" > /etc/modules-load.d/v4l2loopback.conf
 cat << 'MODOPT' > /etc/modprobe.d/v4l2loopback.conf
-options v4l2loopback video_nr=20 card_label="Galaxy Book2 Camera" exclusive_caps=1 max_buffers=4
+options v4l2loopback devices=2 video_nr=20,21 card_label="Galaxy Book2 Back Camera,Galaxy Book2 Front Camera" exclusive_caps=1,1 max_buffers=4,4
 MODOPT
 
 cat << 'UDEVRULE' > /etc/udev/rules.d/99-w737-v4l2loopback.rules
-KERNEL=="video20", MODE="0666"
+KERNEL=="video20|video21", MODE="0666"
 UDEVRULE
 
 [[ -x /usr/local/sbin/w737-camera-ctl ]] && /usr/local/sbin/w737-camera-ctl stop >/dev/null 2>&1 || true
@@ -57,34 +57,41 @@ if [[ -n "${V4L2_VER}" ]]; then
 fi
 
 modprobe -r v4l2loopback 2>/dev/null || true
-modprobe v4l2loopback video_nr=20 card_label="Galaxy Book2 Camera" exclusive_caps=1 max_buffers=4
-chmod 0666 /dev/video20 2>/dev/null || true
+modprobe v4l2loopback devices=2 video_nr=20,21 card_label="Galaxy Book2 Back Camera,Galaxy Book2 Front Camera" exclusive_caps=1,1 max_buffers=4,4
+chmod 0666 /dev/video20 /dev/video21 2>/dev/null || true
 
 NODES_FILE="/var/lib/waydroid/lxc/waydroid/config_nodes"
-if [[ -f "${NODES_FILE}" ]] && ! grep -q "/dev/video20" "${NODES_FILE}"; then
-  echo "lxc.mount.entry = /dev/video20 dev/video20 none bind,create=file,optional 0 0" >> "${NODES_FILE}"
-  echo "Added /dev/video20 bind mount to ${NODES_FILE}"
+if [[ -f "${NODES_FILE}" ]]; then
+  for vnode in /dev/video20 /dev/video21; do
+    rel_node="${vnode#/}"
+    if ! grep -q "${vnode}" "${NODES_FILE}"; then
+      echo "lxc.mount.entry = ${vnode} ${rel_node} none bind,create=file,optional 0 0" >> "${NODES_FILE}"
+      echo "Added ${vnode} bind mount to ${NODES_FILE}"
+    fi
+  done
 fi
 
 if waydroid status 2>/dev/null | grep -qi "RUNNING"; then
-  HOST_DEV="$(stat -c '%t:%T' /dev/video20 2>/dev/null || true)"
-  CONT_DEV="$(waydroid shell -- stat -c '%t:%T' /dev/video20 2>/dev/null | tr -d '\r\n' || true)"
-  if [[ -z "${CONT_DEV}" || "${HOST_DEV}" != "${CONT_DEV}" ]]; then
-    waydroid shell -- umount /dev/video20 >/dev/null 2>&1 || true
-    waydroid shell -- rm -f /dev/video20 >/dev/null 2>&1 || true
-    lxc-device -P /var/lib/waydroid/lxc -n waydroid add /dev/video20 >/dev/null 2>&1 || true
-    CONT_DEV="$(waydroid shell -- stat -c '%t:%T' /dev/video20 2>/dev/null | tr -d '\r\n' || true)"
-    if [[ -n "${HOST_DEV}" && "${HOST_DEV}" != "${CONT_DEV}" ]]; then
-      echo "NOTE: Container /dev/video20 (${CONT_DEV:-none}) differs from host (${HOST_DEV}) — run 'sudo reboot' once to bind the patched module."
+  for vnode in /dev/video20 /dev/video21; do
+    HOST_DEV="$(stat -c '%t:%T' "${vnode}" 2>/dev/null || true)"
+    CONT_DEV="$(waydroid shell -- stat -c '%t:%T' "${vnode}" 2>/dev/null | tr -d '\r\n' || true)"
+    if [[ -z "${CONT_DEV}" || "${HOST_DEV}" != "${CONT_DEV}" ]]; then
+      waydroid shell -- umount "${vnode}" >/dev/null 2>&1 || true
+      waydroid shell -- rm -f "${vnode}" >/dev/null 2>&1 || true
+      lxc-device -P /var/lib/waydroid/lxc -n waydroid add "${vnode}" >/dev/null 2>&1 || true
+      CONT_DEV="$(waydroid shell -- stat -c '%t:%T' "${vnode}" 2>/dev/null | tr -d '\r\n' || true)"
+      if [[ -n "${HOST_DEV}" && "${HOST_DEV}" != "${CONT_DEV}" ]]; then
+        echo "NOTE: Container ${vnode} (${CONT_DEV:-none}) differs from host (${HOST_DEV}) — run 'sudo reboot' once to bind the dual camera nodes."
+      fi
     fi
-  fi
-  waydroid shell -- chmod 0666 /dev/video20 >/dev/null 2>&1 || true
+    waydroid shell -- chmod 0666 "${vnode}" >/dev/null 2>&1 || true
+  done
 fi
 
 echo "=== [2/4] Installing /usr/local/sbin/w737-camera-ctl & w737-camera-autod ==="
 cat << 'CAMCTL' > /usr/local/sbin/w737-camera-ctl
 #!/usr/bin/env python3
-"""On-demand Galaxy Book2 Front (s5k5e3yx) / Back (s5k4h5yc) MJPEG camera bridge + auto-daemon for /dev/video20."""
+"""On-demand Galaxy Book2 Dual Camera bridge (/dev/video20 Back + /dev/video21 Front) + auto-daemon."""
 import fcntl
 import io
 import json
@@ -115,7 +122,14 @@ CAMERAS = {
         "out_h": 1080,
     },
 }
-DEV = "/dev/video20"
+DEV_MAP = {
+    "back": "/dev/video20",
+    "front": "/dev/video21",
+}
+CAM_ID_MAP = {
+    "120": "back",
+    "121": "front",
+}
 SOCK_PATH = Path("/run/w737-camera.sock")
 PID_FILE = Path("/run/w737-camera.pid")
 MODE_FILE = Path("/run/w737-camera.mode")
@@ -133,41 +147,55 @@ V4L2_FIELD_NONE = 1
 V4L2_COLORSPACE_JPEG = 7
 V4L2_CAP_TIMEPERFRAME = 0x1000
 
-OPEN_RE = re.compile(r"\bCamera\s+120\s*:\s*Opened\b|Opening camera\s+120\b", re.I)
-CLOSE_RE = re.compile(r"\bClosed Camera\s+120\b|\bdisconnect\b.*\bcamera\s+120\b", re.I)
+OPEN_RE = re.compile(r"\bCamera\s+(120|121)\s*:\s*Opened\b|Opening camera\s+(120|121)\b", re.I)
+CLOSE_RE = re.compile(r"\bClosed Camera\s+(120|121)\b|\bdisconnect\b.*\bcamera\s+(120|121)\b", re.I)
 
 
 def waydroid_running() -> bool:
     try:
-        r = subprocess.run(["waydroid", "status"], capture_output=True, text=True, timeout=4, check=False)
-        return "RUNNING" in r.stdout
-    except Exception:
-        return False
-
-
-def ensure_waydroid_video_node() -> bool:
-    """Ensure /dev/video20 exists in Waydroid container; return True if newly bound."""
-    if not waydroid_running() or not Path(DEV).exists():
-        return False
-    newly_bound = False
-    try:
-        r = subprocess.run(["waydroid", "shell", "--", "test", "-e", DEV], capture_output=True, timeout=4, check=False)
-        if r.returncode != 0:
-            subprocess.run(
-                ["lxc-device", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "add", DEV],
-                capture_output=True,
-                timeout=5,
-                check=False,
-            )
-            newly_bound = True
-        subprocess.run(
-            ["waydroid", "shell", "--", "chmod", "0666", DEV],
+        r = subprocess.run(
+            ["lxc-info", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "-sH"],
             capture_output=True,
-            timeout=4,
+            text=True,
+            timeout=2,
             check=False,
         )
+        return r.returncode == 0 and r.stdout.strip() == "RUNNING"
     except Exception:
-        pass
+        return False
+
+
+def ensure_waydroid_video_nodes() -> bool:
+    """Ensure /dev/video20 and /dev/video21 exist in Waydroid container; return True if newly bound."""
+    if not waydroid_running():
+        return False
+    newly_bound = False
+    for dev in DEV_MAP.values():
+        if not Path(dev).exists():
+            continue
+        try:
+            r = subprocess.run(
+                ["lxc-attach", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "--clear-env", "--", "/system/bin/test", "-e", dev],
+                capture_output=True,
+                timeout=3,
+                check=False,
+            )
+            if r.returncode != 0:
+                subprocess.run(
+                    ["lxc-device", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "add", dev],
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+                newly_bound = True
+            subprocess.run(
+                ["lxc-attach", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "--clear-env", "--", "/system/bin/chmod", "0666", dev],
+                capture_output=True,
+                timeout=3,
+                check=False,
+            )
+        except Exception:
+            pass
     return newly_bound
 
 
@@ -175,11 +203,11 @@ def restart_android_camera_hal() -> None:
     if not waydroid_running():
         return
     try:
-        ensure_waydroid_video_node()
+        ensure_waydroid_video_nodes()
         subprocess.run(
             [
                 "waydroid", "shell", "--", "sh", "-c",
-                f"chmod 0666 {DEV} 2>/dev/null; "
+                "chmod 0666 /dev/video20 /dev/video21 2>/dev/null; "
                 "killall android.hardware.camera.provider@2.7-external-service 2>/dev/null || "
                 "kill -9 $(pidof android.hardware.camera.provider@2.7-external-service) 2>/dev/null || true",
             ],
@@ -315,7 +343,7 @@ def _build_gst_cmd(cfg: dict[str, object]) -> list[str]:
 
 
 class CameraDaemon:
-    """Manages standby /dev/video20 output, Android logcat triggers, and on-demand gst-launch-1.0."""
+    """Manages standby /dev/video20 + /dev/video21 outputs, Android logcat triggers, and on-demand gst-launch-1.0."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -326,42 +354,45 @@ class CameraDaemon:
 
         self.preferred_mode = load_preferred_mode()
         self.pinned_mode: str | None = None
-        self.android_active = False
+        self.android_mode: str | None = None
         self.active_mode: str | None = None
         self.has_real_frame = False
         self.last_error = ""
         self.generation = 0
 
-        self.v4l_fd: int | None = None
+        self.v4l_fds: dict[str, int] = {}
         self.vcm_fd: int | None = None
         self.proc: subprocess.Popen[bytes] | None = None
         self.log_fh: object | None = None
         self.close_timer: threading.Timer | None = None
         self.dark_jpeg = make_dark_jpeg(1440, 1080)
 
-    def ensure_v4l_open(self) -> int | None:
-        if self.v4l_fd is not None:
-            return self.v4l_fd
-        if not Path(DEV).exists():
-            return None
-        try:
-            os.chmod(DEV, 0o666)
-        except OSError:
-            pass
-        try:
-            fd = os.open(DEV, os.O_RDWR)
-        except OSError:
-            return None
-        configure_v4l_output(fd, 1440, 1080)
-        self.v4l_fd = fd
-        self.write_v4l_frame(self.dark_jpeg)
-        return fd
+    def ensure_v4l_open(self, target_mode: str | None = None) -> dict[str, int]:
+        modes = (target_mode,) if target_mode in DEV_MAP else tuple(DEV_MAP.keys())
+        for mode in modes:
+            if mode in self.v4l_fds:
+                continue
+            dev_path = DEV_MAP[mode]
+            if not Path(dev_path).exists():
+                continue
+            try:
+                os.chmod(dev_path, 0o666)
+            except OSError:
+                pass
+            try:
+                fd = os.open(dev_path, os.O_RDWR)
+            except OSError:
+                continue
+            configure_v4l_output(fd, 1440, 1080)
+            self.v4l_fds[mode] = fd
+            self.write_v4l_frame(mode, self.dark_jpeg)
+        return self.v4l_fds
 
-    def write_v4l_frame(self, frame: bytes) -> None:
+    def write_v4l_frame(self, mode: str, frame: bytes) -> None:
         if not frame:
             return
         with self.v4l_write_lock:
-            fd = self.v4l_fd
+            fd = self.v4l_fds.get(mode)
             if fd is None:
                 return
             try:
@@ -369,11 +400,15 @@ class CameraDaemon:
             except OSError:
                 pass
 
+    def write_dark_all(self) -> None:
+        for mode in list(self.v4l_fds.keys()):
+            self.write_v4l_frame(mode, self.dark_jpeg)
+
     def desired_mode_locked(self) -> str | None:
         if self.pinned_mode in CAMERAS:
             return self.pinned_mode
-        if self.android_active:
-            return self.preferred_mode
+        if self.android_mode in CAMERAS:
+            return self.android_mode
         return None
 
     def status_dict(self) -> dict[str, object]:
@@ -385,8 +420,10 @@ class CameraDaemon:
                 "running": self.active_mode is not None,
                 "preferred": self.preferred_mode,
                 "pinned": self.pinned_mode,
-                "android_active": self.android_active,
-                "standby": self.v4l_fd is not None,
+                "android_active": self.android_mode is not None,
+                "android_mode": self.android_mode,
+                "standby": len(self.v4l_fds) == len(DEV_MAP),
+                "devices": {m: m in self.v4l_fds for m in DEV_MAP},
                 "has_frame": FRAME_FILE.is_file(),
                 "error": self.last_error,
             }
@@ -396,15 +433,21 @@ class CameraDaemon:
             self.close_timer.cancel()
             self.close_timer = None
 
-    def _on_android_open(self) -> None:
+    def _on_android_open(self, mode: str) -> None:
+        if mode not in CAMERAS:
+            return
         with self.lock:
             self._cancel_close_timer_locked()
-            if not self.android_active:
-                self.android_active = True
+            if self.android_mode != mode:
+                self.android_mode = mode
                 self.reconcile_evt.set()
 
-    def _on_android_close(self) -> None:
+    def _on_android_close(self, mode: str) -> None:
+        if mode not in CAMERAS:
+            return
         with self.lock:
+            if self.android_mode != mode:
+                return
             self._cancel_close_timer_locked()
             gen = self.generation + 1
             self.generation = gen
@@ -414,8 +457,8 @@ class CameraDaemon:
                     if self.generation != gen:
                         return
                     self.close_timer = None
-                    if self.android_active:
-                        self.android_active = False
+                    if self.android_mode == mode:
+                        self.android_mode = None
                         self.reconcile_evt.set()
 
             t = threading.Timer(2.0, _expire)
@@ -458,12 +501,12 @@ class CameraDaemon:
         MODE_FILE.unlink(missing_ok=True)
         FRAME_FILE.unlink(missing_ok=True)
         FRAME_TMP.unlink(missing_ok=True)
-        self.write_v4l_frame(self.dark_jpeg)
+        self.write_dark_all()
 
     def _start_pipeline(self, mode: str) -> None:
         cfg = CAMERAS[mode]
-        self.ensure_v4l_open()
-        self.write_v4l_frame(self.dark_jpeg)
+        self.ensure_v4l_open(mode)
+        self.write_v4l_frame(mode, self.dark_jpeg)
 
         vcm_fd: int | None = None
         if mode == "back":
@@ -497,10 +540,10 @@ class CameraDaemon:
         PID_FILE.write_text(f"{os.getpid()}\n", encoding="utf-8")
         MODE_FILE.write_text(f"{mode}\n", encoding="utf-8")
 
-        t = threading.Thread(target=self._reader_loop, args=(proc, gen), daemon=True)
+        t = threading.Thread(target=self._reader_loop, args=(proc, gen, mode), daemon=True)
         t.start()
 
-    def _reader_loop(self, proc: subprocess.Popen[bytes], gen: int) -> None:
+    def _reader_loop(self, proc: subprocess.Popen[bytes], gen: int, mode: str) -> None:
         assert proc.stdout is not None
         out_fd = proc.stdout.fileno()
         buf = bytearray()
@@ -546,7 +589,7 @@ class CameraDaemon:
                     if not self.has_real_frame:
                         self.has_real_frame = True
                         self.frame_ready_evt.set()
-                self.write_v4l_frame(frame)
+                self.write_v4l_frame(mode, frame)
 
         rc = proc.poll()
         if rc is None:
@@ -566,15 +609,15 @@ class CameraDaemon:
             with self.lock:
                 desired = self.desired_mode_locked()
                 current = self.active_mode
-                warming = (desired is not None and current == desired and not self.has_real_frame and self.android_active)
+                warming = (desired is not None and current == desired and not self.has_real_frame and self.android_mode == desired)
             if desired != current:
                 if current is not None:
                     self._stop_pipeline()
                 if desired is not None:
                     self._start_pipeline(desired)
                 continue
-            if warming:
-                self.write_v4l_frame(self.dark_jpeg)
+            if warming and desired is not None:
+                self.write_v4l_frame(desired, self.dark_jpeg)
                 self.reconcile_evt.wait(0.05)
             else:
                 self.reconcile_evt.wait(1.0)
@@ -587,14 +630,14 @@ class CameraDaemon:
             if not waydroid_running():
                 hal_checked_for_boot = False
                 with self.lock:
-                    if self.android_active:
-                        self.android_active = False
+                    if self.android_mode is not None:
+                        self.android_mode = None
                         self.reconcile_evt.set()
                 self.shutdown_evt.wait(2.0)
                 continue
 
             self.ensure_v4l_open()
-            newly_bound = ensure_waydroid_video_node()
+            newly_bound = ensure_waydroid_video_nodes()
             if newly_bound or not hal_checked_for_boot:
                 try:
                     r = subprocess.run(
@@ -604,8 +647,10 @@ class CameraDaemon:
                         timeout=6,
                         check=False,
                     )
-                    if newly_bound or not re.search(r"(?:Camera|Device)\s+120\b|/dev/video20", r.stdout):
-                        self.write_v4l_frame(self.dark_jpeg)
+                    has_120 = bool(re.search(r"(?:Camera|Device)\s+120\b|/dev/video20", r.stdout))
+                    has_121 = bool(re.search(r"(?:Camera|Device)\s+121\b|/dev/video21", r.stdout))
+                    if newly_bound or not (has_120 and has_121):
+                        self.write_dark_all()
                         restart_android_camera_hal()
                     hal_checked_for_boot = True
                 except Exception:
@@ -624,10 +669,17 @@ class CameraDaemon:
                 for line in log_proc.stdout:
                     if self.shutdown_evt.is_set():
                         break
-                    if OPEN_RE.search(line):
-                        self._on_android_open()
-                    elif CLOSE_RE.search(line):
-                        self._on_android_close()
+                    m_open = OPEN_RE.search(line)
+                    if m_open:
+                        cam_id = m_open.group(1) or m_open.group(2)
+                        if cam_id in CAM_ID_MAP:
+                            self._on_android_open(CAM_ID_MAP[cam_id])
+                        continue
+                    m_close = CLOSE_RE.search(line)
+                    if m_close:
+                        cam_id = m_close.group(1) or m_close.group(2)
+                        if cam_id in CAM_ID_MAP:
+                            self._on_android_close(CAM_ID_MAP[cam_id])
             except Exception:
                 pass
             finally:
@@ -646,7 +698,7 @@ class CameraDaemon:
             with self.lock:
                 self._cancel_close_timer_locked()
                 self.pinned_mode = None
-                self.android_active = False
+                self.android_mode = None
             self._stop_pipeline()
             if with_hal:
                 restart_android_camera_hal()
@@ -669,7 +721,7 @@ class CameraDaemon:
                     self._cancel_close_timer_locked()
                     self.pinned_mode = mode
                 self.reconcile_evt.set()
-                need_wait = (cmd == "start" or self.android_active or self.pinned_mode is not None)
+                need_wait = (cmd == "start" or self.android_mode is not None or self.pinned_mode is not None)
             if need_wait:
                 self.frame_ready_evt.wait(6.5)
             if with_hal:
@@ -723,12 +775,12 @@ class CameraDaemon:
         finally:
             srv.close()
             SOCK_PATH.unlink(missing_ok=True)
-            if self.v4l_fd is not None:
+            for fd in list(self.v4l_fds.values()):
                 try:
-                    os.close(self.v4l_fd)
+                    os.close(fd)
                 except OSError:
                     pass
-                self.v4l_fd = None
+            self.v4l_fds.clear()
         return 0
 
 
@@ -818,7 +870,7 @@ ln -sf /usr/local/sbin/w737-camera-ctl /usr/local/sbin/w737-camera-autod
 
 cat << 'AUTODSVC' > /etc/systemd/system/w737-camera-autod.service
 [Unit]
-Description=Galaxy Book2 W737 Auto-On-Demand Camera Daemon (/dev/video20)
+Description=Galaxy Book2 W737 Auto-On-Demand Dual Camera Daemon (/dev/video20 & /dev/video21)
 After=waydroid-container.service
 
 [Service]
