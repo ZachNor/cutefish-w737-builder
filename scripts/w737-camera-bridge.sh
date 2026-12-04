@@ -17,7 +17,7 @@ fi
 
 echo "v4l2loopback" > /etc/modules-load.d/v4l2loopback.conf
 cat << 'MODOPT' > /etc/modprobe.d/v4l2loopback.conf
-options v4l2loopback devices=2 video_nr=20,21 card_label="Galaxy Book2 Back Camera,Galaxy Book2 Front Camera" exclusive_caps=1,1 max_buffers=4,4
+options v4l2loopback devices=2 video_nr=20,21 card_label="Galaxy Book2 Back Camera,Galaxy Book2 Front Camera" exclusive_caps=1,1 max_buffers=4
 MODOPT
 
 cat << 'UDEVRULE' > /etc/udev/rules.d/99-w737-v4l2loopback.rules
@@ -57,7 +57,7 @@ if [[ -n "${V4L2_VER}" ]]; then
 fi
 
 modprobe -r v4l2loopback 2>/dev/null || true
-modprobe v4l2loopback devices=2 video_nr=20,21 card_label="Galaxy Book2 Back Camera,Galaxy Book2 Front Camera" exclusive_caps=1,1 max_buffers=4,4
+modprobe v4l2loopback devices=2 video_nr=20,21 card_label="Galaxy Book2 Back Camera,Galaxy Book2 Front Camera" exclusive_caps=1,1 max_buffers=4
 chmod 0666 /dev/video20 /dev/video21 2>/dev/null || true
 
 NODES_FILE="/var/lib/waydroid/lxc/waydroid/config_nodes"
