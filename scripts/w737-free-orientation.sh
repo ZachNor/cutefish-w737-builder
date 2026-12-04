@@ -183,17 +183,11 @@ if [[ -z "${BOOT_IMG}" ]]; then
 fi
 echo "Using boot image: ${BOOT_IMG}"
 
-PROF_ARG=""
-if waydroid shell -- test -f /system/framework/services.jar.prof; then
-  PROF_ARG="--profile-file=/system/framework/services.jar.prof"
-fi
-
 waydroid shell -- /apex/com.android.art/bin/dex2oat64 \
   --dex-file="${CONT_TMP}/services.jar" \
   --dex-location=/system/framework/services.jar \
   --oat-file="${CONT_TMP}/services.odex" \
   --app-image-file="${CONT_TMP}/services.art" \
-  ${PROF_ARG} \
   --instruction-set=arm64 \
   --instruction-set-features="${ISA_FEATURES}" \
   --compiler-filter=speed \
@@ -210,18 +204,43 @@ for ext in odex vdex art; do
     echo "ERROR: dex2oat64 failed to produce non-empty services.${ext}" >&2
     exit 1
   fi
+  waydroid shell -- cat "${CONT_TMP}/services.${ext}" > "${HOST_TMP}/services.${ext}"
 done
 
-NEW_HDR="$(waydroid shell -- /apex/com.android.art/bin/oatdump --oat-file="${CONT_TMP}/services.odex" --header-only)"
-NEW_CKSUM="$(printf '%s\n' "${NEW_HDR}" | awk -F' = ' '$1=="bootclasspath-checksums"{print $2; exit}')"
-if [[ "${NEW_CKSUM}" != "${BCP_CKSUM}" ]]; then
-  echo "ERROR: bootclasspath-checksums mismatch! stock='${BCP_CKSUM}' new='${NEW_CKSUM}'" >&2
+if ! python3 - "${HOST_TMP}/services.odex" "${BCP_CKSUM}" << 'VERIFYODEXKV'
+from pathlib import Path
+import sys
+
+odex_bytes = Path(sys.argv[1]).read_bytes()
+expected_cksum = sys.argv[2].encode("utf-8")
+
+assert b"bootclasspath-checksums\x00" + expected_cksum + b"\x00" in odex_bytes, "bootclasspath-checksums mismatch in services.odex"
+assert b"compiler-filter\x00speed\x00" in odex_bytes, "compiler-filter=speed missing in services.odex"
+assert b"requires-image\x00true\x00" in odex_bytes, "requires-image=true missing in services.odex"
+assert b"classpath\x00PCL[/system/framework/com.android.location.provider.jar*" in odex_bytes, "classpath PCL missing in services.odex"
+assert b"/system/framework/services.jar" in odex_bytes, "dex_location /system/framework/services.jar missing in services.odex"
+print("Verified production services.odex OAT key-value store & checksums cleanly")
+VERIFYODEXKV
+then
+  echo "ERROR: production services.odex OAT header verification failed; aborting without modifying overlay!" >&2
   exit 1
 fi
-echo "Verified bootclasspath-checksums match stock services.odex"
+
+waydroid shell -- /apex/com.android.art/bin/dex2oat64 \
+  --dex-file="${CONT_TMP}/services.jar" \
+  --dex-location="${CONT_TMP}/services.jar" \
+  --oat-file="${CONT_TMP}/verify.odex" \
+  --instruction-set=arm64 \
+  --instruction-set-features="${ISA_FEATURES}" \
+  --compiler-filter=verify \
+  --class-loader-context='PCL[/system/framework/com.android.location.provider.jar]' \
+  --boot-image="${BOOT_IMG}" \
+  --runtime-arg "-Xbootclasspath:${BCP}" \
+  --runtime-arg "-Xbootclasspath-locations:${BCP}" \
+  --android-root=/system
 
 OAT_VERIFY="$(waydroid shell -- /apex/com.android.art/bin/oatdump \
-  --oat-file="${CONT_TMP}/services.odex" \
+  --oat-file="${CONT_TMP}/verify.odex" \
   --class-filter=LetterboxUiController \
   --method-filter=overrideOrientationIfNeeded \
   --no-disassemble 2>&1)"
@@ -241,9 +260,6 @@ then
 fi
 
 echo "=== [3/4] Installing verified overlay files into /var/lib/waydroid/overlay ==="
-for ext in odex vdex art; do
-  waydroid shell -- cat "${CONT_TMP}/services.${ext}" > "${HOST_TMP}/services.${ext}"
-done
 
 install -D -m 0644 "${HOST_TMP}/services.patched.jar" "${OUT_JAR}"
 install -D -m 0644 "${HOST_TMP}/services.odex" "${OUT_ODEX}"
