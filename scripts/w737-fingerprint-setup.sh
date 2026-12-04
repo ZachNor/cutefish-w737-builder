@@ -30,7 +30,8 @@ import sys
 
 DST = Path("/lib/firmware/egisfp64.mbn")
 EFI_COPY = Path("/boot/efi/W737_FIRMWARE/egisfp64.mbn")
-MNT = Path("/run/w737-fp-win-ro")
+MNT_TZ = Path("/run/w737-tzapps-ro")
+MNT_NTFS = Path("/run/w737-fp-win-ro")
 
 
 def find_ci_dir(base: Path, parts: tuple[str, ...]) -> Path | None:
@@ -45,6 +46,36 @@ def find_ci_dir(base: Path, parts: tuple[str, ...]) -> Path | None:
             return None
         cur = hit
     return cur
+
+
+def install_newest_egisfp(dirs: list[Path], label: str) -> bool:
+    best: tuple[float, Path] | None = None
+    for base_dir in dirs:
+        for root, _dirs, files in os.walk(base_dir):
+            for fn in files:
+                if fn.lower() == "egisfp64.mbn":
+                    fp = Path(root) / fn
+                    try:
+                        st = fp.stat()
+                        if st.st_size > 16384:
+                            cand = (st.st_mtime, fp)
+                            if best is None or cand[0] > best[0]:
+                                best = cand
+                    except OSError:
+                        pass
+    if best is None:
+        return False
+    tmp = DST.with_suffix(".tmp")
+    shutil.copyfile(best[1], tmp)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, DST)
+    if EFI_COPY.parent.is_dir():
+        try:
+            shutil.copyfile(DST, EFI_COPY)
+        except OSError:
+            pass
+    print(f"Extracted egisfp64.mbn from {label} ({best[1]}) -> {DST}")
+    return True
 
 
 def ntfs_devs() -> list[str]:
@@ -64,54 +95,44 @@ def ntfs_devs() -> list[str]:
     return out
 
 
-subprocess.run(["modprobe", "ntfs3"], capture_output=True, check=False)
-MNT.mkdir(parents=True, exist_ok=True)
-best: tuple[float, Path] | None = None
-
-for dev in ntfs_devs():
-    mounted = False
-    for mcmd in (["mount", "-t", "ntfs3", "-o", "ro", dev, str(MNT)], ["ntfs-3g", "-o", "ro", dev, str(MNT)]):
-        if subprocess.run(mcmd, capture_output=True, check=False).returncode == 0:
-            mounted = True
-            break
-    if not mounted:
+MNT_TZ.mkdir(parents=True, exist_ok=True)
+for part_label in ("TZAPPS", "BACKUP_TZAPPS"):
+    if DST.is_file() and DST.stat().st_size > 0:
+        break
+    dev_path = Path("/dev/disk/by-partlabel") / part_label
+    if not dev_path.exists():
+        continue
+    if subprocess.run(["mount", "-o", "ro", str(dev_path), str(MNT_TZ)], capture_output=True, check=False).returncode != 0:
         continue
     try:
-        candidates = []
-        for sub in (("Windows", "System32", "DriverStore", "FileRepository"), ("Windows", "System32")):
-            d = find_ci_dir(MNT, sub)
-            if d is not None:
-                candidates.append(d)
-        for base_dir in candidates:
-            for root, _dirs, files in os.walk(base_dir):
-                for fn in files:
-                    if fn.lower() == "egisfp64.mbn":
-                        fp = Path(root) / fn
-                        try:
-                            st = fp.stat()
-                            if st.st_size > 16384:
-                                cand = (st.st_mtime, fp)
-                                if best is None or cand[0] > best[0]:
-                                    best = cand
-                        except OSError:
-                            pass
-        if best is not None:
-            tmp = DST.with_suffix(".tmp")
-            shutil.copyfile(best[1], tmp)
-            os.chmod(tmp, 0o644)
-            os.replace(tmp, DST)
-            if EFI_COPY.parent.is_dir():
-                try:
-                    shutil.copyfile(DST, EFI_COPY)
-                except OSError:
-                    pass
-            print(f"Extracted egisfp64.mbn from {dev} ({best[1]}) -> {DST}")
-            break
+        install_newest_egisfp([MNT_TZ], f"partlabel/{part_label}")
     finally:
-        subprocess.run(["umount", str(MNT)], capture_output=True, check=False)
+        subprocess.run(["umount", str(MNT_TZ)], capture_output=True, check=False)
 
 if not DST.is_file() or DST.stat().st_size == 0:
-    print("WARNING: Could not find egisfp64.mbn on NTFS partitions.", file=sys.stderr)
+    subprocess.run(["modprobe", "ntfs3"], capture_output=True, check=False)
+    MNT_NTFS.mkdir(parents=True, exist_ok=True)
+    for dev in ntfs_devs():
+        mounted = False
+        for mcmd in (["mount", "-t", "ntfs3", "-o", "ro", dev, str(MNT_NTFS)], ["ntfs-3g", "-o", "ro", dev, str(MNT_NTFS)]):
+            if subprocess.run(mcmd, capture_output=True, check=False).returncode == 0:
+                mounted = True
+                break
+        if not mounted:
+            continue
+        try:
+            candidates = []
+            for sub in (("Windows", "System32", "DriverStore", "FileRepository"), ("Windows", "System32")):
+                d = find_ci_dir(MNT_NTFS, sub)
+                if d is not None:
+                    candidates.append(d)
+            if install_newest_egisfp(candidates, dev):
+                break
+        finally:
+            subprocess.run(["umount", str(MNT_NTFS)], capture_output=True, check=False)
+
+if not DST.is_file() or DST.stat().st_size == 0:
+    print("WARNING: Could not find egisfp64.mbn on TZAPPS or NTFS partitions.", file=sys.stderr)
 FWEXTRACT
 fi
 
