@@ -9,6 +9,7 @@ fi
 BUILD_DIR="/tmp/w737_camfix_build"
 OVERLAY_VENDOR="/var/lib/waydroid/overlay/vendor"
 OUT_CAMFIX_32="${OVERLAY_VENDOR}/lib/libw737_camfix.so"
+OUT_CAM34="${OVERLAY_VENDOR}/lib/camera.device@3.4-external-impl.so"
 OUT_RC="${OVERLAY_VENDOR}/etc/init/android.hardware.camera.provider@2.7-external-service.rc"
 OUT_FIX_32="${OVERLAY_VENDOR}/lib/libminigbm_gralloc_w737_fix.so"
 OUT_FIX_64="${OVERLAY_VENDOR}/lib64/libminigbm_gralloc_w737_fix.so"
@@ -55,9 +56,17 @@ extract_abi() {
 extract_abi "32-bit" "lib" "ELF 32-bit"
 extract_abi "64-bit" "lib64" "ELF 64-bit"
 
+waydroid shell -- cat /vendor/lib/camera.device@3.4-external-impl.so > "${BUILD_DIR}/lib/cam34.orig.so"
+if [[ ! -s "${BUILD_DIR}/lib/cam34.orig.so" ]] || ! file "${BUILD_DIR}/lib/cam34.orig.so" | grep -q "ELF 32-bit"; then
+  echo "ERROR: Extracted ${BUILD_DIR}/lib/cam34.orig.so is not a valid ELF 32-bit binary." >&2
+  exit 1
+fi
+echo "Extracted 32-bit camera.device@3.4-external-impl.so cleanly (${BUILD_DIR}/lib/cam34.orig.so)"
+
 echo "=== [2/4] Compiling 32/64-bit minigbm dmabuf shim & patching mapper@4.0 DT_NEEDED ==="
 cat << 'MINIGBMFIXC' > "${BUILD_DIR}/w737_minigbm_fix.c"
 typedef __UINT8_TYPE__ u8;
+typedef __UINT32_TYPE__ u32;
 typedef __UINT64_TYPE__ u64;
 typedef __UINTPTR_TYPE__ uptr;
 typedef __SIZE_TYPE__ usize;
@@ -227,13 +236,33 @@ int _ZN19cros_gralloc_driver4lockEPK13native_handleibPK9rectanglejPPh(
                 sync_start.flags = ro ? DMA_BUF_SYNC_START_R : DMA_BUF_SYNC_START_RW;
                 ioctl(fd, (int)DMA_BUF_IOCTL_SYNC, &sync_start);
                 record_map(handle, p, (usize)sz, fd, ro);
-                addr[0] = (u8 *)p;
+                u32 num_planes = 0;
+                u32 off1 = 0;
+                if (handle->numFds >= 1 && handle->numFds <= 4 &&
+                    (handle->numFds + handle->numInts) >= 31) {
+                    const u32 *hwords = (const u32 *)(const void *)handle;
+                    u32 np = hwords[33];
+                    if (np >= 1 && np <= 4) {
+                        num_planes = np;
+                        for (u32 pi = 0; pi < np; pi++) {
+                            u32 poff = hwords[11 + pi];
+                            addr[pi] = ((usize)poff < (usize)sz) ? ((u8 *)p + poff) : (u8 *)p;
+                        }
+                        if (np > 1) {
+                            off1 = hwords[12];
+                        }
+                    }
+                }
+                if (num_planes == 0) {
+                    addr[0] = (u8 *)p;
+                }
                 if (log_fb < 5) {
                     log_fb++;
                     __android_log_print(
                         4, "W737MinigbmFix",
-                        "dmabuf lock fallback #%d handle=%p fd=%d sz=%u ro=%d ptr=%p (real_ret=%d)",
-                        log_fb, (const void *)handle, fd, (unsigned int)sz, ro, p, ret);
+                        "dmabuf lock fallback #%d handle=%p fd=%d sz=%u ro=%d ptr=%p planes=%u off1=%u (real_ret=%d)",
+                        log_fb, (const void *)handle, fd, (unsigned int)sz, ro, p,
+                        (unsigned int)num_planes, (unsigned int)off1, ret);
                 }
                 return 0;
             }
@@ -362,6 +391,33 @@ for ld in lib lib64; do
     exit 1
   fi
 done
+
+python3 - "${BUILD_DIR}" << 'PATCHCAM34'
+from pathlib import Path
+import sys
+
+build_dir = Path(sys.argv[1])
+src = build_dir / "lib" / "cam34.orig.so"
+dst = build_dir / "lib" / "camera.device@3.4-external-impl.so"
+
+old = bytes.fromhex("4f f0 23 00 39 44 58 bf 45 f2 59 60 58 bf c3 f2 31 20")
+new = bytes.fromhex("4f f0 23 00 39 44 00 bf 00 bf 00 bf 00 bf 00 bf 00 bf")
+assert len(old) == len(new) == 18
+
+data = src.read_bytes()
+old_cnt = data.count(old)
+new_cnt = data.count(new)
+if old_cnt == 1:
+    patched = data.replace(old, new, 1)
+    assert len(patched) == len(data)
+    dst.write_bytes(patched)
+    print(f"Patched configureStreams YV12 -> YCBCR_420_888 in {dst} cleanly")
+elif new_cnt == 1:
+    dst.write_bytes(data)
+    print(f"Preserved already-patched configureStreams in {dst}")
+else:
+    raise AssertionError(f"{src}: expected 1 match (old_cnt={old_cnt}, new_cnt={new_cnt})")
+PATCHCAM34
 
 echo "Compiling streamlined 32-bit libw737_camfix.so (libyuv safety hooks)..."
 cat << 'CAMFIXC' > "${BUILD_DIR}/w737_camfix.c"
@@ -764,12 +820,13 @@ for sym in I420Copy I420ToNV21 I420ToNV12 open openat __open_2 add_camera_metada
 done
 echo "Verified all 32/64-bit shims and patched mapper@4.0 libraries"
 
-echo "=== [3/4] Installing all 6 overlay files into Waydroid /vendor overlay ==="
+echo "=== [3/4] Installing all 7 overlay files into Waydroid /vendor overlay ==="
 install -D -m 0644 "${BUILD_DIR}/lib/libminigbm_gralloc_w737_fix.so" "${OUT_FIX_32}"
 install -D -m 0644 "${BUILD_DIR}/lib64/libminigbm_gralloc_w737_fix.so" "${OUT_FIX_64}"
 install -D -m 0644 "${BUILD_DIR}/lib/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so" "${OUT_MAP_32}"
 install -D -m 0644 "${BUILD_DIR}/lib64/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so" "${OUT_MAP_64}"
 install -D -m 0644 "${BUILD_DIR}/libw737_camfix.so" "${OUT_CAMFIX_32}"
+install -D -m 0644 "${BUILD_DIR}/lib/camera.device@3.4-external-impl.so" "${OUT_CAM34}"
 
 mkdir -p "$(dirname "${OUT_RC}")"
 cat << 'RCFILE' > "${OUT_RC}"
@@ -793,10 +850,10 @@ if [[ -f /var/lib/waydroid/waydroid.cfg ]] && ! grep -qE '^\s*mount_overlays\s*=
 fi
 
 echo "Installed overlay files:"
-ls -la "${OUT_FIX_32}" "${OUT_FIX_64}" "${OUT_MAP_32}" "${OUT_MAP_64}" "${OUT_CAMFIX_32}" "${OUT_RC}"
+ls -la "${OUT_FIX_32}" "${OUT_FIX_64}" "${OUT_MAP_32}" "${OUT_MAP_64}" "${OUT_CAMFIX_32}" "${OUT_CAM34}" "${OUT_RC}"
 
 echo "=== [4/4] Next steps ==="
 echo "1. Reboot to remount Waydroid vendor overlay: sudo reboot"
 echo "2. After reboot, start /dev/video20 + HAL: sudo /usr/local/sbin/w737-camera-ctl start front --with-hal"
 echo "3. Open Chrome (webcammictest.com) or Messenger and verify: sudo waydroid shell -- logcat -d | grep -iE 'W737MinigbmFix|W737CamFix|cr_VideoCapture' | tail -n 35"
-echo "Rollback anytime: sudo rm -f '${OUT_FIX_32}' '${OUT_FIX_64}' '${OUT_MAP_32}' '${OUT_MAP_64}' '${OUT_CAMFIX_32}' '${OUT_RC}' && sudo reboot"
+echo "Rollback anytime: sudo rm -f '${OUT_FIX_32}' '${OUT_FIX_64}' '${OUT_MAP_32}' '${OUT_MAP_64}' '${OUT_CAMFIX_32}' '${OUT_CAM34}' '${OUT_RC}' && sudo reboot"
