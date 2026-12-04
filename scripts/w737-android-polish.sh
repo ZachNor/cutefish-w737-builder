@@ -275,7 +275,7 @@ new_rot_helper = (
 
 changed = False
 if "def rotate_display(" in src:
-    updated = re.sub(r"def rotate_display\(.*?\n(?=\n*def find_backlight)", new_rot_helper + "\n", src, count=1, flags=re.S)
+    updated = re.sub(r"def rotate_display\(.*?\n(?=\n*(?:def |[A-Z_]+\s*=))", new_rot_helper + "\n", src, count=1, flags=re.S)
     if updated != src:
         src = updated
         changed = True

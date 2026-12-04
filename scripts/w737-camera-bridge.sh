@@ -811,33 +811,43 @@ from pathlib import Path
 
 p = Path("/usr/local/sbin/w737-device-control")
 src = p.read_text(encoding="utf-8")
+changed = False
 
-if "get_camera_status(" not in src:
-    helper_block = (
-        'def get_camera_status() -> dict[str, object]:\n'
-        '    rc, out, _ = run_cmd(["/usr/local/sbin/w737-camera-ctl", "status"], timeout=5)\n'
-        '    if rc == 0 and out.strip():\n'
-        '        try:\n'
-        '            return json.loads(out)\n'
-        '        except Exception:\n'
-        '            pass\n'
-        '    return {"mode": "off", "running": False}\n\n\n'
-        'def set_camera_mode(mode: str) -> dict[str, object]:\n'
-        '    cmd = ["/usr/local/sbin/w737-camera-ctl", "stop"] if mode == "off" else ["/usr/local/sbin/w737-camera-ctl", "start", mode]\n'
-        '    rc, out, err = run_cmd(cmd, timeout=15)\n'
-        '    if out.strip():\n'
-        '        try:\n'
-        '            return json.loads(out)\n'
-        '        except Exception:\n'
-        '            pass\n'
-        '    return {"ok": rc == 0, "mode": mode if rc == 0 else "off", "error": err}\n\n\n'
-    )
+get_cam_fn = (
+    'def get_camera_status() -> dict[str, object]:\n'
+    '    rc, out, _ = run_cmd(["/usr/local/sbin/w737-camera-ctl", "status"], timeout=5)\n'
+    '    if rc == 0 and out.strip():\n'
+    '        try:\n'
+    '            return json.loads(out)\n'
+    '        except Exception:\n'
+    '            pass\n'
+    '    return {"mode": "off", "running": False}\n\n\n'
+)
+set_cam_fn = (
+    'def set_camera_mode(mode: str) -> dict[str, object]:\n'
+    '    cmd = ["/usr/local/sbin/w737-camera-ctl", "stop"] if mode == "off" else ["/usr/local/sbin/w737-camera-ctl", "start", mode]\n'
+    '    rc, out, err = run_cmd(cmd, timeout=15)\n'
+    '    if out.strip():\n'
+    '        try:\n'
+    '            return json.loads(out)\n'
+    '        except Exception:\n'
+    '            pass\n'
+    '    return {"ok": rc == 0, "mode": mode if rc == 0 else "off", "error": err}\n\n\n'
+)
 
+anchor_fn = 'def get_battery() -> dict[str, object]:'
+if anchor_fn not in src:
+    raise RuntimeError(f"CAMPATCH anchor missing: {anchor_fn}")
+
+if "def get_camera_status(" not in src:
+    src = src.replace(anchor_fn, get_cam_fn + anchor_fn, 1)
+    changed = True
+if "def set_camera_mode(" not in src:
+    src = src.replace(anchor_fn, set_cam_fn + anchor_fn, 1)
+    changed = True
+
+if '"camera": get_camera_status()' not in src:
     replacements = [
-        (
-            'def find_backlight() -> Path | None:',
-            helper_block + 'def find_backlight() -> Path | None:',
-        ),
         (
             '                "battery": get_battery(),\n            })',
             '                "battery": get_battery(),\n                "camera": get_camera_status(),\n            })',
@@ -896,8 +906,7 @@ if "get_camera_status(" not in src:
         raise RuntimeError(f"CAMPATCH target(s) missing: {missing}")
     for old, new in replacements:
         src = src.replace(old, new, 1)
-    p.write_text(src, encoding="utf-8", newline="\n")
-    print("Patched w737-device-control with Camera Trước / Sau / Tắt Camera UI + API")
+    changed = True
 elif "Mở Pixel Camera" not in src:
     old_btn = '        <button class="pri" onclick="setCam(\'front\')">Camera Trước</button>'
     new_btn = (
@@ -906,8 +915,7 @@ elif "Mở Pixel Camera" not in src:
     )
     if old_btn in src:
         src = src.replace(old_btn, new_btn, 1)
-        p.write_text(src, encoding="utf-8", newline="\n")
-        print("Added Mở Pixel Camera button to existing Camera card")
+        changed = True
 
 if "def capture_camera_photo(" not in src:
     pixel_block = (
@@ -972,82 +980,88 @@ if "def capture_camera_photo(" not in src:
         '        saved_android = False\n'
         '    return {"ok": True, "file": fname, "saved_android": saved_android}\n\n\n'
     )
-    pixel_replacements = [
-        (
-            'def find_backlight() -> Path | None:',
-            pixel_block + 'def find_backlight() -> Path | None:',
-        ),
-        (
-            '        elif path == "/api/camera":\n            self._send_json(HTTPStatus.OK, {"ok": True, **get_camera_status()})',
-            '        elif path == "/api/camera":\n'
-            '            self._send_json(HTTPStatus.OK, {"ok": True, **get_camera_status()})\n'
-            '        elif path == "/camera":\n'
-            '            hp = Path("/usr/share/w737-camera/camera.html")\n'
-            '            if hp.is_file():\n'
-            '                self._send(HTTPStatus.OK, "text/html; charset=utf-8", hp.read_bytes())\n'
-            '            else:\n'
-            '                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "camera UI missing"})\n'
-            '        elif path == "/camera-manifest.json":\n'
-            '            self._send(HTTPStatus.OK, "application/manifest+json", CAMERA_MANIFEST.encode("utf-8"))\n'
-            '        elif path == "/camera-icon.svg":\n'
-            '            ip = Path("/usr/share/w737-camera/camera-icon.svg")\n'
-            '            if ip.is_file():\n'
-            '                self._send(HTTPStatus.OK, "image/svg+xml", ip.read_bytes())\n'
-            '            else:\n'
-            '                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "icon missing"})\n'
-            '        elif path == "/api/camera/latest.jpg":\n'
-            '            if CAMERA_LAST.is_file():\n'
-            '                self._send(HTTPStatus.OK, "image/jpeg", CAMERA_LAST.read_bytes())\n'
-            '            else:\n'
-            '                self._send(HTTPStatus.NOT_FOUND, "text/plain", b"none")\n'
-            '        elif path == "/api/camera/stream":\n'
-            '            import time\n'
-            '            self.send_response(HTTPStatus.OK)\n'
-            '            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")\n'
-            '            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")\n'
-            '            self.end_headers()\n'
-            '            last_mtime = 0\n'
-            '            idle_deadline = time.monotonic() + 10.0\n'
-            '            while True:\n'
-            '                try:\n'
-            '                    st = CAMERA_FRAME.stat()\n'
-            '                    if st.st_mtime_ns != last_mtime:\n'
-            '                        data = CAMERA_FRAME.read_bytes()\n'
-            '                        if data:\n'
-            '                            last_mtime = st.st_mtime_ns\n'
-            '                            idle_deadline = time.monotonic() + 10.0\n'
-            '                            hdr = f"--frame\\r\\nContent-Type: image/jpeg\\r\\nContent-Length: {len(data)}\\r\\n\\r\\n".encode("ascii")\n'
-            '                            self.wfile.write(hdr + data + b"\\r\\n")\n'
-            '                            self.wfile.flush()\n'
-            '                except FileNotFoundError:\n'
-            '                    if time.monotonic() > idle_deadline:\n'
-            '                        break\n'
-            '                except (BrokenPipeError, ConnectionResetError, OSError):\n'
-            '                    break\n'
-            '                if time.monotonic() > idle_deadline:\n'
-            '                    break\n'
-            '                time.sleep(0.02)',
-        ),
-        (
-            '        elif path == "/api/camera":\n            mode = str(body.get("mode", "off")).strip()\n            res = set_camera_mode(mode)\n            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)',
-            '        elif path == "/api/camera":\n'
-            '            mode = str(body.get("mode", "off")).strip()\n'
-            '            res = set_camera_mode(mode)\n'
-            '            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)\n'
-            '        elif path == "/api/camera/capture":\n'
-            '            rot = int(body.get("rotate", 0))\n'
-            '            mir = bool(body.get("mirror", False))\n'
-            '            res = capture_camera_photo(rot, mir)\n'
-            '            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.SERVICE_UNAVAILABLE, res)',
-        ),
-    ]
-    missing_px = [old for old, _ in pixel_replacements if old not in src]
-    if missing_px:
-        raise RuntimeError(f"CAMPATCH Pixel UI target(s) missing: {missing_px}")
-    for old, new in pixel_replacements:
-        src = src.replace(old, new, 1)
+    src = src.replace(anchor_fn, pixel_block + anchor_fn, 1)
+    changed = True
+
+if 'elif path == "/camera":' not in src:
+    old_get = '        elif path == "/api/camera":\n            self._send_json(HTTPStatus.OK, {"ok": True, **get_camera_status()})'
+    new_get = (
+        old_get + '\n'
+        '        elif path == "/camera":\n'
+        '            hp = Path("/usr/share/w737-camera/camera.html")\n'
+        '            if hp.is_file():\n'
+        '                self._send(HTTPStatus.OK, "text/html; charset=utf-8", hp.read_bytes())\n'
+        '            else:\n'
+        '                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "camera UI missing"})\n'
+        '        elif path == "/camera-manifest.json":\n'
+        '            self._send(HTTPStatus.OK, "application/manifest+json", CAMERA_MANIFEST.encode("utf-8"))\n'
+        '        elif path == "/camera-icon.svg":\n'
+        '            ip = Path("/usr/share/w737-camera/camera-icon.svg")\n'
+        '            if ip.is_file():\n'
+        '                self._send(HTTPStatus.OK, "image/svg+xml", ip.read_bytes())\n'
+        '            else:\n'
+        '                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "icon missing"})\n'
+        '        elif path == "/api/camera/latest.jpg":\n'
+        '            if CAMERA_LAST.is_file():\n'
+        '                self._send(HTTPStatus.OK, "image/jpeg", CAMERA_LAST.read_bytes())\n'
+        '            else:\n'
+        '                self._send(HTTPStatus.NOT_FOUND, "text/plain", b"none")\n'
+        '        elif path == "/api/camera/stream":\n'
+        '            import time\n'
+        '            self.send_response(HTTPStatus.OK)\n'
+        '            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")\n'
+        '            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")\n'
+        '            self.end_headers()\n'
+        '            last_mtime = 0\n'
+        '            idle_deadline = time.monotonic() + 10.0\n'
+        '            while True:\n'
+        '                try:\n'
+        '                    st = CAMERA_FRAME.stat()\n'
+        '                    if st.st_mtime_ns != last_mtime:\n'
+        '                        data = CAMERA_FRAME.read_bytes()\n'
+        '                        if data:\n'
+        '                            last_mtime = st.st_mtime_ns\n'
+        '                            idle_deadline = time.monotonic() + 10.0\n'
+        '                            hdr = f"--frame\\r\\nContent-Type: image/jpeg\\r\\nContent-Length: {len(data)}\\r\\n\\r\\n".encode("ascii")\n'
+        '                            self.wfile.write(hdr + data + b"\\r\\n")\n'
+        '                            self.wfile.flush()\n'
+        '                except FileNotFoundError:\n'
+        '                    if time.monotonic() > idle_deadline:\n'
+        '                        break\n'
+        '                except (BrokenPipeError, ConnectionResetError, OSError):\n'
+        '                    break\n'
+        '                if time.monotonic() > idle_deadline:\n'
+        '                    break\n'
+        '                time.sleep(0.02)'
+    )
+    if old_get not in src:
+        raise RuntimeError("CAMPATCH GET /api/camera anchor missing")
+    src = src.replace(old_get, new_get, 1)
+    changed = True
+
+if 'elif path == "/api/camera/capture":' not in src:
+    old_post = (
+        '        elif path == "/api/camera":\n'
+        '            mode = str(body.get("mode", "off")).strip()\n'
+        '            res = set_camera_mode(mode)\n'
+        '            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)'
+    )
+    new_post = (
+        old_post + '\n'
+        '        elif path == "/api/camera/capture":\n'
+        '            rot = int(body.get("rotate", 0))\n'
+        '            mir = bool(body.get("mirror", False))\n'
+        '            res = capture_camera_photo(rot, mir)\n'
+        '            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.SERVICE_UNAVAILABLE, res)'
+    )
+    if old_post not in src:
+        raise RuntimeError("CAMPATCH POST /api/camera anchor missing")
+    src = src.replace(old_post, new_post, 1)
+    changed = True
+
+if changed:
     p.write_text(src, encoding="utf-8", newline="\n")
-    print("Patched w737-device-control with Pixel Camera PWA (/camera) + MJPEG stream + DCIM capture")
+    print("Patched w737-device-control cleanly (Camera helpers + Pixel Camera PWA)")
 CAMPATCH
   systemctl restart w737-device-control.service || true
 fi
