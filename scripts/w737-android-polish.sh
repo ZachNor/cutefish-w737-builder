@@ -54,7 +54,7 @@ fi
 echo "=== [2/4] Installing Wacom W9013 S Pen direct touch bridge for Cage + Waydroid ==="
 cat << 'SPEN' > /usr/local/sbin/w737-spen-bridge
 #!/usr/bin/env python3
-"""Bridge Wacom W9013 stylus events to a direct MT touch uinput device for Cage + Waydroid."""
+"""Bridge Wacom W9013 stylus events to direct MT touch + Back key (no mouse hover) for Cage + Waydroid."""
 import time
 from evdev import AbsInfo, InputDevice, UInput, ecodes, list_devices
 
@@ -95,7 +95,6 @@ def run_bridge() -> None:
             continue
 
         ui_touch: UInput | None = None
-        ui_hover: UInput | None = None
         ui_keys: UInput | None = None
         grabbed = False
         try:
@@ -121,19 +120,11 @@ def run_bridge() -> None:
                     (ecodes.ABS_MT_POSITION_Y, y_info),
                 ],
             }
-            hover_cap = {
-                ecodes.EV_KEY: [ecodes.BTN_LEFT, ecodes.BTN_RIGHT],
-                ecodes.EV_ABS: [
-                    (ecodes.ABS_X, x_info),
-                    (ecodes.ABS_Y, y_info),
-                ],
-            }
             keys_cap = {
                 ecodes.EV_KEY: [ecodes.KEY_ESC, ecodes.KEY_BACK],
             }
 
             ui_touch = UInput(touch_cap, name="W737 S Pen Touch", input_props=[ecodes.INPUT_PROP_DIRECT])
-            ui_hover = UInput(hover_cap, name="W737 S Pen Hover")
             ui_keys = UInput(keys_cap, name="W737 S Pen Keys")
             print(
                 f"w737-spen-bridge: grabbed={grabbed} {dev.path} ({dev.name}) "
@@ -172,9 +163,6 @@ def run_bridge() -> None:
                 elif event.type == ecodes.EV_SYN and event.code == ecodes.SYN_REPORT:
                     if pending_touch is True and not touching:
                         touching = True
-                        ui_hover.write(ecodes.EV_ABS, ecodes.ABS_X, cur_x)
-                        ui_hover.write(ecodes.EV_ABS, ecodes.ABS_Y, cur_y)
-                        ui_hover.syn()
                         tracking_id = (tracking_id % 32000) + 1
                         ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_SLOT, 0)
                         ui_touch.write(ecodes.EV_ABS, ecodes.ABS_MT_TRACKING_ID, tracking_id)
@@ -197,16 +185,12 @@ def run_bridge() -> None:
                         ui_touch.write(ecodes.EV_ABS, ecodes.ABS_X, cur_x)
                         ui_touch.write(ecodes.EV_ABS, ecodes.ABS_Y, cur_y)
                         ui_touch.syn()
-                    elif not touching and moved:
-                        ui_hover.write(ecodes.EV_ABS, ecodes.ABS_X, cur_x)
-                        ui_hover.write(ecodes.EV_ABS, ecodes.ABS_Y, cur_y)
-                        ui_hover.syn()
                     pending_touch = None
                     moved = False
         except OSError:
             time.sleep(2)
         finally:
-            for u in (ui_touch, ui_hover, ui_keys):
+            for u in (ui_touch, ui_keys):
                 if u is not None:
                     try:
                         u.close()
