@@ -498,6 +498,9 @@ mkdir -p /etc/udev/rules.d
 cat << 'SPENUDEV' > /etc/udev/rules.d/99-w737-spen.rules
 ATTRS{name}=="W737 S Pen Stylus", ENV{LIBINPUT_IGNORE_DEVICE}="1", MODE="0666"
 ATTRS{name}=="W737 Touch Proxy", ENV{LIBINPUT_IGNORE_DEVICE}="1", MODE="0666"
+ATTRS{name}=="gb2-volup", ENV{LIBINPUT_IGNORE_DEVICE}="1", MODE="0666"
+ATTRS{name}=="pm8941_resin", ENV{LIBINPUT_IGNORE_DEVICE}="1", MODE="0666"
+ATTRS{name}=="Book2 Headset Jack", ENV{LIBINPUT_IGNORE_DEVICE}="1", MODE="0666"
 SPENUDEV
 udevadm control --reload-rules >/dev/null 2>&1 || true
 
@@ -629,6 +632,22 @@ def find_virtual_event_node(target_name: str) -> str | None:
                 if Path(ev_path).exists():
                     return ev_path
     return None
+
+
+def find_event_node_by_name(target_name: str) -> str | None:
+    cls_dir = Path("/sys/class/input")
+    if cls_dir.is_dir():
+        for entry in sorted(cls_dir.iterdir()):
+            if not entry.name.startswith("event"):
+                continue
+            try:
+                if (entry / "device" / "name").read_text(encoding="utf-8").strip() == target_name:
+                    ev_path = f"/dev/input/{entry.name}"
+                    if Path(ev_path).exists():
+                        return ev_path
+            except OSError:
+                continue
+    return find_virtual_event_node(target_name)
 
 
 def _read_screen_off() -> bool:
@@ -1090,13 +1109,15 @@ def _cleanup_waydroid_nodes(ev_nodes: list[str]) -> None:
 
 def _waydroid_input_watcher(router: PalmRejectRouter, stop_evt: threading.Event) -> None:
     attached: dict[str, tuple[int, int]] = {}
-    targets = ("W737 S Pen Stylus", "W737 Touch Proxy")
+    required_targets = ("W737 S Pen Stylus", "W737 Touch Proxy")
+    extra_targets = ("gb2-volup", "pm8941_resin", "Book2 Headset Jack")
+    targets = required_targets + extra_targets
     container_pid: int | None = None
 
     while not stop_evt.is_set():
         nodes: list[tuple[str, str, int, int]] = []
         for label in targets:
-            ev_node = find_virtual_event_node(label)
+            ev_node = find_event_node_by_name(label)
             if not ev_node or not Path(ev_node).exists():
                 continue
             try:
@@ -1162,7 +1183,8 @@ def _waydroid_input_watcher(router: PalmRejectRouter, stop_evt: threading.Event)
             )
             out = r.stdout
             router.native_stylus_ready = ("W737 S Pen Stylus" in out)
-            if all(label in out for label, _, _, _ in nodes):
+            required_present = [lbl for lbl, _, _, _ in nodes if lbl in required_targets]
+            if required_present and all(lbl in out for lbl in required_present):
                 attached = current_map
                 stop_evt.wait(30.0)
                 continue
