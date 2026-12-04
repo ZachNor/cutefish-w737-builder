@@ -72,12 +72,15 @@ from pathlib import Path
 import select
 import signal
 import stat
+import struct
 import subprocess
 import threading
 import time
 from evdev import AbsInfo, InputDevice, UInput, ecodes, list_devices
 
 MT_TOOL_PALM = getattr(ecodes, "MT_TOOL_PALM", 2)
+HOVER_DEX_HOST = Path("/usr/local/lib/w737-hover.dex")
+HOVER_DEX_ANDROID = "/data/local/tmp/w737-hover.dex"
 
 
 def _sysfs_is_virtual(ev_path: str) -> bool:
@@ -243,6 +246,7 @@ class PalmRejectRouter:
         stylus_bounds: tuple[int, int, int, int] = (0, 25000, 0, 17000),
         palm_tail_sec: float = 0.55,
         screen_off_fn: object | None = None,
+        hover_client: object | None = None,
     ) -> None:
         self.ui_touch = ui_touch
         self.ui_stylus = ui_stylus
@@ -252,6 +256,7 @@ class PalmRejectRouter:
         self.sx_min, self.sx_max, self.sy_min, self.sy_max = stylus_bounds
         self.palm_tail_sec = palm_tail_sec
         self.screen_off_fn = screen_off_fn if screen_off_fn is not None else _read_screen_off
+        self.hover_client = hover_client
 
         self.native_stylus_ready = False
         self._last_screen_check = 0.0
@@ -428,6 +433,8 @@ class PalmRejectRouter:
             self.stylus_dirty_abs.clear()
             self._flush_stylus_off()
             self.cancel_all_proxy_touches(release_fallback=True)
+            if self.hover_client is not None:
+                self.hover_client.update(False, False, 0.0, 0.0)
             return
 
         in_range = self.pen_in_range
@@ -513,6 +520,12 @@ class PalmRejectRouter:
             self.ui_touch.syn()
 
         self.stylus_dirty_abs.clear()
+        if self.hover_client is not None:
+            visible = self.pen_in_range and not self.tip_down and not self.is_screen_off(now)
+            eraser = self.eraser_latched or self.raw_rubber or self.barrel_held or self.barrel2_held
+            nx = max(0.0, min(1.0, (self.stylus_x - self.sx_min) / max(1, self.sx_max - self.sx_min)))
+            ny = max(0.0, min(1.0, (self.stylus_y - self.sy_min) / max(1, self.sy_max - self.sy_min)))
+            self.hover_client.update(visible, eraser, nx, ny)
 
     def _flush_stylus_off(self) -> None:
         wrote = False
@@ -754,6 +767,139 @@ def _waydroid_input_watcher(router: PalmRejectRouter, stop_evt: threading.Event)
     _cleanup_waydroid_nodes(list(attached.keys()))
 
 
+class _HoverOverlayClient:
+    """Non-blocking client driving the Waydroid SurfaceControl hover ring."""
+
+    def __init__(self, stop_evt: threading.Event) -> None:
+        self._stop_evt = stop_evt
+        self._cond = threading.Condition()
+        self._dirty = False
+        self._flags = 0
+        self._nx = 0.0
+        self._ny = 0.0
+        self._closed = False
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def update(self, visible: bool, eraser: bool, nx: float, ny: float) -> None:
+        flags = (1 if visible else 0) | (2 if eraser else 0)
+        with self._cond:
+            self._flags = flags
+            self._nx = nx
+            self._ny = ny
+            self._dirty = True
+            self._cond.notify()
+
+    def _kill_proc(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def _ensure_proc(self) -> subprocess.Popen[bytes] | None:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        self._kill_proc()
+        if not HOVER_DEX_HOST.is_file() or _waydroid_container_pid() is None:
+            return None
+        try:
+            dex_bytes = HOVER_DEX_HOST.read_bytes()
+            r = subprocess.run(
+                ["waydroid", "shell", "--", "sh", "-c", f"cat > {HOVER_DEX_ANDROID} && chmod 0644 {HOVER_DEX_ANDROID}"],
+                input=dex_bytes,
+                capture_output=True,
+                timeout=8,
+                check=False,
+            )
+            if r.returncode != 0:
+                return None
+            self._proc = subprocess.Popen(
+                [
+                    "waydroid", "shell", "--", "sh", "-c",
+                    f"CLASSPATH={HOVER_DEX_ANDROID} exec app_process64 /system/bin W737HoverOverlay",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return self._proc
+        except Exception:
+            self._kill_proc()
+            return None
+
+    def _loop(self) -> None:
+        last_sent_flags = 0
+        last_sent_at = 0.0
+        while True:
+            with self._cond:
+                while not self._dirty and not self._closed and not self._stop_evt.is_set():
+                    self._cond.wait(timeout=0.5)
+                if self._closed or self._stop_evt.is_set():
+                    break
+                flags = self._flags
+                nx = self._nx
+                ny = self._ny
+                if flags == last_sent_flags:
+                    elapsed = time.monotonic() - last_sent_at
+                    if elapsed < 0.016:
+                        wait_s = 0.016 - elapsed
+                        self._cond.wait(timeout=wait_s)
+                        if self._closed or self._stop_evt.is_set():
+                            break
+                        flags = self._flags
+                        nx = self._nx
+                        ny = self._ny
+                self._dirty = False
+
+            if not HOVER_DEX_HOST.is_file():
+                continue
+            if flags == 0 and last_sent_flags == 0 and self._proc is None:
+                continue
+
+            proc = self._ensure_proc()
+            if proc is None or proc.stdin is None:
+                time.sleep(0.25)
+                continue
+
+            try:
+                proc.stdin.write(struct.pack("<Bff", flags, nx, ny))
+                proc.stdin.flush()
+                last_sent_flags = flags
+                last_sent_at = time.monotonic()
+            except Exception:
+                self._kill_proc()
+                last_sent_flags = 0
+
+        if self._proc is not None and self._proc.stdin is not None:
+            try:
+                self._proc.stdin.write(struct.pack("<Bff", 0, 0.0, 0.0))
+                self._proc.stdin.flush()
+            except Exception:
+                pass
+        self._kill_proc()
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+        self._thread.join(timeout=2.0)
+
+
 def run_bridge() -> None:
     stopping = False
 
@@ -777,6 +923,7 @@ def run_bridge() -> None:
         touch_grabbed = False
         stop_evt = threading.Event()
         watcher: threading.Thread | None = None
+        hover_client: _HoverOverlayClient | None = None
 
         try:
             if stylus_dev is not None:
@@ -868,6 +1015,7 @@ def run_bridge() -> None:
                     input_props=[ecodes.INPUT_PROP_DIRECT],
                 )
 
+            hover_client = _HoverOverlayClient(stop_evt)
             router = PalmRejectRouter(
                 ui_touch=ui_touch,
                 ui_stylus=ui_stylus,
@@ -875,6 +1023,7 @@ def run_bridge() -> None:
                 touch_has_abs_xy=touch_has_abs_xy,
                 touch_bounds=touch_bounds,
                 stylus_bounds=stylus_bounds,
+                hover_client=hover_client,
             )
 
             watcher = threading.Thread(target=_waydroid_input_watcher, args=(router, stop_evt), daemon=True)
@@ -914,6 +1063,8 @@ def run_bridge() -> None:
                 time.sleep(2.0)
         finally:
             stop_evt.set()
+            if hover_client is not None:
+                hover_client.close()
             if watcher is not None:
                 watcher.join(timeout=2.5)
             for u in (ui_touch, ui_stylus):
