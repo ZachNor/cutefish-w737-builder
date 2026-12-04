@@ -1092,27 +1092,39 @@ blacklist gb2-egisfp
 BLKLST
 echo "w737_egisfp" > /etc/modules-load.d/w737-egisfp.conf
 
-systemctl stop w737-fp-unlockd.service qsee-supplicant-egis.service 2>/dev/null || true
-modprobe -r gb2_egisfp 2>/dev/null || rmmod gb2_egisfp 2>/dev/null || true
-modprobe -r w737_egisfp 2>/dev/null || true
+NEW_SHA="$(sha256sum "${MOD_SRC}/w737_egisfp.h" "${MOD_SRC}/w737_egisfp.c" | sha256sum | awk '{print $1}')"
+OLD_SHA="$(cat /var/lib/dkms/w737-egisfp-1.0.src.sha256 2>/dev/null || true)"
+if [[ "${OLD_SHA}" == "${NEW_SHA}" ]] && compgen -G "/lib/modules/${KVER}/updates/dkms/w737_egisfp.ko*" >/dev/null; then
+  modprobe w737_egisfp
+  echo "w737_egisfp DKMS already up-to-date for ${KVER} (skipping rebuild)"
+else
+  systemctl stop w737-fp-unlockd.service qsee-supplicant-egis.service 2>/dev/null || true
+  modprobe -r gb2_egisfp 2>/dev/null || rmmod gb2_egisfp 2>/dev/null || true
+  modprobe -r w737_egisfp 2>/dev/null || true
 
-dkms remove -m w737-egisfp -v 1.0 --all >/dev/null 2>&1 || true
-dkms add -m w737-egisfp -v 1.0
-dkms build -m w737-egisfp -v 1.0 -k "${KVER}" --force
-dkms install -m w737-egisfp -v 1.0 -k "${KVER}" --force
-depmod -a "${KVER}"
-modprobe w737_egisfp
+  dkms remove -m w737-egisfp -v 1.0 --all >/dev/null 2>&1 || true
+  dkms add -m w737-egisfp -v 1.0
+  dkms build -m w737-egisfp -v 1.0 -k "${KVER}" --force
+  dkms install -m w737-egisfp -v 1.0 -k "${KVER}" --force
+  depmod -a "${KVER}"
+  printf '%s\n' "${NEW_SHA}" > /var/lib/dkms/w737-egisfp-1.0.src.sha256
+  modprobe w737_egisfp
+fi
 
 ls -la /dev/egisfp /dev/qsee_listener
 
 echo "=== [3/5] Installing qsee-supplicant-egis + TrustZone reload systemd units ==="
-SUPP_SRC="/usr/local/src/qsee-supplicant"
-SUPP_BASE="https://raw.githubusercontent.com/Valadis2701/GalaxyBook2-Linux/9e2d524b402c71e507c53a270487f8328f6fdbf9/userspace/qsee-supplicant"
-mkdir -p "${SUPP_SRC}"
-for fname in Makefile fs.c gpfs.c handle_db.c handle_db.h path.c qsee_listener.h qsee_protocol.h qsee_supplicant.h rpmb_router.c supplicant.c; do
-  curl -fsSL --retry 3 "${SUPP_BASE}/${fname}" -o "${SUPP_SRC}/${fname}"
-done
-make -C "${SUPP_SRC}" clean all install
+if [[ -x /usr/local/sbin/qsee-supplicant-egis ]]; then
+  echo "qsee-supplicant-egis already installed (skipping rebuild)"
+else
+  SUPP_SRC="/usr/local/src/qsee-supplicant"
+  SUPP_BASE="https://raw.githubusercontent.com/Valadis2701/GalaxyBook2-Linux/9e2d524b402c71e507c53a270487f8328f6fdbf9/userspace/qsee-supplicant"
+  mkdir -p "${SUPP_SRC}"
+  for fname in Makefile fs.c gpfs.c handle_db.c handle_db.h path.c qsee_listener.h qsee_protocol.h qsee_supplicant.h rpmb_router.c supplicant.c; do
+    curl -fsSL --retry 3 "${SUPP_BASE}/${fname}" -o "${SUPP_SRC}/${fname}"
+  done
+  make -C "${SUPP_SRC}" clean all install
+fi
 
 cat << 'SUPPSVC' > /etc/systemd/system/qsee-supplicant-egis.service
 [Unit]
@@ -1136,11 +1148,11 @@ cat << 'FPINITSVC' > /etc/systemd/system/w737-fp-init.service
 [Unit]
 Description=Reload Egisfp64 TrustZone TA with QSEE listeners & start unlock daemon
 After=systemd-modules-load.service qsee-supplicant-egis.service
-Wants=qsee-supplicant-egis.service
+Requires=qsee-supplicant-egis.service
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c '/sbin/modprobe w737_egisfp && systemctl start qsee-supplicant-egis.service && sleep 1 && /usr/local/sbin/w737-fp-ctl reload'
+ExecStart=/bin/sh -c '/sbin/modprobe w737_egisfp && sleep 1 && /usr/local/sbin/w737-fp-ctl reload'
 RemainAfterExit=yes
 
 [Install]
@@ -1356,6 +1368,11 @@ class EgisTzDevice:
                 self.cmd(CMD_DB_CREATE, EGISTZ_DB_GUID, rsp_len=64)
             st, _ = self.cmd(CMD_DB_OPEN, EGISTZ_DB_GUID, rsp_len=64)
         if st != 0:
+            time.sleep(0.25)
+            for _ in range(2):
+                self.cmd(CMD_DB_CREATE, EGISTZ_DB_GUID, rsp_len=64)
+            st, _ = self.cmd(CMD_DB_OPEN, EGISTZ_DB_GUID, rsp_len=64)
+        if st != 0:
             raise RuntimeError(f"CMD_DB_OPEN failed (status={st}): {self.last_error()}")
 
     def capture_once(self) -> bytes | None:
@@ -1433,9 +1450,21 @@ def cmd_reload() -> dict[str, object]:
             fcntl.ioctl(fd, EGISTZ_RELOAD_IOC)
         finally:
             os.close(fd)
+        time.sleep(0.5)
         with EgisTzDevice() as dev:
-            dev.db_open()
             st, _ = dev.cmd(CMD_QUERY_INFO, rsp_len=64)
+            last_exc: Exception | None = None
+            for attempt in range(4):
+                try:
+                    dev.db_open(create=True)
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt < 3:
+                        time.sleep(0.4)
+            if last_exc is not None:
+                raise last_exc
         return {"ok": True, "reloaded": True, "query_status": st}
 
 
@@ -1544,6 +1573,7 @@ def cmd_verify(timeout_s: float = 10.0) -> dict[str, object]:
     with FileLock(blocking=True):
         with EgisTzDevice() as dev:
             dev.db_open()
+            print("Đặt ngón tay lên cảm biến nguồn...", file=sys.stderr, flush=True)
             cid = dev.capture_wait(timeout_s=timeout_s)
             if cid is None:
                 return {"ok": False, "matched": False, "error": "Không phát hiện ngón tay (hết giờ)"}
@@ -1641,10 +1671,12 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, "/usr/local/sbin")
+import importlib.machinery
 import importlib.util
 
-_SPEC = importlib.util.spec_from_file_location("w737_fp_ctl", "/usr/local/sbin/w737-fp-ctl")
+_CTL_PATH = "/usr/local/sbin/w737-fp-ctl"
+_LOADER = importlib.machinery.SourceFileLoader("w737_fp_ctl", _CTL_PATH)
+_SPEC = importlib.util.spec_from_file_location("w737_fp_ctl", _CTL_PATH, loader=_LOADER)
 assert _SPEC is not None and _SPEC.loader is not None
 fpctl = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(fpctl)
@@ -1730,6 +1762,7 @@ def _wake_and_unlock() -> None:
 
 
 def main() -> int:
+    print("w737-fp-unlockd: started", flush=True)
     def _on_sig(_s: int, _f: object) -> None:
         global _SHUTDOWN
         _SHUTDOWN = True
@@ -1765,6 +1798,7 @@ def main() -> int:
             continue
 
         matched = False
+        matched_name = ""
         with fpctl.FileLock(blocking=False) as got:
             if not got:
                 time.sleep(0.4)
@@ -1779,14 +1813,18 @@ def main() -> int:
                         rec = dev.identify_record()
                         if rec is not None:
                             rec_hex = rec.hex()
-                            if any(p.get("record") == rec_hex for p in items):
+                            hit = next((p for p in items if p.get("record") == rec_hex), None)
+                            if hit is not None:
                                 matched = True
-            except Exception:
+                                matched_name = str(hit.get("name", "") or "fingerprint")
+            except Exception as exc:
+                print(f"w737-fp-unlockd: sensor error: {exc}", flush=True)
                 db_opened = False
                 time.sleep(1.5)
                 continue
 
         if matched:
+            print(f"w737-fp-unlockd: matched '{matched_name}', unlocking", flush=True)
             _wake_and_unlock()
             kg_cached = False
             db_opened = False
@@ -2001,9 +2039,13 @@ systemctl restart qsee-supplicant-egis.service
 sleep 1
 systemctl restart w737-fp-init.service || true
 systemctl restart w737-fp-unlockd.service || true
+sleep 1
 if systemctl is-enabled --quiet w737-device-control.service 2>/dev/null; then
   systemctl restart w737-device-control.service || true
 fi
+
+echo "--- Service Status ---"
+systemctl is-active qsee-supplicant-egis.service w737-fp-init.service w737-fp-unlockd.service || true
 
 echo "--- Probe Result ---"
 /usr/local/sbin/w737-fp-ctl probe || true
