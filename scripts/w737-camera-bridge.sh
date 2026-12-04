@@ -116,6 +116,7 @@ MODE_FILE = Path("/run/w737-camera.mode")
 FRAME_FILE = Path("/run/w737-camera-frame.jpg")
 FRAME_TMP = Path("/run/w737-camera-frame.tmp")
 LOG_FILE = Path("/tmp/w737-camera.log")
+FOCUS_FILE = Path("/var/lib/w737-camera-focus")
 
 VIDIOC_S_FMT = 0xC0D05605
 VIDIOC_S_PARM = 0xC0CC5616
@@ -212,10 +213,19 @@ def stream_camera(mode: str) -> int:
         return 1
     cfg = CAMERAS[mode]
     v4l_fd: int | None = None
+    vcm_fd: int | None = None
     try:
         v4l_fd = os.open(DEV, os.O_RDWR)
     except OSError:
         v4l_fd = None
+    if mode == "back":
+        vcm_dev = find_vcm_subdev()
+        if vcm_dev:
+            try:
+                vcm_fd = os.open(vcm_dev, os.O_RDWR)
+            except OSError:
+                vcm_fd = None
+            set_focus(load_saved_focus())
     proc: subprocess.Popen[bytes] | None = None
     stopping = False
 
@@ -266,10 +276,12 @@ def stream_camera(mode: str) -> int:
             "gst-launch-1.0", "-q",
             "libcamerasrc", f"camera-name={cfg['name']}",
             "!", f"video/x-raw,width={cfg['src_w']},height={cfg['src_h']}",
+            "!", "queue", "max-size-buffers=2", "leaky=downstream",
             "!", "videoscale", "method=1", "add-borders=false",
             "!", f"video/x-raw,width={cfg['out_w']},height={cfg['out_h']},pixel-aspect-ratio=1/1",
             "!", "videoconvert",
             "!", "video/x-raw,format=I420",
+            "!", "queue", "max-size-buffers=2", "leaky=downstream",
             "!", "jpegenc", "quality=85",
             "!", "fdsink", "fd=1",
         ]
@@ -277,6 +289,8 @@ def stream_camera(mode: str) -> int:
         assert proc.stdout is not None
         out_fd = proc.stdout.fileno()
         buf = bytearray()
+        frame_idx = 0
+        first_frame_ts: float | None = None
         while not stopping:
             try:
                 data = os.read(out_fd, 65536)
@@ -300,6 +314,11 @@ def stream_camera(mode: str) -> int:
                     break
                 frame = bytes(buf[:eoi + 2])
                 del buf[:eoi + 2]
+                frame_idx += 1
+                if first_frame_ts is None:
+                    first_frame_ts = time.monotonic()
+                if frame_idx < 14 and (time.monotonic() - first_frame_ts) < 2.2:
+                    continue
                 try:
                     FRAME_TMP.write_bytes(frame)
                     os.replace(FRAME_TMP, FRAME_FILE)
@@ -320,6 +339,11 @@ def stream_camera(mode: str) -> int:
         if v4l_fd is not None:
             try:
                 os.close(v4l_fd)
+            except OSError:
+                pass
+        if vcm_fd is not None:
+            try:
+                os.close(vcm_fd)
             except OSError:
                 pass
     return 0
@@ -347,7 +371,7 @@ def start_camera(mode: str, restart_hal: bool = False) -> dict[str, object]:
     PID_FILE.write_text(f"{proc.pid}\n", encoding="utf-8")
     MODE_FILE.write_text(f"{mode}\n", encoding="utf-8")
 
-    deadline = time.monotonic() + 4.5
+    deadline = time.monotonic() + 6.5
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             stop_camera(restart_hal=False)
@@ -378,11 +402,22 @@ def find_vcm_subdev() -> str | None:
     return None
 
 
+def load_saved_focus() -> int:
+    try:
+        return max(0, min(1023, int(FOCUS_FILE.read_text(encoding="utf-8").strip())))
+    except (OSError, ValueError):
+        return 400
+
+
 def set_focus(val: int) -> dict[str, object]:
     subdev = find_vcm_subdev()
     if not subdev:
         return {"ok": False, "error": "dw9807 VCM not found"}
     focus_val = max(0, min(1023, int(val)))
+    try:
+        FOCUS_FILE.write_text(f"{focus_val}\n", encoding="utf-8")
+    except OSError:
+        pass
     r = subprocess.run(
         ["v4l2-ctl", "-d", subdev, "--set-ctrl", f"focus_absolute={focus_val}"],
         capture_output=True,
@@ -629,7 +664,7 @@ cat << 'CAMHTML' > /usr/share/w737-camera/camera.html
       <span class="dot" id="liveDot"></span>
       <span class="sensor-label" id="sensorLabel">Đang khởi động Camera...</span>
     </div>
-    <div class="placeholder" id="placeholder">Đang kết nối cảm biến camera...</div>
+    <div class="placeholder" id="placeholder">Đang cân bằng màu & khởi động camera...</div>
     <img id="stream" alt="Camera preview">
     <div class="grid-overlay" id="gridOverlay"></div>
     <div class="flash" id="flash"></div>
@@ -763,7 +798,8 @@ async function startCamera(mode) {
         fb.style.display = "grid";
         fp.classList.toggle("show", focusOpen);
         fb.classList.toggle("active", focusOpen);
-        sendFocus(document.getElementById("focusRange").value);
+        const sf = localStorage.getItem("w737_cam_focus");
+        if (sf !== null) sendFocus(sf);
       } else {
         fb.style.display = "none";
         fp.classList.remove("show");
