@@ -137,6 +137,7 @@ FRAME_FILE = Path("/run/w737-camera-frame.jpg")
 FRAME_TMP = Path("/run/w737-camera-frame.tmp")
 LOG_FILE = Path("/tmp/w737-camera.log")
 FOCUS_FILE = Path("/var/lib/w737-camera-focus")
+AUTO_AF_FILE = Path("/var/lib/w737-camera-auto-af")
 PREF_FILE = Path("/var/lib/w737-camera-default-mode")
 
 VIDIOC_S_FMT = 0xC0D05605
@@ -306,6 +307,52 @@ def load_saved_focus() -> int:
         return 400
 
 
+def load_auto_af() -> bool:
+    try:
+        return AUTO_AF_FILE.read_text(encoding="utf-8").strip() != "0"
+    except OSError:
+        return True
+
+
+def save_auto_af(enabled: bool) -> None:
+    try:
+        AUTO_AF_FILE.parent.mkdir(parents=True, exist_ok=True)
+        AUTO_AF_FILE.write_text("1\n" if enabled else "0\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def compute_sharpness(jpeg_bytes: bytes) -> float:
+    """Measure center-crop Laplacian variance of a JPEG frame for contrast AF."""
+    if not jpeg_bytes:
+        return 0.0
+    try:
+        from PIL import Image, ImageFilter, ImageStat
+
+        img = Image.open(io.BytesIO(jpeg_bytes)).convert("L")
+        w, h = img.size
+        if w >= 64 and h >= 64:
+            img = img.crop((w // 4, h // 4, (3 * w) // 4, (3 * h) // 4))
+        img.thumbnail((320, 240))
+        edges = img.filter(
+            ImageFilter.Kernel((3, 3), [0, 1, 0, 1, -4, 1, 0, 1, 0], scale=2, offset=128)
+        )
+        return float(ImageStat.Stat(edges).var[0])
+    except Exception:
+        return 0.0
+
+
+def _drive_vcm(subdev: str, focus_val: int) -> bool:
+    r = subprocess.run(
+        ["v4l2-ctl", "-d", subdev, "--set-ctrl", f"focus_absolute={focus_val}"],
+        capture_output=True,
+        text=True,
+        timeout=4,
+        check=False,
+    )
+    return r.returncode == 0
+
+
 def set_focus(val: int) -> dict[str, object]:
     subdev = find_vcm_subdev()
     if not subdev:
@@ -348,15 +395,20 @@ class CameraDaemon:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.v4l_write_lock = threading.Lock()
+        self.af_lock = threading.Lock()
         self.reconcile_evt = threading.Event()
         self.frame_ready_evt = threading.Event()
         self.shutdown_evt = threading.Event()
+        self.frame_seq_cond = threading.Condition(self.lock)
 
         self.preferred_mode = load_preferred_mode()
         self.pinned_mode: str | None = None
         self.android_mode: str | None = None
         self.active_mode: str | None = None
         self.has_real_frame = False
+        self.af_busy = False
+        self.frame_seq = 0
+        self.latest_frame = b""
         self.last_error = ""
         self.generation = 0
 
@@ -425,6 +477,9 @@ class CameraDaemon:
                 "standby": len(self.v4l_fds) == len(DEV_MAP),
                 "devices": {m: m in self.v4l_fds for m in DEV_MAP},
                 "has_frame": FRAME_FILE.is_file(),
+                "focus": load_saved_focus(),
+                "auto_af": load_auto_af(),
+                "af_busy": self.af_busy,
                 "error": self.last_error,
             }
 
@@ -476,7 +531,10 @@ class CameraDaemon:
             self.log_fh = None
             self.active_mode = None
             self.has_real_frame = False
+            self.frame_seq = 0
+            self.latest_frame = b""
             self.frame_ready_evt.clear()
+            self.frame_seq_cond.notify_all()
 
         if proc is not None and proc.poll() is None:
             try:
@@ -585,11 +643,18 @@ class CameraDaemon:
                     os.replace(FRAME_TMP, FRAME_FILE)
                 except OSError:
                     pass
+                just_became_ready = False
                 with self.lock:
+                    self.latest_frame = frame
+                    self.frame_seq += 1
+                    self.frame_seq_cond.notify_all()
                     if not self.has_real_frame:
                         self.has_real_frame = True
                         self.frame_ready_evt.set()
+                        just_became_ready = (mode == "back")
                 self.write_v4l_frame(mode, frame)
+                if just_became_ready and load_auto_af():
+                    threading.Thread(target=self._auto_af_on_open, args=(gen,), daemon=True).start()
 
         rc = proc.poll()
         if rc is None:
@@ -687,6 +752,102 @@ class CameraDaemon:
                     log_proc.terminate()
             self.shutdown_evt.wait(2.0)
 
+    def _wait_fresh_frame(self, min_seq: int, gen: int, timeout: float = 0.45) -> bytes:
+        deadline = time.monotonic() + timeout
+        with self.frame_seq_cond:
+            while not self.shutdown_evt.is_set():
+                if self.generation != gen or self.active_mode != "back":
+                    return b""
+                if self.frame_seq > min_seq and self.latest_frame:
+                    return self.latest_frame
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return self.latest_frame if (self.generation == gen and self.active_mode == "back") else b""
+                self.frame_seq_cond.wait(rem)
+        return b""
+
+    def _auto_af_on_open(self, gen: int) -> None:
+        if self.shutdown_evt.wait(0.15):
+            return
+        with self.lock:
+            if self.generation != gen or self.active_mode != "back":
+                return
+        self.run_autofocus(expected_gen=gen)
+
+    def run_autofocus(self, expected_gen: int | None = None) -> dict[str, object]:
+        subdev = find_vcm_subdev()
+        if not subdev:
+            return {"ok": False, "error": "dw9807 VCM not found"}
+        if expected_gen is None:
+            with self.lock:
+                desired = self.desired_mode_locked()
+            if desired == "back" and not self.frame_ready_evt.is_set():
+                self.frame_ready_evt.wait(4.5)
+        with self.lock:
+            if self.active_mode != "back":
+                return {"ok": False, "error": "Camera Sau chưa bật"}
+            gen = self.generation
+            if expected_gen is not None and gen != expected_gen:
+                return {"ok": False, "error": "generation changed"}
+        if not self.af_lock.acquire(blocking=False):
+            return {"ok": False, "error": "Đang lấy nét tự động"}
+        try:
+            with self.lock:
+                if self.active_mode != "back" or self.generation != gen:
+                    return {"ok": False, "error": "Camera Sau đã chuyển hoặc tắt"}
+                self.af_busy = True
+
+            def _probe(pos: int) -> float | None:
+                if not _drive_vcm(subdev, pos):
+                    return None
+                if self.shutdown_evt.wait(0.065):
+                    return None
+                with self.lock:
+                    if self.active_mode != "back" or self.generation != gen:
+                        return None
+                    seq_before = self.frame_seq
+                frame = self._wait_fresh_frame(seq_before, gen, timeout=0.35)
+                if not frame:
+                    return None
+                return compute_sharpness(frame)
+
+            best_pos = load_saved_focus()
+            best_score = -1.0
+            probes = 0
+            for pos in (80, 200, 320, 440, 560, 680, 820):
+                sc = _probe(pos)
+                if sc is None:
+                    set_focus(best_pos)
+                    return {"ok": False, "error": "Quá trình lấy nét bị hủy"}
+                probes += 1
+                if sc > best_score:
+                    best_score = sc
+                    best_pos = pos
+
+            fine_candidates = []
+            for delta in (-60, -30, 30, 60):
+                cand = max(0, min(1023, best_pos + delta))
+                if cand != best_pos and cand not in fine_candidates:
+                    fine_candidates.append(cand)
+            for pos in fine_candidates:
+                sc = _probe(pos)
+                if sc is None:
+                    set_focus(best_pos)
+                    return {"ok": False, "error": "Quá trình lấy nét bị hủy"}
+                probes += 1
+                if sc > best_score:
+                    best_score = sc
+                    best_pos = pos
+
+            res = set_focus(best_pos)
+            res["sharpness"] = round(best_score, 2)
+            res["probes"] = probes
+            return res
+        finally:
+            with self.lock:
+                self.af_busy = False
+            self.af_lock.release()
+
     def handle_request(self, req: dict[str, object]) -> dict[str, object]:
         cmd = str(req.get("cmd", "status")).strip()
         with_hal = bool(req.get("with_hal", False))
@@ -694,6 +855,12 @@ class CameraDaemon:
             return self.status_dict()
         if cmd == "focus":
             return set_focus(int(req.get("value", 400)))
+        if cmd == "autofocus":
+            return self.run_autofocus()
+        if cmd == "auto-af":
+            if "enabled" in req:
+                save_auto_af(bool(req["enabled"]))
+            return {"ok": True, "auto_af": load_auto_af()}
         if cmd == "stop":
             with self.lock:
                 self._cancel_close_timer_locked()
@@ -828,6 +995,31 @@ def main() -> int:
         print(json.dumps(res))
         return 0 if res.get("ok") else 1
 
+    if cmd == "autofocus":
+        res = send_daemon_cmd({"cmd": "autofocus"}, timeout=15.0) or {
+            "ok": False,
+            "error": "w737-camera-autod service not running",
+        }
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+
+    if cmd == "auto-af":
+        sub = clean_args[1].lower() if len(clean_args) >= 2 else "status"
+        if sub in ("on", "1", "true"):
+            res = send_daemon_cmd({"cmd": "auto-af", "enabled": True}, timeout=3.0)
+            if res is None:
+                save_auto_af(True)
+                res = {"ok": True, "auto_af": True}
+        elif sub in ("off", "0", "false"):
+            res = send_daemon_cmd({"cmd": "auto-af", "enabled": False}, timeout=3.0)
+            if res is None:
+                save_auto_af(False)
+                res = {"ok": True, "auto_af": False}
+        else:
+            res = {"ok": True, "auto_af": load_auto_af()}
+        print(json.dumps(res))
+        return 0
+
     if cmd == "status":
         res = send_daemon_cmd({"cmd": "status"}, timeout=3.0) or {
             "ok": True,
@@ -858,7 +1050,7 @@ def main() -> int:
         print(json.dumps(res))
         return 0 if res.get("ok") else 1
 
-    print(json.dumps({"ok": False, "error": "usage: w737-camera-ctl [start|prefer front|back [--with-hal] | unpin | focus 0..1023 | stop | status | --daemon]"}))
+    print(json.dumps({"ok": False, "error": "usage: w737-camera-ctl [start|prefer front|back [--with-hal] | unpin | focus 0..1023 | autofocus | auto-af on|off | stop | status | --daemon]"}))
     return 1
 
 
@@ -1001,6 +1193,12 @@ cat << 'CAMHTML' > /usr/share/w737-camera/camera.html
   }
   .focus-pill.show { display: flex; }
   .focus-pill input[type=range] { width: 150px; height: 24px; accent-color: var(--accent); margin: 0; }
+  .af-mini-btn {
+    border: 0; border-radius: 999px; padding: 5px 10px;
+    background: var(--accent); color: var(--accent-fg);
+    font-size: 11px; font-weight: 700; cursor: pointer;
+  }
+  .af-mini-btn:disabled { opacity: 0.5; cursor: default; }
 
   .rail {
     width: 126px; display: flex; flex-direction: column;
@@ -1094,7 +1292,7 @@ cat << 'CAMHTML' > /usr/share/w737-camera/camera.html
     <div class="grid-overlay" id="gridOverlay"></div>
     <div class="flash" id="flash"></div>
     <div class="focus-pill" id="focusPill">
-      <span>Lấy nét</span>
+      <button class="af-mini-btn" id="afMiniBtn" onclick="runAutoFocus()">AF</button>
       <input id="focusRange" type="range" min="0" max="1023" value="400">
       <span id="focusVal">400</span>
     </div>
@@ -1117,6 +1315,9 @@ cat << 'CAMHTML' > /usr/share/w737-camera/camera.html
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/>
         </svg>
+      </button>
+      <button class="tool-btn" id="afBtn" onclick="runAutoFocus()" title="Lấy nét tự động AF (Camera Sau)" style="display:none">
+        <span style="font-size:12px;font-weight:800;letter-spacing:0.3px;">AF</span>
       </button>
       <button class="tool-btn" id="focusBtn" onclick="toggleFocusBar()" title="Chỉnh nét tay (Camera Sau)" style="display:none">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -1219,14 +1420,34 @@ async function startCamera(mode) {
       lbl.textContent = mode === "front" ? "Camera Trước 5MP • Full 4:3" : "Camera Sau 8MP • Full 4:3";
       const fp = document.getElementById("focusPill");
       const fb = document.getElementById("focusBtn");
+      const ab = document.getElementById("afBtn");
       if (mode === "back") {
         fb.style.display = "grid";
+        ab.style.display = "grid";
         fp.classList.toggle("show", focusOpen);
         fb.classList.toggle("active", focusOpen);
-        const sf = localStorage.getItem("w737_cam_focus");
-        if (sf !== null) sendFocus(sf);
+        if (d.focus !== undefined) {
+          focusRange.value = String(d.focus);
+          document.getElementById("focusVal").textContent = String(d.focus);
+        }
+        if (d.auto_af === false) {
+          const sf = localStorage.getItem("w737_cam_focus");
+          if (sf !== null) sendFocus(sf);
+        } else {
+          setTimeout(async () => {
+            try {
+              const sr = await fetch("/api/camera");
+              const sd = await sr.json();
+              if (sd.focus !== undefined && curMode === "back") {
+                focusRange.value = String(sd.focus);
+                document.getElementById("focusVal").textContent = String(sd.focus);
+              }
+            } catch (e) {}
+          }, 1800);
+        }
       } else {
         fb.style.display = "none";
+        ab.style.display = "none";
         fp.classList.remove("show");
         fb.classList.remove("active");
       }
@@ -1356,6 +1577,39 @@ function sendFocus(v) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ value: Number(v) }),
   }).catch(() => {});
+}
+
+let afRunning = false;
+async function runAutoFocus() {
+  if (afRunning || curMode !== "back") return;
+  afRunning = true;
+  const ab = document.getElementById("afBtn");
+  const mb = document.getElementById("afMiniBtn");
+  if (ab) ab.classList.add("active");
+  if (mb) mb.disabled = true;
+  showToast("Đang lấy nét tự động...");
+  try {
+    const r = await fetch("/api/camera/autofocus", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    const d = await r.json();
+    if (d.ok && d.focus !== undefined) {
+      focusRange.value = String(d.focus);
+      document.getElementById("focusVal").textContent = String(d.focus);
+      try { localStorage.setItem("w737_cam_focus", String(d.focus)); } catch (err) {}
+      showToast(`Đã lấy nét (${d.focus})`);
+    } else {
+      showToast(d.error || "Lấy nét thất bại");
+    }
+  } catch (e) {
+    showToast("Lỗi kết nối lấy nét");
+  } finally {
+    afRunning = false;
+    if (ab) ab.classList.remove("active");
+    if (mb) mb.disabled = false;
+  }
 }
 
 const focusRange = document.getElementById("focusRange");
@@ -1649,6 +1903,20 @@ if "def set_camera_focus(" not in src:
     src = src.replace(anchor_fn, focus_fn + anchor_fn, 1)
     changed = True
 
+if "def trigger_camera_autofocus(" not in src:
+    autofocus_fn = (
+        'def trigger_camera_autofocus() -> dict[str, object]:\n'
+        '    rc, out, err = run_cmd(["/usr/local/sbin/w737-camera-ctl", "autofocus"], timeout=16)\n'
+        '    if out.strip():\n'
+        '        try:\n'
+        '            return json.loads(out)\n'
+        '        except Exception:\n'
+        '            pass\n'
+        '    return {"ok": rc == 0, "error": err}\n\n\n'
+    )
+    src = src.replace(anchor_fn, autofocus_fn + anchor_fn, 1)
+    changed = True
+
 if 'elif path == "/api/camera/capture":' not in src:
     old_post = (
         '        elif path == "/api/camera":\n'
@@ -1687,6 +1955,24 @@ if 'elif path == "/api/camera/focus":' not in src:
     if old_cap_post not in src:
         raise RuntimeError("CAMPATCH POST /api/camera/capture anchor missing")
     src = src.replace(old_cap_post, new_focus_post, 1)
+    changed = True
+
+if 'elif path == "/api/camera/autofocus":' not in src:
+    old_focus_post = (
+        '        elif path == "/api/camera/focus":\n'
+        '            val = int(body.get("value", 350))\n'
+        '            res = set_camera_focus(val)\n'
+        '            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)'
+    )
+    new_af_post = (
+        old_focus_post + '\n'
+        '        elif path == "/api/camera/autofocus":\n'
+        '            res = trigger_camera_autofocus()\n'
+        '            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)'
+    )
+    if old_focus_post not in src:
+        raise RuntimeError("CAMPATCH POST /api/camera/focus anchor missing")
+    src = src.replace(old_focus_post, new_af_post, 1)
     changed = True
 
 if 'pin = bool(body.get("pin", False))' not in src:

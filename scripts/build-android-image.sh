@@ -146,6 +146,12 @@ echo "${GB2_HW_SHA256}  ${ROOT_MNT}/tmp/gb2-hw.zip" | sha256sum -c -
 
 df -h "${ROOT_MNT}" "${ROOT_MNT}/boot/efi"
 
+echo "=== Bundling W737 enhancement & setup scripts into /usr/local/share/w737-scripts ==="
+mkdir -p "${ROOT_MNT}/usr/local/share/w737-scripts" "${ROOT_MNT}/usr/local/sbin"
+cp -f "${SCRIPT_DIR}"/w737-*.sh "${ROOT_MNT}/usr/local/share/w737-scripts/"
+chmod 0755 "${ROOT_MNT}/usr/local/share/w737-scripts"/w737-*.sh
+ln -sf /usr/local/share/w737-scripts/w737-setup-all.sh "${ROOT_MNT}/usr/local/sbin/w737-setup-all"
+
 echo "=== Writing chroot setup script ==="
 cat << 'CHROOTEOF' > "${ROOT_MNT}/tmp/chroot-setup.sh"
 #!/usr/bin/env bash
@@ -231,9 +237,11 @@ swap-priority = 100
 ZRAM
 
 cat << 'SYSCTL' > /etc/sysctl.d/99-zram-4gb.conf
-vm.swappiness = 100
-vm.vfs_cache_pressure = 50
+vm.swappiness = 130
+vm.vfs_cache_pressure = 80
 vm.page-cluster = 0
+vm.dirty_background_ratio = 5
+vm.dirty_ratio = 15
 SYSCTL
 
 cat << 'WDNET' > /etc/sysctl.d/99-waydroid-net.conf
@@ -2418,6 +2426,19 @@ systemctl enable \
   ssh.service
 
 systemctl disable NetworkManager-wait-online.service || true
+systemctl disable iio-sensor-proxy.service 2>/dev/null || true
+systemctl mask iio-sensor-proxy.service 2>/dev/null || true
+mkdir -p /etc/NetworkManager/conf.d /etc/systemd/journald.conf.d
+cat << 'NMWIFI' > /etc/NetworkManager/conf.d/99-w737-wifi-powersave.conf
+[connection]
+wifi.powersave = 3
+NMWIFI
+cat << 'JRNCONF' > /etc/systemd/journald.conf.d/99-w737-compact.conf
+[Journal]
+SystemMaxUse=32M
+RuntimeMaxUse=16M
+ForwardToSyslog=no
+JRNCONF
 if [[ -e /usr/lib/systemd/system/networking.service || -e /lib/systemd/system/networking.service ]]; then
   systemctl disable networking.service || true
 fi

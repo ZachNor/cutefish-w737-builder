@@ -36,3 +36,24 @@ Repository này dùng **GitHub Actions ARM64 native (`ubuntu-24.04-arm`)** để
 2. Bật máy và nhấn liên tục phím **`F10`** khi thấy logo Samsung → chọn **`UEFI: USB Hard Drive`**.
 3. Ở lần boot đầu tiên, `w737-firmware-sync` sẽ tự động đọc-chỉ 11 file firmware từ Windows `DriverStore`, cập nhật initramfs LZ4 (~15–25 giây) và **tự khởi động lại 1 lần**. Sau khi khởi động lại sẽ vào thẳng màn hình đăng nhập **Cutefish 1.0**:
    * **Tài khoản mặc định:** `cutefish` / **Mật khẩu:** `cutefish` (hãy đổi mật khẩu ngay bằng lệnh `passwd`).
+
+---
+
+## Gói tối ưu Android 13 Tablet (`Waydroid` + `W737` AIO)
+
+Ảnh **Android 13 Tablet** (`scripts/build-android-image.sh`) tích hợp sẵn toàn bộ bộ script tối ưu tại `/usr/local/share/w737-scripts/` (cùng lệnh `sudo w737-setup-all`). Sau khi khởi tạo Waydroid xong, chỉ cần chạy 1 lệnh:
+
+* **Cài đặt đầy đủ từ đầu (`--full`):**
+  ```bash
+  sudo w737-setup-all
+  ```
+* **Chỉ nâng cấp các tính năng mới trên máy đã cấu hình sẵn (`--upgrade`):**
+  ```bash
+  sudo w737-setup-all --upgrade
+  ```
+
+Các nâng cấp chính trong bộ script `w737-*.sh`:
+1. **Camera Kép + Contrast Auto-Focus (`scripts/w737-camera-bridge.sh`, `scripts/w737-native-camera-fix.sh`):** Hỗ trợ Pixel Camera PWA (`/camera`), bridge V4L2/HAL sang Android, và quét tương phản VCM `dw9807` (`w737-camera-ctl autofocus`, nút `AF` ngay trong Pixel Camera & W737 Control, tự lấy nét khi mở Camera Sau).
+2. **Độ sáng tự động thích ứng & Tối ưu Pin/RAM (`scripts/w737-power-tune.sh`):** ZRAM `zstd` tới 4 GiB (`vm.swappiness=130`), tắt `iio-sensor-proxy` dư thừa, bật Wi-Fi `power_save = 3`, giới hạn `journald`, và daemon `w737-autobrightness` (tự nhận cảm biến ALS IIO nếu kernel/DTB hỗ trợ hoặc dùng đường cong theo khung giờ + pin, không bao giờ bật sáng lại màn hình đã tắt đen, tự tạm dừng 30 phút nếu bạn chỉnh độ sáng bằng tay). Không giới hạn mức sạc pin và không bật `s2idle` khi gập nắp (tránh treo GPU Adreno 630 GMU).
+3. **Xoay tự do Android 13 (`scripts/w737-free-orientation.sh`):** Backport `services.jar` + cấu hình compat flags mặc định cho Facebook, Messenger và TikTok (`com.ss.android.ugc.trill`).
+4. **W737 Control nâng cao & Bảo mật (`scripts/w737-control-upgrade.sh`, `scripts/w737-security-harden.sh`):** Theo dõi dòng pin (mA), ZRAM/RAM/nhiệt độ SoC, bật/tắt Độ sáng tự động, nút `Lấy nét AF`, trình quản lý xoay tự do cho mọi app Android cài thêm, và công tắc bật/tắt SSH ngay trên trình duyệt Android (`http://192.168.240.1:8737`).

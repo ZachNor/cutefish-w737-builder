@@ -19,7 +19,7 @@ if [[ "${MODE}" == "--uninstall" ]]; then
   rm -f "${OUT_JAR}" "${OUT_ODEX}" "${OUT_VDEX}" "${OUT_ART}"
   rmdir -p --ignore-fail-on-non-empty "${OUT_OAT_DIR}" 2>/dev/null || true
   if waydroid status 2>/dev/null | grep -qi "RUNNING"; then
-    for pkg in com.facebook.katana com.facebook.orca; do
+    for pkg in com.facebook.katana com.facebook.orca com.ss.android.ugc.trill; do
       waydroid shell -- am compat reset --no-kill 265464455 "${pkg}" >/dev/null 2>&1 || true
       waydroid shell -- am compat reset --no-kill 265451093 "${pkg}" >/dev/null 2>&1 || true
     done
@@ -273,11 +273,11 @@ fi
 
 ls -la "${OUT_JAR}" "${OUT_ODEX}" "${OUT_VDEX}" "${OUT_ART}"
 
-echo "=== [4/4] Configuring orientation compat flags for Facebook & Messenger ==="
+echo "=== [4/4] Configuring orientation compat flags for Facebook, Messenger & TikTok ==="
 waydroid shell -- sh -c '
   wm fixed-to-user-rotation default
   wm set-ignore-orientation-request true
-  for pkg in com.facebook.katana com.facebook.orca; do
+  for pkg in com.facebook.katana com.facebook.orca com.ss.android.ugc.trill; do
     am compat enable --no-kill 174042936 "$pkg"
     am compat enable --no-kill 254631730 "$pkg"
     am compat enable --no-kill 273509367 "$pkg"
