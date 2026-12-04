@@ -276,7 +276,7 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
-echo "=== [1/3] Installing /usr/local/sbin/w737-autorotate (SLPI QRTR 400 daemon) ==="
+echo "=== [1/4] Installing /usr/local/sbin/w737-autorotate (SLPI QRTR 400 daemon) ==="
 cat << 'AUTOROTATED' > /usr/local/sbin/w737-autorotate
 #!/usr/bin/env python3
 """Sleep-aware Qualcomm SLPI (QRTR 400) hardware auto-rotate daemon for Galaxy Book2 SM-W737."""
@@ -751,7 +751,7 @@ ROTENV
   chmod 0644 /etc/default/w737-autorotate
 fi
 
-echo "=== [2/3] Installing & enabling w737-autorotate.service ==="
+echo "=== [2/4] Installing & enabling w737-autorotate.service ==="
 cat << 'ROTSVC' > /etc/systemd/system/w737-autorotate.service
 [Unit]
 Description=Galaxy Book2 W737 Qualcomm SLPI Hardware Auto-Rotate Daemon
@@ -777,7 +777,44 @@ if waydroid status 2>/dev/null | grep -qi "RUNNING"; then
   waydroid shell -- sh -c 'settings put system accelerometer_rotation 1' >/dev/null 2>&1 || true
 fi
 
-echo "=== [3/3] Status ==="
+echo "=== [3/4] Removing landscape-locking compat flags so Portrait apps fill 100% screen ==="
+python3 - << 'COMPATFIX'
+from pathlib import Path
+import py_compile
+import re
+
+p = Path("/usr/local/sbin/w737-battery-sync")
+if p.is_file():
+    src = p.read_text(encoding="utf-8")
+    bad_flags = (
+        "OVERRIDE_ANY_ORIENTATION",
+        "OVERRIDE_UNDEFINED_ORIENTATION_TO_NOSENSOR",
+        "OVERRIDE_USE_DISPLAY_LANDSCAPE_NATURAL_ORIENTATION",
+    )
+    updated = src
+    for flag in bad_flags:
+        updated = re.sub(rf'^[ \t]*"{re.escape(flag)}",?\r?\n', "", updated, flags=re.M)
+    if updated != src:
+        p.write_text(updated, encoding="utf-8", newline="\n")
+        py_compile.compile(str(p), doraise=True)
+        print(f"Cleaned landscape-only compat flags in {p}")
+COMPATFIX
+
+systemctl restart w737-battery-sync.service 2>/dev/null || true
+
+if waydroid status 2>/dev/null | grep -qi "RUNNING"; then
+  waydroid shell -- sh -c '
+    for pkg in $(pm list packages -3 2>/dev/null | sed "s/^package://"); do
+      [ "${pkg}" = "com.w737.control" ] && continue
+      am compat reset OVERRIDE_ANY_ORIENTATION "${pkg}" >/dev/null 2>&1 || true
+      am compat reset OVERRIDE_UNDEFINED_ORIENTATION_TO_NOSENSOR "${pkg}" >/dev/null 2>&1 || true
+      am compat reset OVERRIDE_USE_DISPLAY_LANDSCAPE_NATURAL_ORIENTATION "${pkg}" >/dev/null 2>&1 || true
+    done
+  ' || true
+  echo "Reset landscape-forcing compat flags for existing 3rd-party Android apps."
+fi
+
+echo "=== [4/4] Status ==="
 sleep 1
 systemctl is-active w737-autorotate.service
 journalctl -u w737-autorotate.service -n 10 --no-pager || true
