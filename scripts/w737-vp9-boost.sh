@@ -274,7 +274,7 @@ mkdir -p "${OVERLAY_VENDOR}/lib"
 install -m 0644 "${BUILD_DIR}/libstagefrighthw.so" "${OUT_SO}"
 ls -lh "${OUT_SO}"
 
-echo "=== [3/4] Registering OMX.qcom.video.decoder.vp9, H.264 720p30 cap & SM-T870/release-keys props ==="
+echo "=== [3/4] Registering OMX.qcom.video.decoder.vp9 & cleaning spoofed build props ==="
 python3 - << 'VP9XMLPATCH'
 import os
 from pathlib import Path
@@ -337,9 +337,9 @@ if vid_src.is_file():
         vid_xml,
         "OMX.google.h264.decoder",
         [
-            (r'<Limit\s+name="size"\s+min="2x2"\s+max="[^"]+"\s*/>', '<Limit name="size" min="2x2" max="1280x1280" />'),
-            (r'<Limit\s+name="block-count"\s+range="[^"]+"\s*/>', '<Limit name="block-count" range="1-3600" />'),
-            (r'<Limit\s+name="blocks-per-second"\s+range="[^"]+"\s*/>', '<Limit name="blocks-per-second" range="1-120000" />'),
+            (r'<Limit\s+name="size"\s+min="2x2"\s+max="[^"]+"\s*/>', '<Limit name="size" min="2x2" max="4080x4080" />'),
+            (r'<Limit\s+name="block-count"\s+range="[^"]+"\s*/>', '<Limit name="block-count" range="1-32768" />'),
+            (r'<Limit\s+name="blocks-per-second"\s+range="[^"]+"\s*/>', '<Limit name="blocks-per-second" range="1-1966080" />'),
         ],
     )
     vid_xml = _patch_codec(
@@ -390,64 +390,53 @@ python3 - << 'VP9PROPPATCH'
 from pathlib import Path
 import re
 
-FINGERPRINT = "samsung/gts7lwifixx/gts7lwifi:13/TP1A.220624.014/T870XXS4DWI1:user/release-keys"
-ID_PROPS = {
-    "ro.product.brand": "samsung",
-    "ro.product.manufacturer": "samsung",
-    "ro.product.model": "SM-T870",
-    "ro.product.device": "gts7lwifi",
-    "ro.product.name": "gts7lwifixx",
-    "ro.product.system.brand": "samsung",
-    "ro.product.system.manufacturer": "samsung",
-    "ro.product.system.model": "SM-T870",
-    "ro.product.system.device": "gts7lwifi",
-    "ro.product.system.name": "gts7lwifixx",
-    "ro.product.vendor.brand": "samsung",
-    "ro.product.vendor.manufacturer": "samsung",
-    "ro.product.vendor.model": "SM-T870",
-    "ro.product.vendor.device": "gts7lwifi",
-    "ro.product.vendor.name": "gts7lwifixx",
-    "ro.build.product": "gts7lwifi",
-    "ro.build.fingerprint": FINGERPRINT,
-    "ro.system.build.fingerprint": FINGERPRINT,
-    "ro.vendor.build.fingerprint": FINGERPRINT,
-    "ro.build.tags": "release-keys",
-    "ro.system.build.tags": "release-keys",
-    "ro.vendor.build.tags": "release-keys",
-    "ro.build.type": "user",
-    "ro.system.build.type": "user",
-    "ro.vendor.build.type": "user",
-    "ro.build.characteristics": "tablet",
-    "ro.soc.manufacturer": "Qualcomm",
-    "ro.soc.model": "SDM850",
+REMOVE_PROPS = {
+    "ro.product.brand",
+    "ro.product.manufacturer",
+    "ro.product.model",
+    "ro.product.device",
+    "ro.product.name",
+    "ro.product.system.brand",
+    "ro.product.system.manufacturer",
+    "ro.product.system.model",
+    "ro.product.system.device",
+    "ro.product.system.name",
+    "ro.product.vendor.brand",
+    "ro.product.vendor.manufacturer",
+    "ro.product.vendor.model",
+    "ro.product.vendor.device",
+    "ro.product.vendor.name",
+    "ro.build.product",
+    "ro.build.fingerprint",
+    "ro.system.build.fingerprint",
+    "ro.vendor.build.fingerprint",
+    "ro.build.tags",
+    "ro.system.build.tags",
+    "ro.vendor.build.tags",
+    "ro.build.type",
+    "ro.system.build.type",
+    "ro.vendor.build.type",
+    "ro.build.characteristics",
+    "ro.soc.manufacturer",
+    "ro.soc.model",
 }
 
 prop_path = Path("/var/lib/waydroid/waydroid_base.prop")
 if prop_path.is_file():
     lines = prop_path.read_text(encoding="utf-8").splitlines()
-    seen: set[str] = set()
     out: list[str] = []
     changed = False
     for line in lines:
         s = line.strip()
         if "=" in s and not s.startswith("#"):
-            k, _v = s.split("=", 1)
-            k = k.strip()
-            if k in ID_PROPS:
-                target = f"{k}={ID_PROPS[k]}"
-                if line != target:
-                    changed = True
-                out.append(target)
-                seen.add(k)
+            k = s.split("=", 1)[0].strip()
+            if k in REMOVE_PROPS:
+                changed = True
                 continue
         out.append(line)
-    for k, v in ID_PROPS.items():
-        if k not in seen:
-            out.append(f"{k}={v}")
-            changed = True
     if changed:
-        prop_path.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
-        print(f"Updated {prop_path} with Samsung/Qualcomm SDM850 identity props")
+        prop_path.write_text("\n".join(out) + ("\n" if out else ""), encoding="utf-8", newline="\n")
+        print(f"Cleaned spoofed build/identity props from {prop_path}")
 
 init_path = Path("/usr/local/sbin/w737-waydroid-init")
 if init_path.is_file():
@@ -455,28 +444,20 @@ if init_path.is_file():
     m = re.search(r"(desired\s*=\s*\{)(.*?)(\n[ \t]*\})", src, flags=re.S)
     if m:
         body = m.group(2)
-        indent = re.search(r'\n([ \t]+)"', body)
-        pad = indent.group(1) if indent else "    "
-        new_body = body
-        for k, v in ID_PROPS.items():
-            if f'"{k}":' in new_body:
-                new_body = re.sub(
-                    rf'("{re.escape(k)}"\s*:\s*)"[^"]*"',
-                    rf'\1"{v}"',
-                    new_body,
-                    count=1,
-                )
-            else:
-                if not new_body.endswith("\n"):
-                    new_body += "\n"
-                new_body += f'{pad}"{k}": "{v}",\n'
-        if new_body != body:
+        kept: list[str] = []
+        changed = False
+        for line in body.splitlines(keepends=True):
+            km = re.match(r'^\s*"([^"]+)"\s*:', line)
+            if km and km.group(1) in REMOVE_PROPS:
+                changed = True
+                continue
+            kept.append(line)
+        new_body = "".join(kept).rstrip("\n")
+        if changed and new_body != body:
             init_path.write_text(src[:m.start(2)] + new_body + src[m.end(2):], encoding="utf-8", newline="\n")
-            print(f"Updated {init_path} desired property map")
+            print(f"Cleaned spoofed build/identity props from {init_path}")
 VP9PROPPATCH
-
-waydroid shell -- sh -c 'am force-stop com.google.android.youtube; rm -rf /data/data/com.google.android.youtube/cache/* /data/data/com.google.android.youtube/code_cache/* /data/data/com.google.android.youtube/files/cfg/* /data/data/com.google.android.youtube/files/innertube/*' 2>/dev/null || true
 
 echo "=== [4/4] Done ==="
 echo "Installed /var/lib/waydroid/overlay/vendor/lib/libstagefrighthw.so (OMX.qcom.video.decoder.vp9)"
-echo "Reboot once ('sudo reboot') so Waydroid mounts the new vendor overlay and identity props."
+echo "Reboot once ('sudo reboot') so Waydroid mounts the clean vendor overlay and stock build props."
