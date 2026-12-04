@@ -6,10 +6,14 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
-echo "=== [1/3] Checking ecj & dx toolchain for Android SurfaceControl overlay ==="
-if ! command -v ecj >/dev/null 2>&1 || ! command -v dx >/dev/null 2>&1; then
+echo "=== [1/3] Checking javac + Google D8 toolchain for Android SurfaceControl overlay ==="
+if dpkg -s dx >/dev/null 2>&1 || dpkg -s ecj >/dev/null 2>&1; then
+  DEBIAN_FRONTEND=noninteractive apt-get purge -y dx ecj >/dev/null 2>&1 || true
+  DEBIAN_FRONTEND=noninteractive apt-get autoremove -y >/dev/null 2>&1 || true
+fi
+if ! command -v javac >/dev/null 2>&1 || ! command -v java >/dev/null 2>&1; then
   DEBIAN_FRONTEND=noninteractive apt-get update -qq
-  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ecj dx
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends default-jdk-headless
 fi
 
 echo "=== [2/3] Building /usr/local/lib/w737-hover.dex ==="
@@ -21,7 +25,8 @@ mkdir -p \
   "${BUILD}/stubs/android/view" \
   "${BUILD}/stubs_out" \
   "${BUILD}/src" \
-  "${BUILD}/app_out"
+  "${BUILD}/app_out" \
+  "${BUILD}/dex_out"
 
 cat << 'JAVA' > "${BUILD}/stubs/android/graphics/PixelFormat.java"
 package android.graphics;
@@ -326,14 +331,15 @@ public class W737HoverOverlay {
 }
 JAVA
 
-ecj -8 -source 1.8 -target 1.8 -d "${BUILD}/stubs_out" \
+curl -fsSL --retry 3 "https://dl.google.com/dl/android/maven2/com/android/tools/r8/8.7.18/r8-8.7.18.jar" -o "${BUILD}/r8.jar"
+javac --release 11 -d "${BUILD}/stubs_out" \
   $(find "${BUILD}/stubs" -name '*.java' | sort)
-ecj -8 -source 1.8 -target 1.8 -cp "${BUILD}/stubs_out" -d "${BUILD}/app_out" \
+javac --release 11 -cp "${BUILD}/stubs_out" -d "${BUILD}/app_out" \
   "${BUILD}/src/W737HoverOverlay.java"
 
+java -cp "${BUILD}/r8.jar" com.android.tools.r8.D8 --min-api 29 --output "${BUILD}/dex_out" "${BUILD}/app_out"/*.class
 mkdir -p /usr/local/lib
-dx --dex --output=/usr/local/lib/w737-hover.dex "${BUILD}/app_out"
-chmod 0644 /usr/local/lib/w737-hover.dex
+install -m 0644 "${BUILD}/dex_out/classes.dex" /usr/local/lib/w737-hover.dex
 ls -lh /usr/local/lib/w737-hover.dex
 
 echo "=== [3/3] Testing hover overlay in Waydroid & restarting w737-spen-bridge ==="
