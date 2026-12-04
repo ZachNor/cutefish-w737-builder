@@ -11,13 +11,13 @@ mkdir -p /etc/systemd /etc/sysctl.d
 
 cat << 'ZRAMCONF' > /etc/systemd/zram-generator.conf
 [zram0]
-zram-size = ram
+zram-size = ram / 2
 compression-algorithm = lz4
 ZRAMCONF
 
 cat << 'VMCONF' > /etc/sysctl.d/99-w737-vm.conf
-vm.swappiness = 100
-vm.vfs_cache_pressure = 50
+vm.swappiness = 45
+vm.vfs_cache_pressure = 80
 vm.page-cluster = 0
 VMCONF
 sysctl -p /etc/sysctl.d/99-w737-vm.conf >/dev/null 2>&1 || true
@@ -29,16 +29,18 @@ from pathlib import Path
 import re
 
 BOOST_PROPS = {
-    "ro.lmk.use_psi": "true",
-    "ro.lmk.kill_heaviest_task": "false",
-    "ro.lmk.swap_free_low_percentage": "10",
-    "ro.lmk.critical_upgrade": "true",
-    "ro.surface_flinger.use_content_detection_for_refresh_rate": "false",
-    "ro.surface_flinger.enable_frame_rate_override": "false",
-    "debug.sf.latch_unsignaled": "1",
-    "debug.sf.enable_hwc_vds": "1",
     "persist.sys.fflag.override.settings_enable_monitor_phantom_procs": "false",
     "persist.debug.input.force_enable_stylus_pointer_icon": "true",
+}
+REMOVE_PROPS = {
+    "ro.lmk.use_psi",
+    "ro.lmk.kill_heaviest_task",
+    "ro.lmk.swap_free_low_percentage",
+    "ro.lmk.critical_upgrade",
+    "ro.surface_flinger.use_content_detection_for_refresh_rate",
+    "ro.surface_flinger.enable_frame_rate_override",
+    "debug.sf.latch_unsignaled",
+    "debug.sf.enable_hwc_vds",
 }
 
 prop_path = Path("/var/lib/waydroid/waydroid_base.prop")
@@ -52,6 +54,9 @@ if prop_path.is_file():
         if "=" in s and not s.startswith("#"):
             k, _v = s.split("=", 1)
             k = k.strip()
+            if k in REMOVE_PROPS:
+                changed = True
+                continue
             if k in BOOST_PROPS:
                 target = f"{k}={BOOST_PROPS[k]}"
                 if line != target:
@@ -66,7 +71,7 @@ if prop_path.is_file():
             changed = True
     if changed:
         prop_path.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
-        print(f"Updated {prop_path} with LMK + SurfaceFlinger boost properties")
+        print(f"Updated {prop_path} with lean S-Pen/PiP properties")
 
 init_path = Path("/usr/local/sbin/w737-waydroid-init")
 if init_path.is_file():
@@ -77,6 +82,12 @@ if init_path.is_file():
         indent = re.search(r'\n([ \t]+)"', body)
         pad = indent.group(1) if indent else "    "
         new_body = body
+        for rk in REMOVE_PROPS:
+            new_body = re.sub(
+                rf'[ \t]*"{re.escape(rk)}"\s*:\s*"[^"]*",?\r?\n?',
+                "",
+                new_body,
+            )
         for k, v in BOOST_PROPS.items():
             if f'"{k}":' in new_body:
                 new_body = re.sub(
@@ -140,9 +151,48 @@ updated = updated.replace(
     '                capture_output=True,\n                timeout=15,\n                check=False,',
     1,
 )
+new_wr_fn = (
+    '_WAYDROID_PID_CACHE: list[int | None] = [None]\n\n\n'
+    'def waydroid_running() -> bool:\n'
+    '    pid = _WAYDROID_PID_CACHE[0]\n'
+    '    if pid is not None:\n'
+    '        try:\n'
+    '            if Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="ignore").strip():\n'
+    '                return True\n'
+    '        except OSError:\n'
+    '            pass\n'
+    '        _WAYDROID_PID_CACHE[0] = None\n'
+    '    try:\n'
+    '        r = subprocess.run(\n'
+    '            ["lxc-info", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "-pH"],\n'
+    '            capture_output=True,\n'
+    '            text=True,\n'
+    '            timeout=3,\n'
+    '            check=False,\n'
+    '        )\n'
+    '        txt = r.stdout.strip()\n'
+    '        if r.returncode == 0 and txt.isdigit() and int(txt) > 0:\n'
+    '            _WAYDROID_PID_CACHE[0] = int(txt)\n'
+    '            return True\n'
+    '    except Exception:\n'
+    '        pass\n'
+    '    return False'
+)
+
+updated = re.sub(
+    r"(?:_WAYDROID_PID_CACHE[^\n]*\n+)?def waydroid_running\(\) -> bool:.*?(?=\n\n\ndef sync_tablet_compat\()",
+    new_wr_fn,
+    updated,
+    count=1,
+    flags=re.S,
+)
+updated = re.sub(r"(core != last_core or \(now - last_sync_at\) >= )60\.0\b", r"\g<1>120.0", updated)
+updated = re.sub(r"(if not global_done or \(now - last_compat_at\) >= )20\.0\b", r"\g<1>300.0", updated)
+updated = re.sub(r"([ \t]*)time\.sleep\(10\.0\)", r"\g<1>time.sleep(30.0)", updated)
+
 if updated != src:
     p.write_text(updated, encoding="utf-8", newline="\n")
-    print("Patched w737-battery-sync with PiP keepalive, 30m screen timeout, whitelist & 0.85x scale")
+    print("Patched w737-battery-sync with PiP keepalive, low-overhead PID check & 0.85x scale")
 BATSYNCPATCH
 fi
 
@@ -405,6 +455,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import stat
 import subprocess
 import threading
 import time
@@ -952,16 +1003,29 @@ class PalmRejectRouter:
         self.frame_slot_order.clear()
 
 
-def _waydroid_running() -> bool:
+def _waydroid_container_pid() -> int | None:
     try:
-        r = subprocess.run(["waydroid", "status"], capture_output=True, text=True, timeout=4, check=False)
-        return "RUNNING" in r.stdout
+        r = subprocess.run(
+            ["lxc-info", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "-pH"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        txt = r.stdout.strip()
+        if r.returncode == 0 and txt.isdigit() and int(txt) > 0:
+            return int(txt)
     except Exception:
-        return False
+        pass
+    return None
+
+
+def _pid_alive(pid: int | None) -> bool:
+    return pid is not None and Path(f"/proc/{pid}/comm").is_file()
 
 
 def _cleanup_waydroid_nodes(ev_nodes: list[str]) -> None:
-    if not ev_nodes or not _waydroid_running():
+    if not ev_nodes or _waydroid_container_pid() is None:
         return
     try:
         subprocess.run(["waydroid", "shell", "--", "rm", "-f", *ev_nodes], capture_output=True, timeout=4, check=False)
@@ -972,6 +1036,7 @@ def _cleanup_waydroid_nodes(ev_nodes: list[str]) -> None:
 def _waydroid_input_watcher(router: PalmRejectRouter, stop_evt: threading.Event) -> None:
     attached: dict[str, tuple[int, int]] = {}
     targets = ("W737 S Pen Stylus", "W737 Touch Proxy")
+    container_pid: int | None = None
 
     while not stop_evt.is_set():
         nodes: list[tuple[str, str, int, int]] = []
@@ -991,7 +1056,9 @@ def _waydroid_input_watcher(router: PalmRejectRouter, stop_evt: threading.Event)
             stop_evt.wait(2.0)
             continue
 
-        if not _waydroid_running():
+        if not _pid_alive(container_pid):
+            container_pid = _waydroid_container_pid()
+        if container_pid is None:
             router.native_stylus_ready = False
             attached.clear()
             stop_evt.wait(2.0)
@@ -999,23 +1066,21 @@ def _waydroid_input_watcher(router: PalmRejectRouter, stop_evt: threading.Event)
 
         current_map = {ev_p: (mj, mn) for _, ev_p, mj, mn in nodes}
         if attached == current_map:
-            checks = " && ".join(
-                f'[ "$(stat -c \'%t:%T\' {ev_p} 2>/dev/null)" = "$(printf \'%x:%x\' {mj} {mn})" ]'
-                for _, ev_p, mj, mn in nodes
-            )
-            try:
-                r_chk = subprocess.run(
-                    ["waydroid", "shell", "--", "sh", "-c", checks],
-                    capture_output=True,
-                    timeout=5,
-                    check=False,
-                )
-                if r_chk.returncode == 0:
-                    stop_evt.wait(15.0)
-                    continue
-            except Exception:
-                pass
+            all_ok = True
+            for _, ev_p, mj, mn in nodes:
+                try:
+                    c_st = os.stat(f"/proc/{container_pid}/root{ev_p}")
+                    if not stat.S_ISCHR(c_st.st_mode) or (os.major(c_st.st_rdev), os.minor(c_st.st_rdev)) != (mj, mn):
+                        all_ok = False
+                        break
+                except OSError:
+                    all_ok = False
+                    break
+            if all_ok:
+                stop_evt.wait(30.0)
+                continue
             attached.clear()
+            container_pid = None
 
         setup_cmds = []
         for _, ev_p, mj, mn in nodes:
@@ -1044,7 +1109,7 @@ def _waydroid_input_watcher(router: PalmRejectRouter, stop_evt: threading.Event)
             router.native_stylus_ready = ("W737 S Pen Stylus" in out)
             if all(label in out for label, _, _, _ in nodes):
                 attached = current_map
-                stop_evt.wait(15.0)
+                stop_evt.wait(30.0)
                 continue
         except Exception:
             router.native_stylus_ready = False

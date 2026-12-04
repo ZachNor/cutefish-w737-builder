@@ -68,6 +68,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import stat
 import subprocess
 import threading
 import time
@@ -615,16 +616,29 @@ class PalmRejectRouter:
         self.frame_slot_order.clear()
 
 
-def _waydroid_running() -> bool:
+def _waydroid_container_pid() -> int | None:
     try:
-        r = subprocess.run(["waydroid", "status"], capture_output=True, text=True, timeout=4, check=False)
-        return "RUNNING" in r.stdout
+        r = subprocess.run(
+            ["lxc-info", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "-pH"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        txt = r.stdout.strip()
+        if r.returncode == 0 and txt.isdigit() and int(txt) > 0:
+            return int(txt)
     except Exception:
-        return False
+        pass
+    return None
+
+
+def _pid_alive(pid: int | None) -> bool:
+    return pid is not None and Path(f"/proc/{pid}/comm").is_file()
 
 
 def _cleanup_waydroid_nodes(ev_nodes: list[str]) -> None:
-    if not ev_nodes or not _waydroid_running():
+    if not ev_nodes or _waydroid_container_pid() is None:
         return
     try:
         subprocess.run(["waydroid", "shell", "--", "rm", "-f", *ev_nodes], capture_output=True, timeout=4, check=False)
@@ -635,6 +649,7 @@ def _cleanup_waydroid_nodes(ev_nodes: list[str]) -> None:
 def _waydroid_input_watcher(router: PalmRejectRouter, stop_evt: threading.Event) -> None:
     attached: dict[str, tuple[int, int]] = {}
     targets = ("W737 S Pen Stylus", "W737 Touch Proxy")
+    container_pid: int | None = None
 
     while not stop_evt.is_set():
         nodes: list[tuple[str, str, int, int]] = []
@@ -654,7 +669,9 @@ def _waydroid_input_watcher(router: PalmRejectRouter, stop_evt: threading.Event)
             stop_evt.wait(2.0)
             continue
 
-        if not _waydroid_running():
+        if not _pid_alive(container_pid):
+            container_pid = _waydroid_container_pid()
+        if container_pid is None:
             router.native_stylus_ready = False
             attached.clear()
             stop_evt.wait(2.0)
@@ -662,23 +679,21 @@ def _waydroid_input_watcher(router: PalmRejectRouter, stop_evt: threading.Event)
 
         current_map = {ev_p: (mj, mn) for _, ev_p, mj, mn in nodes}
         if attached == current_map:
-            checks = " && ".join(
-                f'[ "$(stat -c \'%t:%T\' {ev_p} 2>/dev/null)" = "$(printf \'%x:%x\' {mj} {mn})" ]'
-                for _, ev_p, mj, mn in nodes
-            )
-            try:
-                r_chk = subprocess.run(
-                    ["waydroid", "shell", "--", "sh", "-c", checks],
-                    capture_output=True,
-                    timeout=5,
-                    check=False,
-                )
-                if r_chk.returncode == 0:
-                    stop_evt.wait(15.0)
-                    continue
-            except Exception:
-                pass
+            all_ok = True
+            for _, ev_p, mj, mn in nodes:
+                try:
+                    c_st = os.stat(f"/proc/{container_pid}/root{ev_p}")
+                    if not stat.S_ISCHR(c_st.st_mode) or (os.major(c_st.st_rdev), os.minor(c_st.st_rdev)) != (mj, mn):
+                        all_ok = False
+                        break
+                except OSError:
+                    all_ok = False
+                    break
+            if all_ok:
+                stop_evt.wait(30.0)
+                continue
             attached.clear()
+            container_pid = None
 
         setup_cmds = []
         for _, ev_p, mj, mn in nodes:
@@ -707,7 +722,7 @@ def _waydroid_input_watcher(router: PalmRejectRouter, stop_evt: threading.Event)
             router.native_stylus_ready = ("W737 S Pen Stylus" in out)
             if all(label in out for label, _, _, _ in nodes):
                 attached = current_map
-                stop_evt.wait(15.0)
+                stop_evt.wait(30.0)
                 continue
         except Exception:
             router.native_stylus_ready = False
@@ -1429,12 +1444,33 @@ def read_battery_state() -> tuple[int, int, int, int | None, int | None] | None:
     return (cap, st_code, ac_on, temp_val, volt_mv)
 
 
+_WAYDROID_PID_CACHE: list[int | None] = [None]
+
+
 def waydroid_running() -> bool:
+    pid = _WAYDROID_PID_CACHE[0]
+    if pid is not None:
+        try:
+            if Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="ignore").strip():
+                return True
+        except OSError:
+            pass
+        _WAYDROID_PID_CACHE[0] = None
     try:
-        r = subprocess.run(["waydroid", "status"], capture_output=True, text=True, timeout=4, check=False)
-        return "RUNNING" in r.stdout
+        r = subprocess.run(
+            ["lxc-info", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "-pH"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        txt = r.stdout.strip()
+        if r.returncode == 0 and txt.isdigit() and int(txt) > 0:
+            _WAYDROID_PID_CACHE[0] = int(txt)
+            return True
     except Exception:
-        return False
+        pass
+    return False
 
 
 def sync_tablet_compat(global_done: bool, applied: set[str]) -> tuple[bool, set[str], int]:
@@ -1530,7 +1566,7 @@ def main() -> None:
         if state is not None:
             cap, st_code, ac_on, temp_val, volt_mv = state
             core = (cap, st_code, ac_on)
-            if core != last_core or (now - last_sync_at) >= 60.0:
+            if core != last_core or (now - last_sync_at) >= 120.0:
                 cmds = [
                     "dumpsys battery set present 1",
                     f"dumpsys battery set level {cap}",
@@ -1555,11 +1591,11 @@ def main() -> None:
                 except Exception:
                     pass
 
-        if not global_done or (now - last_compat_at) >= 20.0:
+        if not global_done or (now - last_compat_at) >= 300.0:
             global_done, applied, _ = sync_tablet_compat(global_done, applied)
             last_compat_at = now
 
-        time.sleep(10.0)
+        time.sleep(30.0)
 
 
 if __name__ == "__main__":
