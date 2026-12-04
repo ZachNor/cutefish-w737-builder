@@ -884,9 +884,9 @@ if waydroid status 2>/dev/null | grep -qi RUNNING; then
   waydroid shell -- sh -c 'am force-stop com.facebook.katana; am force-stop com.facebook.orca' >/dev/null 2>&1 || true
   waydroid shell -- locksettings set-disabled false >/dev/null 2>&1 || true
   for k in window_animation_scale transition_animation_scale animator_duration_scale; do
-    waydroid shell -- settings put global "$k" 0.5 >/dev/null 2>&1 || true
+    waydroid shell -- settings put global "$k" 0.85 >/dev/null 2>&1 || true
   done
-  echo "Enabled native Android lockscreen + 0.5x animation scale + tablet full-screen compat"
+  echo "Enabled native Android lockscreen + 0.85x animation scale + tablet full-screen compat"
 fi
 
 systemctl daemon-reload

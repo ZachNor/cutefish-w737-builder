@@ -25,6 +25,7 @@ KERNEL=="video20", MODE="0666"
 UDEVRULE
 
 [[ -x /usr/local/sbin/w737-camera-ctl ]] && /usr/local/sbin/w737-camera-ctl stop >/dev/null 2>&1 || true
+systemctl stop w737-camera-autod.service 2>/dev/null || true
 pkill -x gst-launch-1.0 2>/dev/null || true
 
 V4L2_VER="$(python3 - << 'V4L2PATCH'
@@ -80,18 +81,22 @@ if waydroid status 2>/dev/null | grep -qi "RUNNING"; then
   waydroid shell -- chmod 0666 /dev/video20 >/dev/null 2>&1 || true
 fi
 
-echo "=== [2/4] Installing /usr/local/sbin/w737-camera-ctl ==="
+echo "=== [2/4] Installing /usr/local/sbin/w737-camera-ctl & w737-camera-autod ==="
 cat << 'CAMCTL' > /usr/local/sbin/w737-camera-ctl
 #!/usr/bin/env python3
-"""On-demand Galaxy Book2 Front (s5k5e3yx) / Back (s5k4h5yc) MJPEG camera bridge to /dev/video20."""
+"""On-demand Galaxy Book2 Front (s5k5e3yx) / Back (s5k4h5yc) MJPEG camera bridge + auto-daemon for /dev/video20."""
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
+import re
 import signal
+import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 CAMERAS = {
@@ -111,12 +116,14 @@ CAMERAS = {
     },
 }
 DEV = "/dev/video20"
+SOCK_PATH = Path("/run/w737-camera.sock")
 PID_FILE = Path("/run/w737-camera.pid")
 MODE_FILE = Path("/run/w737-camera.mode")
 FRAME_FILE = Path("/run/w737-camera-frame.jpg")
 FRAME_TMP = Path("/run/w737-camera-frame.tmp")
 LOG_FILE = Path("/tmp/w737-camera.log")
 FOCUS_FILE = Path("/var/lib/w737-camera-focus")
+PREF_FILE = Path("/var/lib/w737-camera-default-mode")
 
 VIDIOC_S_FMT = 0xC0D05605
 VIDIOC_S_PARM = 0xC0CC5616
@@ -125,6 +132,9 @@ V4L2_PIX_FMT_MJPEG = 0x47504A4D
 V4L2_FIELD_NONE = 1
 V4L2_COLORSPACE_JPEG = 7
 V4L2_CAP_TIMEPERFRAME = 0x1000
+
+OPEN_RE = re.compile(r"\bCamera\s+120\s*:\s*Opened\b|Opening camera\s+120\b", re.I)
+CLOSE_RE = re.compile(r"\bClosed Camera\s+120\b|\bdisconnect\b.*\bcamera\s+120\b", re.I)
 
 
 def waydroid_running() -> bool:
@@ -135,9 +145,11 @@ def waydroid_running() -> bool:
         return False
 
 
-def restart_android_camera_hal() -> None:
-    if not waydroid_running():
-        return
+def ensure_waydroid_video_node() -> bool:
+    """Ensure /dev/video20 exists in Waydroid container; return True if newly bound."""
+    if not waydroid_running() or not Path(DEV).exists():
+        return False
+    newly_bound = False
     try:
         r = subprocess.run(["waydroid", "shell", "--", "test", "-e", DEV], capture_output=True, timeout=4, check=False)
         if r.returncode != 0:
@@ -147,6 +159,23 @@ def restart_android_camera_hal() -> None:
                 timeout=5,
                 check=False,
             )
+            newly_bound = True
+        subprocess.run(
+            ["waydroid", "shell", "--", "chmod", "0666", DEV],
+            capture_output=True,
+            timeout=4,
+            check=False,
+        )
+    except Exception:
+        pass
+    return newly_bound
+
+
+def restart_android_camera_hal() -> None:
+    if not waydroid_running():
+        return
+    try:
+        ensure_waydroid_video_node()
         subprocess.run(
             [
                 "waydroid", "shell", "--", "sh", "-c",
@@ -162,228 +191,68 @@ def restart_android_camera_hal() -> None:
         pass
 
 
-def get_status() -> dict[str, object]:
-    if PID_FILE.is_file():
-        try:
-            pid = int(PID_FILE.read_text(encoding="utf-8").strip())
-            if Path(f"/proc/{pid}").is_dir():
-                mode = MODE_FILE.read_text(encoding="utf-8").strip() if MODE_FILE.is_file() else "unknown"
-                if mode not in CAMERAS:
-                    mode = "front"
-                return {"mode": mode, "running": True, "pid": pid, "has_frame": FRAME_FILE.is_file()}
-        except (OSError, ValueError):
-            pass
-    return {"mode": "off", "running": False, "has_frame": False}
-
-
-def _kill_pid(pid: int, sig: int) -> None:
+def load_preferred_mode() -> str:
     try:
-        os.killpg(pid, sig)
+        val = PREF_FILE.read_text(encoding="utf-8").strip()
+        if val in CAMERAS:
+            return val
     except OSError:
-        try:
-            os.kill(pid, sig)
-        except OSError:
-            pass
+        pass
+    return "front"
 
 
-def stop_camera(restart_hal: bool = False) -> dict[str, object]:
-    if PID_FILE.is_file():
-        try:
-            pid = int(PID_FILE.read_text(encoding="utf-8").strip())
-            _kill_pid(pid, signal.SIGTERM)
-            deadline = time.monotonic() + 1.5
-            while time.monotonic() < deadline and Path(f"/proc/{pid}").is_dir():
-                time.sleep(0.1)
-            if Path(f"/proc/{pid}").is_dir():
-                _kill_pid(pid, signal.SIGKILL)
-        except (OSError, ValueError):
-            pass
-    subprocess.run(["pkill", "-x", "gst-launch-1.0"], capture_output=True, check=False)
-    PID_FILE.unlink(missing_ok=True)
-    MODE_FILE.unlink(missing_ok=True)
-    FRAME_FILE.unlink(missing_ok=True)
-    FRAME_TMP.unlink(missing_ok=True)
-    if restart_hal:
-        restart_android_camera_hal()
-    return {"ok": True, "mode": "off", "running": False}
-
-
-def stream_camera(mode: str) -> int:
+def save_preferred_mode(mode: str) -> None:
     if mode not in CAMERAS:
-        return 1
-    cfg = CAMERAS[mode]
-    v4l_fd: int | None = None
-    vcm_fd: int | None = None
+        return
     try:
-        v4l_fd = os.open(DEV, os.O_RDWR)
+        PREF_FILE.parent.mkdir(parents=True, exist_ok=True)
+        PREF_FILE.write_text(f"{mode}\n", encoding="utf-8")
     except OSError:
-        v4l_fd = None
-    if mode == "back":
-        vcm_dev = find_vcm_subdev()
-        if vcm_dev:
-            try:
-                vcm_fd = os.open(vcm_dev, os.O_RDWR)
-            except OSError:
-                vcm_fd = None
-            set_focus(load_saved_focus())
-    proc: subprocess.Popen[bytes] | None = None
-    stopping = False
+        pass
 
-    def _on_stop(_signum: int, _frame: object) -> None:
-        nonlocal stopping
-        stopping = True
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
 
-    signal.signal(signal.SIGTERM, _on_stop)
-    signal.signal(signal.SIGINT, _on_stop)
-
+def make_dark_jpeg(w: int = 1440, h: int = 1080) -> bytes:
     try:
-        if v4l_fd is not None:
-            fmt = struct.pack(
-                "<IIIIIIIII172s",
-                V4L2_BUF_TYPE_VIDEO_OUTPUT,
-                0,
-                cfg["out_w"],
-                cfg["out_h"],
-                V4L2_PIX_FMT_MJPEG,
-                V4L2_FIELD_NONE,
-                0,
-                1048576,
-                V4L2_COLORSPACE_JPEG,
-                b"",
-            )
-            try:
-                fcntl.ioctl(v4l_fd, VIDIOC_S_FMT, fmt)
-            except OSError:
-                pass
-
-            parm = struct.pack(
-                "<IIIII184s",
-                V4L2_BUF_TYPE_VIDEO_OUTPUT,
-                V4L2_CAP_TIMEPERFRAME,
-                0,
-                1,
-                30,
-                b"",
-            )
-            try:
-                fcntl.ioctl(v4l_fd, VIDIOC_S_PARM, parm)
-            except OSError:
-                pass
-
-        cmd = [
-            "gst-launch-1.0", "-q",
-            "libcamerasrc", f"camera-name={cfg['name']}",
-            "!", f"video/x-raw,width={cfg['src_w']},height={cfg['src_h']}",
-            "!", "queue", "max-size-buffers=2", "leaky=downstream",
-            "!", "videoscale", "method=1", "add-borders=false",
-            "!", f"video/x-raw,width={cfg['out_w']},height={cfg['out_h']},pixel-aspect-ratio=1/1",
-            "!", "videoconvert",
-            "!", "video/x-raw,format=I420",
-            "!", "queue", "max-size-buffers=2", "leaky=downstream",
-            "!", "jpegenc", "quality=85",
-            "!", "fdsink", "fd=1",
-        ]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=sys.stderr, bufsize=0)
-        assert proc.stdout is not None
-        out_fd = proc.stdout.fileno()
-        buf = bytearray()
-        frame_idx = 0
-        first_frame_ts: float | None = None
-        while not stopping:
-            try:
-                data = os.read(out_fd, 65536)
-            except OSError:
-                break
-            if not data:
-                break
-            buf.extend(data)
-            while True:
-                soi = buf.find(b"\xff\xd8")
-                if soi < 0:
-                    if len(buf) > 2:
-                        del buf[:-1]
-                    break
-                if soi > 0:
-                    del buf[:soi]
-                eoi = buf.find(b"\xff\xd9", 2)
-                if eoi < 0:
-                    if len(buf) > 2_000_000:
-                        buf.clear()
-                    break
-                frame = bytes(buf[:eoi + 2])
-                del buf[:eoi + 2]
-                frame_idx += 1
-                if first_frame_ts is None:
-                    first_frame_ts = time.monotonic()
-                if frame_idx < 14 and (time.monotonic() - first_frame_ts) < 2.2:
-                    continue
-                try:
-                    FRAME_TMP.write_bytes(frame)
-                    os.replace(FRAME_TMP, FRAME_FILE)
-                except OSError:
-                    pass
-                if v4l_fd is not None:
-                    try:
-                        os.write(v4l_fd, frame)
-                    except OSError:
-                        pass
-    finally:
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=1.5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-        if v4l_fd is not None:
-            try:
-                os.close(v4l_fd)
-            except OSError:
-                pass
-        if vcm_fd is not None:
-            try:
-                os.close(vcm_fd)
-            except OSError:
-                pass
-    return 0
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (w, h), (10, 12, 16)).save(buf, "JPEG", quality=70)
+        return buf.getvalue()
+    except Exception:
+        return b""
 
 
-def start_camera(mode: str, restart_hal: bool = False) -> dict[str, object]:
-    if mode not in CAMERAS:
-        return {"ok": False, "error": f"unknown mode: {mode}"}
-    stop_camera(restart_hal=False)
+def configure_v4l_output(v4l_fd: int, w: int = 1440, h: int = 1080) -> None:
+    fmt = struct.pack(
+        "<IIIIIIIII172s",
+        V4L2_BUF_TYPE_VIDEO_OUTPUT,
+        0,
+        w,
+        h,
+        V4L2_PIX_FMT_MJPEG,
+        V4L2_FIELD_NONE,
+        0,
+        1048576,
+        V4L2_COLORSPACE_JPEG,
+        b"",
+    )
+    try:
+        fcntl.ioctl(v4l_fd, VIDIOC_S_FMT, fmt)
+    except OSError:
+        pass
 
-    if Path(DEV).exists():
-        try:
-            os.chmod(DEV, 0o666)
-        except OSError:
-            pass
-
-    with LOG_FILE.open("w", encoding="utf-8") as log_fh:
-        proc = subprocess.Popen(
-            [sys.executable, "/usr/local/sbin/w737-camera-ctl", "--stream", mode],
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-
-    PID_FILE.write_text(f"{proc.pid}\n", encoding="utf-8")
-    MODE_FILE.write_text(f"{mode}\n", encoding="utf-8")
-
-    deadline = time.monotonic() + 6.5
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            stop_camera(restart_hal=False)
-            err = LOG_FILE.read_text(encoding="utf-8", errors="ignore")[-400:] if LOG_FILE.is_file() else "pipeline exited"
-            return {"ok": False, "mode": "off", "error": err}
-        if FRAME_FILE.is_file():
-            break
-        time.sleep(0.1)
-
-    if restart_hal:
-        restart_android_camera_hal()
-    return {"ok": True, "mode": mode, "running": True, "pid": proc.pid, "has_frame": FRAME_FILE.is_file()}
+    parm = struct.pack(
+        "<IIIII184s",
+        V4L2_BUF_TYPE_VIDEO_OUTPUT,
+        V4L2_CAP_TIMEPERFRAME,
+        0,
+        1,
+        30,
+        b"",
+    )
+    try:
+        fcntl.ioctl(v4l_fd, VIDIOC_S_PARM, parm)
+    except OSError:
+        pass
 
 
 def find_vcm_subdev() -> str | None:
@@ -415,6 +284,7 @@ def set_focus(val: int) -> dict[str, object]:
         return {"ok": False, "error": "dw9807 VCM not found"}
     focus_val = max(0, min(1023, int(val)))
     try:
+        FOCUS_FILE.parent.mkdir(parents=True, exist_ok=True)
         FOCUS_FILE.write_text(f"{focus_val}\n", encoding="utf-8")
     except OSError:
         pass
@@ -428,32 +298,515 @@ def set_focus(val: int) -> dict[str, object]:
     return {"ok": r.returncode == 0, "focus": focus_val, "subdev": subdev, "error": r.stderr.strip()}
 
 
+def _build_gst_cmd(cfg: dict[str, object]) -> list[str]:
+    return [
+        "gst-launch-1.0", "-q",
+        "libcamerasrc", f"camera-name={cfg['name']}",
+        "!", f"video/x-raw,width={cfg['src_w']},height={cfg['src_h']}",
+        "!", "queue", "max-size-buffers=2", "leaky=downstream",
+        "!", "videoscale", "method=1", "add-borders=false",
+        "!", f"video/x-raw,width={cfg['out_w']},height={cfg['out_h']},pixel-aspect-ratio=1/1",
+        "!", "videoconvert",
+        "!", "video/x-raw,format=I420",
+        "!", "queue", "max-size-buffers=2", "leaky=downstream",
+        "!", "jpegenc", "quality=85",
+        "!", "fdsink", "fd=1",
+    ]
+
+
+class CameraDaemon:
+    """Manages standby /dev/video20 output, Android logcat triggers, and on-demand gst-launch-1.0."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.v4l_write_lock = threading.Lock()
+        self.reconcile_evt = threading.Event()
+        self.frame_ready_evt = threading.Event()
+        self.shutdown_evt = threading.Event()
+
+        self.preferred_mode = load_preferred_mode()
+        self.pinned_mode: str | None = None
+        self.android_active = False
+        self.active_mode: str | None = None
+        self.has_real_frame = False
+        self.last_error = ""
+        self.generation = 0
+
+        self.v4l_fd: int | None = None
+        self.vcm_fd: int | None = None
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.log_fh: object | None = None
+        self.close_timer: threading.Timer | None = None
+        self.dark_jpeg = make_dark_jpeg(1440, 1080)
+
+    def ensure_v4l_open(self) -> int | None:
+        if self.v4l_fd is not None:
+            return self.v4l_fd
+        if not Path(DEV).exists():
+            return None
+        try:
+            os.chmod(DEV, 0o666)
+        except OSError:
+            pass
+        try:
+            fd = os.open(DEV, os.O_RDWR)
+        except OSError:
+            return None
+        configure_v4l_output(fd, 1440, 1080)
+        self.v4l_fd = fd
+        self.write_v4l_frame(self.dark_jpeg)
+        return fd
+
+    def write_v4l_frame(self, frame: bytes) -> None:
+        if not frame:
+            return
+        with self.v4l_write_lock:
+            fd = self.v4l_fd
+            if fd is None:
+                return
+            try:
+                os.write(fd, frame)
+            except OSError:
+                pass
+
+    def desired_mode_locked(self) -> str | None:
+        if self.pinned_mode in CAMERAS:
+            return self.pinned_mode
+        if self.android_active:
+            return self.preferred_mode
+        return None
+
+    def status_dict(self) -> dict[str, object]:
+        with self.lock:
+            mode = self.active_mode or "off"
+            return {
+                "ok": True,
+                "mode": mode,
+                "running": self.active_mode is not None,
+                "preferred": self.preferred_mode,
+                "pinned": self.pinned_mode,
+                "android_active": self.android_active,
+                "standby": self.v4l_fd is not None,
+                "has_frame": FRAME_FILE.is_file(),
+                "error": self.last_error,
+            }
+
+    def _cancel_close_timer_locked(self) -> None:
+        if self.close_timer is not None:
+            self.close_timer.cancel()
+            self.close_timer = None
+
+    def _on_android_open(self) -> None:
+        with self.lock:
+            self._cancel_close_timer_locked()
+            if not self.android_active:
+                self.android_active = True
+                self.reconcile_evt.set()
+
+    def _on_android_close(self) -> None:
+        with self.lock:
+            self._cancel_close_timer_locked()
+            gen = self.generation + 1
+            self.generation = gen
+
+            def _expire() -> None:
+                with self.lock:
+                    if self.generation != gen:
+                        return
+                    self.close_timer = None
+                    if self.android_active:
+                        self.android_active = False
+                        self.reconcile_evt.set()
+
+            t = threading.Timer(2.0, _expire)
+            t.daemon = True
+            self.close_timer = t
+            t.start()
+
+    def _stop_pipeline(self) -> None:
+        with self.lock:
+            proc = self.proc
+            vcm_fd = self.vcm_fd
+            log_fh = self.log_fh
+            self.proc = None
+            self.vcm_fd = None
+            self.log_fh = None
+            self.active_mode = None
+            self.has_real_frame = False
+            self.frame_ready_evt.clear()
+
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            except Exception:
+                pass
+        subprocess.run(["pkill", "-x", "gst-launch-1.0"], capture_output=True, check=False)
+        if vcm_fd is not None:
+            try:
+                os.close(vcm_fd)
+            except OSError:
+                pass
+        if log_fh is not None:
+            try:
+                log_fh.close()
+            except Exception:
+                pass
+        PID_FILE.unlink(missing_ok=True)
+        MODE_FILE.unlink(missing_ok=True)
+        FRAME_FILE.unlink(missing_ok=True)
+        FRAME_TMP.unlink(missing_ok=True)
+        self.write_v4l_frame(self.dark_jpeg)
+
+    def _start_pipeline(self, mode: str) -> None:
+        cfg = CAMERAS[mode]
+        self.ensure_v4l_open()
+        self.write_v4l_frame(self.dark_jpeg)
+
+        vcm_fd: int | None = None
+        if mode == "back":
+            vcm_dev = find_vcm_subdev()
+            if vcm_dev:
+                try:
+                    vcm_fd = os.open(vcm_dev, os.O_RDWR)
+                except OSError:
+                    vcm_fd = None
+                set_focus(load_saved_focus())
+
+        err_fh = LOG_FILE.open("w", encoding="utf-8")
+        proc = subprocess.Popen(
+            _build_gst_cmd(cfg),
+            stdout=subprocess.PIPE,
+            stderr=err_fh,
+            bufsize=0,
+        )
+
+        with self.lock:
+            self.proc = proc
+            self.vcm_fd = vcm_fd
+            self.log_fh = err_fh
+            self.active_mode = mode
+            self.has_real_frame = False
+            self.last_error = ""
+            self.frame_ready_evt.clear()
+            gen = self.generation + 1
+            self.generation = gen
+
+        PID_FILE.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        MODE_FILE.write_text(f"{mode}\n", encoding="utf-8")
+
+        t = threading.Thread(target=self._reader_loop, args=(proc, gen), daemon=True)
+        t.start()
+
+    def _reader_loop(self, proc: subprocess.Popen[bytes], gen: int) -> None:
+        assert proc.stdout is not None
+        out_fd = proc.stdout.fileno()
+        buf = bytearray()
+        frame_idx = 0
+        first_frame_ts: float | None = None
+        while not self.shutdown_evt.is_set():
+            with self.lock:
+                if self.proc is not proc or self.generation != gen:
+                    return
+            try:
+                data = os.read(out_fd, 65536)
+            except OSError:
+                break
+            if not data:
+                break
+            buf.extend(data)
+            while True:
+                soi = buf.find(b"\xff\xd8")
+                if soi < 0:
+                    if len(buf) > 2:
+                        del buf[:-1]
+                    break
+                if soi > 0:
+                    del buf[:soi]
+                eoi = buf.find(b"\xff\xd9", 2)
+                if eoi < 0:
+                    if len(buf) > 2_000_000:
+                        buf.clear()
+                    break
+                frame = bytes(buf[:eoi + 2])
+                del buf[:eoi + 2]
+                frame_idx += 1
+                if first_frame_ts is None:
+                    first_frame_ts = time.monotonic()
+                if frame_idx < 12 and (time.monotonic() - first_frame_ts) < 2.0:
+                    continue
+                try:
+                    FRAME_TMP.write_bytes(frame)
+                    os.replace(FRAME_TMP, FRAME_FILE)
+                except OSError:
+                    pass
+                with self.lock:
+                    if not self.has_real_frame:
+                        self.has_real_frame = True
+                        self.frame_ready_evt.set()
+                self.write_v4l_frame(frame)
+
+        rc = proc.poll()
+        if rc is None:
+            rc = proc.wait()
+        with self.lock:
+            if self.proc is proc:
+                if rc not in (0, -15, -9, None):
+                    self.last_error = LOG_FILE.read_text(encoding="utf-8", errors="ignore")[-300:] if LOG_FILE.is_file() else f"gst exit {rc}"
+                self.proc = None
+                self.active_mode = None
+                self.has_real_frame = False
+                self.reconcile_evt.set()
+
+    def reconciler_loop(self) -> None:
+        while not self.shutdown_evt.is_set():
+            self.ensure_v4l_open()
+            with self.lock:
+                desired = self.desired_mode_locked()
+                current = self.active_mode
+                warming = (desired is not None and current == desired and not self.has_real_frame and self.android_active)
+            if desired != current:
+                if current is not None:
+                    self._stop_pipeline()
+                if desired is not None:
+                    self._start_pipeline(desired)
+                continue
+            if warming:
+                self.write_v4l_frame(self.dark_jpeg)
+                self.reconcile_evt.wait(0.05)
+            else:
+                self.reconcile_evt.wait(1.0)
+            self.reconcile_evt.clear()
+        self._stop_pipeline()
+
+    def logcat_loop(self) -> None:
+        hal_checked_for_boot = False
+        while not self.shutdown_evt.is_set():
+            if not waydroid_running():
+                hal_checked_for_boot = False
+                with self.lock:
+                    if self.android_active:
+                        self.android_active = False
+                        self.reconcile_evt.set()
+                self.shutdown_evt.wait(2.0)
+                continue
+
+            self.ensure_v4l_open()
+            newly_bound = ensure_waydroid_video_node()
+            if newly_bound or not hal_checked_for_boot:
+                try:
+                    r = subprocess.run(
+                        ["waydroid", "shell", "--", "dumpsys", "media.camera"],
+                        capture_output=True,
+                        text=True,
+                        timeout=6,
+                        check=False,
+                    )
+                    if newly_bound or not re.search(r"(?:Camera|Device)\s+120\b|/dev/video20", r.stdout):
+                        self.write_v4l_frame(self.dark_jpeg)
+                        restart_android_camera_hal()
+                    hal_checked_for_boot = True
+                except Exception:
+                    pass
+
+            log_proc: subprocess.Popen[str] | None = None
+            try:
+                log_proc = subprocess.Popen(
+                    ["waydroid", "shell", "--", "logcat", "-v", "brief", "-T", "1", "Camera2ClientBase:I", "CameraService:I", "*:S"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    errors="ignore",
+                )
+                assert log_proc.stdout is not None
+                for line in log_proc.stdout:
+                    if self.shutdown_evt.is_set():
+                        break
+                    if OPEN_RE.search(line):
+                        self._on_android_open()
+                    elif CLOSE_RE.search(line):
+                        self._on_android_close()
+            except Exception:
+                pass
+            finally:
+                if log_proc is not None and log_proc.poll() is None:
+                    log_proc.terminate()
+            self.shutdown_evt.wait(2.0)
+
+    def handle_request(self, req: dict[str, object]) -> dict[str, object]:
+        cmd = str(req.get("cmd", "status")).strip()
+        with_hal = bool(req.get("with_hal", False))
+        if cmd == "status":
+            return self.status_dict()
+        if cmd == "focus":
+            return set_focus(int(req.get("value", 400)))
+        if cmd == "stop":
+            with self.lock:
+                self._cancel_close_timer_locked()
+                self.pinned_mode = None
+                self.android_active = False
+            self._stop_pipeline()
+            if with_hal:
+                restart_android_camera_hal()
+            return self.status_dict()
+        if cmd == "unpin":
+            with self.lock:
+                self.pinned_mode = None
+                self.reconcile_evt.set()
+            if with_hal:
+                restart_android_camera_hal()
+            return self.status_dict()
+        if cmd in ("start", "prefer"):
+            mode = str(req.get("mode", "")).strip()
+            if mode not in CAMERAS:
+                return {"ok": False, "error": f"unknown mode: {mode}"}
+            save_preferred_mode(mode)
+            with self.lock:
+                self.preferred_mode = mode
+                if cmd == "start":
+                    self._cancel_close_timer_locked()
+                    self.pinned_mode = mode
+                self.reconcile_evt.set()
+                need_wait = (cmd == "start" or self.android_active or self.pinned_mode is not None)
+            if need_wait:
+                self.frame_ready_evt.wait(6.5)
+            if with_hal:
+                restart_android_camera_hal()
+            st = self.status_dict()
+            if need_wait and not st.get("running") and st.get("error"):
+                st["ok"] = False
+            return st
+        return {"ok": False, "error": f"unknown cmd: {cmd}"}
+
+    def serve_forever(self) -> int:
+        def _on_stop(_signum: int, _frame: object) -> None:
+            self.shutdown_evt.set()
+            self.reconcile_evt.set()
+
+        signal.signal(signal.SIGTERM, _on_stop)
+        signal.signal(signal.SIGINT, _on_stop)
+
+        self.ensure_v4l_open()
+        threading.Thread(target=self.reconciler_loop, daemon=True).start()
+        threading.Thread(target=self.logcat_loop, daemon=True).start()
+
+        SOCK_PATH.unlink(missing_ok=True)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(SOCK_PATH))
+        os.chmod(SOCK_PATH, 0o666)
+        srv.listen(8)
+        srv.settimeout(1.0)
+
+        def _client(conn: socket.socket) -> None:
+            try:
+                data = conn.recv(4096).decode("utf-8", errors="ignore").strip()
+                req = json.loads(data) if data else {"cmd": "status"}
+                resp = self.handle_request(req)
+            except Exception as exc:
+                resp = {"ok": False, "error": str(exc)}
+            try:
+                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+        try:
+            while not self.shutdown_evt.is_set():
+                try:
+                    conn, _ = srv.accept()
+                    threading.Thread(target=_client, args=(conn,), daemon=True).start()
+                except socket.timeout:
+                    continue
+        finally:
+            srv.close()
+            SOCK_PATH.unlink(missing_ok=True)
+            if self.v4l_fd is not None:
+                try:
+                    os.close(self.v4l_fd)
+                except OSError:
+                    pass
+                self.v4l_fd = None
+        return 0
+
+
+def send_daemon_cmd(payload: dict[str, object], timeout: float = 12.0) -> dict[str, object] | None:
+    if not SOCK_PATH.exists():
+        return None
+    try:
+        cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        cli.settimeout(timeout)
+        cli.connect(str(SOCK_PATH))
+        cli.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        chunks: list[bytes] = []
+        while True:
+            part = cli.recv(4096)
+            if not part:
+                break
+            chunks.append(part)
+            if b"\n" in part:
+                break
+        cli.close()
+        raw = b"".join(chunks).decode("utf-8", errors="ignore").strip()
+        if raw:
+            return json.loads(raw)
+    except Exception:
+        return None
+    return None
+
+
 def main() -> int:
     args = sys.argv[1:]
+    if Path(sys.argv[0]).name == "w737-camera-autod" or "--daemon" in args:
+        return CameraDaemon().serve_forever()
+
     with_hal = "--with-hal" in args
     clean_args = [a for a in args if a != "--with-hal"]
-    if len(clean_args) >= 2 and clean_args[0] == "--stream":
-        return stream_camera(clean_args[1])
-    if not clean_args or clean_args[0] == "status":
-        print(json.dumps(get_status()))
-        return 0
-    if clean_args[0] == "stop":
-        print(json.dumps(stop_camera(restart_hal=with_hal)))
-        return 0
-    if clean_args[0] == "start" and len(clean_args) >= 2:
-        res = start_camera(clean_args[1], restart_hal=with_hal)
-        print(json.dumps(res))
-        return 0 if res.get("ok") else 1
-    if clean_args[0] == "focus" and len(clean_args) >= 2:
+    cmd = clean_args[0] if clean_args else "status"
+
+    if cmd == "focus" and len(clean_args) >= 2:
         try:
             val = int(clean_args[1])
         except ValueError:
             print(json.dumps({"ok": False, "error": "invalid focus value"}))
             return 1
-        res = set_focus(val)
+        res = send_daemon_cmd({"cmd": "focus", "value": val}, timeout=6.0) or set_focus(val)
         print(json.dumps(res))
         return 0 if res.get("ok") else 1
-    print(json.dumps({"ok": False, "error": "usage: w737-camera-ctl [start front|back [--with-hal] | focus 0..1023 | stop | status]"}))
+
+    if cmd == "status":
+        res = send_daemon_cmd({"cmd": "status"}, timeout=3.0) or {
+            "ok": True,
+            "mode": "off",
+            "running": False,
+            "preferred": load_preferred_mode(),
+            "standby": False,
+            "has_frame": FRAME_FILE.is_file(),
+        }
+        print(json.dumps(res))
+        return 0
+
+    if cmd in ("stop", "unpin"):
+        res = send_daemon_cmd({"cmd": cmd, "with_hal": with_hal}, timeout=10.0)
+        if res is None:
+            subprocess.run(["pkill", "-x", "gst-launch-1.0"], capture_output=True, check=False)
+            if with_hal:
+                restart_android_camera_hal()
+            res = {"ok": True, "mode": "off", "running": False, "preferred": load_preferred_mode()}
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+
+    if cmd in ("start", "prefer") and len(clean_args) >= 2:
+        mode = clean_args[1]
+        res = send_daemon_cmd({"cmd": cmd, "mode": mode, "with_hal": with_hal}, timeout=15.0)
+        if res is None:
+            res = {"ok": False, "error": "w737-camera-autod service not running"}
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+
+    print(json.dumps({"ok": False, "error": "usage: w737-camera-ctl [start|prefer front|back [--with-hal] | unpin | focus 0..1023 | stop | status | --daemon]"}))
     return 1
 
 
@@ -461,6 +814,26 @@ if __name__ == "__main__":
     raise SystemExit(main())
 CAMCTL
 chmod +x /usr/local/sbin/w737-camera-ctl
+ln -sf /usr/local/sbin/w737-camera-ctl /usr/local/sbin/w737-camera-autod
+
+cat << 'AUTODSVC' > /etc/systemd/system/w737-camera-autod.service
+[Unit]
+Description=Galaxy Book2 W737 Auto-On-Demand Camera Daemon (/dev/video20)
+After=waydroid-container.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/w737-camera-autod
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+AUTODSVC
+systemctl daemon-reload
+systemctl enable w737-camera-autod.service
+systemctl restart w737-camera-autod.service
+sleep 1
 
 mkdir -p /usr/share/w737-camera
 cat << 'CAMICON' > /usr/share/w737-camera/camera-icon.svg
@@ -781,7 +1154,7 @@ async function startCamera(mode) {
     const r = await fetch("/api/camera", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mode, hal: false }),
+      body: JSON.stringify({ mode, hal: false, pin: true }),
     });
     const d = await r.json();
     if (d.ok) {
@@ -822,7 +1195,7 @@ function stopCameraBeacon() {
   img.classList.remove("ready");
   document.getElementById("liveDot").classList.remove("live");
   try {
-    navigator.sendBeacon("/api/camera", new Blob([JSON.stringify({ mode: "off", hal: false })], { type: "application/json" }));
+    navigator.sendBeacon("/api/camera", new Blob([JSON.stringify({ mode: "unpin", hal: false })], { type: "application/json" }));
   } catch (e) {}
 }
 
@@ -976,9 +1349,14 @@ get_cam_fn = (
     '    return {"mode": "off", "running": False}\n\n\n'
 )
 set_cam_fn = (
-    'def set_camera_mode(mode: str, with_hal: bool = True) -> dict[str, object]:\n'
-    '    cmd = ["/usr/local/sbin/w737-camera-ctl", "stop"] if mode == "off" else ["/usr/local/sbin/w737-camera-ctl", "start", mode]\n'
-    '    if with_hal:\n'
+    'def set_camera_mode(mode: str, with_hal: bool = True, pin: bool = False) -> dict[str, object]:\n'
+    '    if mode == "off":\n'
+    '        cmd = ["/usr/local/sbin/w737-camera-ctl", "stop"]\n'
+    '    elif mode == "unpin":\n'
+    '        cmd = ["/usr/local/sbin/w737-camera-ctl", "unpin"]\n'
+    '    else:\n'
+    '        cmd = ["/usr/local/sbin/w737-camera-ctl", "start" if pin else "prefer", mode]\n'
+    '    if with_hal and mode != "unpin":\n'
     '        cmd.append("--with-hal")\n'
     '    rc, out, err = run_cmd(cmd, timeout=15)\n'
     '    if out.strip():\n'
@@ -999,7 +1377,7 @@ if "def get_camera_status(" not in src:
 if "def set_camera_mode(" not in src:
     src = src.replace(anchor_fn, set_cam_fn + anchor_fn, 1)
     changed = True
-elif "with_hal: bool" not in src:
+elif "with_hal: bool" not in src or "pin: bool" not in src:
     updated = re.sub(
         r"def set_camera_mode\(.*?\n(?=\n*(?:def |[A-Z_]+\s*=))",
         set_cam_fn.rstrip() + "\n\n",
@@ -1051,8 +1429,9 @@ if '"camera": get_camera_status()' not in src:
             '  renderBt(s.bluetooth.devices || []);\n'
             '  if (s.camera) {\n'
             '    const cm = s.camera.mode;\n'
+            '    const pref = s.camera.preferred || "front";\n'
             '    const elCam = document.getElementById("camStatus");\n'
-            '    if (elCam) elCam.textContent = cm === "front" ? "Camera Trước (Đang bật)" : (cm === "back" ? "Camera Sau (Đang bật)" : "Đang tắt");\n'
+            '    if (elCam) elCam.textContent = cm === "front" ? "Camera Trước (Đang phát)" : (cm === "back" ? "Camera Sau (Đang phát)" : ("Tự động chờ (" + (pref === "back" ? "Sau" : "Trước") + ")"));\n'
             '  }',
         ),
         (
@@ -1258,12 +1637,35 @@ if 'elif path == "/api/camera/focus":' not in src:
     src = src.replace(old_cap_post, new_focus_post, 1)
     changed = True
 
-if 'with_hal = bool(body.get("hal", True))' not in src and '            res = set_camera_mode(mode)\n' in src:
-    src = src.replace(
-        '            res = set_camera_mode(mode)\n',
-        '            with_hal = bool(body.get("hal", True))\n            res = set_camera_mode(mode, with_hal)\n',
-        1,
-    )
+if 'pin = bool(body.get("pin", False))' not in src:
+    if '            with_hal = bool(body.get("hal", True))\n            res = set_camera_mode(mode, with_hal)\n' in src:
+        src = src.replace(
+            '            with_hal = bool(body.get("hal", True))\n            res = set_camera_mode(mode, with_hal)\n',
+            '            with_hal = bool(body.get("hal", True))\n            pin = bool(body.get("pin", False))\n            res = set_camera_mode(mode, with_hal, pin)\n',
+            1,
+        )
+        changed = True
+    elif '            res = set_camera_mode(mode)\n' in src:
+        src = src.replace(
+            '            res = set_camera_mode(mode)\n',
+            '            with_hal = bool(body.get("hal", True))\n            pin = bool(body.get("pin", False))\n            res = set_camera_mode(mode, with_hal, pin)\n',
+            1,
+        )
+        changed = True
+
+old_cam_status_js = (
+    '    const cm = s.camera.mode;\n'
+    '    const elCam = document.getElementById("camStatus");\n'
+    '    if (elCam) elCam.textContent = cm === "front" ? "Camera Trước (Đang bật)" : (cm === "back" ? "Camera Sau (Đang bật)" : "Đang tắt");'
+)
+new_cam_status_js = (
+    '    const cm = s.camera.mode;\n'
+    '    const pref = s.camera.preferred || "front";\n'
+    '    const elCam = document.getElementById("camStatus");\n'
+    '    if (elCam) elCam.textContent = cm === "front" ? "Camera Trước (Đang phát)" : (cm === "back" ? "Camera Sau (Đang phát)" : ("Tự động chờ (" + (pref === "back" ? "Sau" : "Trước") + ")"));'
+)
+if old_cam_status_js in src:
+    src = src.replace(old_cam_status_js, new_cam_status_js, 1)
     changed = True
 
 if changed:
@@ -1319,5 +1721,6 @@ done
 /usr/local/sbin/w737-camera-ctl stop >/dev/null 2>&1 || true
 
 echo ""
-echo "Pixel Camera UI ready!"
-echo "Open http://192.168.240.1:8737/camera in Chrome on Android, then menu -> Add to Home screen for a standalone Pixel Camera icon!"
+echo "Pixel Camera UI + Auto-On-Demand Daemon ready!"
+echo "- Apps in Android (Chrome, Meet, etc.) will auto-start the camera on open and turn sensors off on close."
+echo "- Open http://192.168.240.1:8737/camera in Chrome on Android, then menu -> Add to Home screen for a standalone Pixel Camera icon!"
