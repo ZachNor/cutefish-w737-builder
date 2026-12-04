@@ -37,7 +37,7 @@ for f in libc.so libdl.so liblog.so; do
 done
 echo "Extracted 32-bit Bionic libc.so, libdl.so, liblog.so"
 
-echo "=== [2/4] Building /var/lib/waydroid/overlay/vendor/lib/libstagefrighthw.so (OMX.w737.vp9.decoder) ==="
+echo "=== [2/4] Building /var/lib/waydroid/overlay/vendor/lib/libstagefrighthw.so (OMX.qcom.video.decoder.vp9) ==="
 cat << 'VP9OMXC' > "${BUILD_DIR}/w737_stagefrighthw.c"
 typedef __SIZE_TYPE__ size_t;
 
@@ -56,7 +56,10 @@ int __android_log_print(int prio, const char *tag, const char *fmt, ...);
 #define OMX_ErrorComponentNotFound 0x80001003U
 #define OMX_ErrorNoMore 0x8000100EU
 
-static const char W737_CODEC_NAME[] = "OMX.w737.vp9.decoder";
+#define OMX_IndexParamVideoProfileLevelQuerySupported 0x0600000FU
+#define OMX_VIDEO_VP9Level52 0x400U
+
+static const char W737_CODEC_NAME[] = "OMX.qcom.video.decoder.vp9";
 static const char REAL_CODEC_NAME[] = "OMX.google.vp9.decoder";
 
 typedef void *(*fn_create_plugin)(void);
@@ -64,12 +67,34 @@ typedef void *(*fn_dtor)(void *self);
 typedef unsigned int (*fn_make)(void *self, const char *name, const void *callbacks, void *appData, void **component);
 typedef unsigned int (*fn_destroy)(void *self, void *component);
 typedef unsigned int (*fn_roles)(void *self, const char *name, void *roles);
+typedef unsigned int (*fn_get_param)(void *hComponent, unsigned int nParamIndex, void *pStructure);
 
 typedef struct {
     void **vptr;
     void *dl_handle;
     void *real_plugin;
 } W737OMXPlugin;
+
+typedef struct {
+    unsigned int nSize;
+    unsigned int nVersion;
+    void *pComponentPrivate;
+    void *pApplicationPrivate;
+    void *GetComponentVersion;
+    void *SendCommand;
+    fn_get_param GetParameter;
+} W737OMXCompHead;
+
+typedef struct {
+    unsigned int nSize;
+    unsigned int nVersion;
+    unsigned int nPortIndex;
+    unsigned int eProfile;
+    unsigned int eLevel;
+    unsigned int nProfileIndex;
+} W737ProfileLevel;
+
+static fn_get_param g_real_get_param = 0;
 
 static int w737_streq(const char *a, const char *b) {
     if (!a || !b) {
@@ -109,6 +134,19 @@ static void *w737_dtor0(void *self) {
     return self;
 }
 
+static unsigned int w737_get_param(void *hComponent, unsigned int nParamIndex, void *pStructure) {
+    unsigned int rc = g_real_get_param
+        ? g_real_get_param(hComponent, nParamIndex, pStructure)
+        : OMX_ErrorUndefined;
+    if (rc == OMX_ErrorNone && nParamIndex == OMX_IndexParamVideoProfileLevelQuerySupported && pStructure) {
+        W737ProfileLevel *pl = (W737ProfileLevel *)pStructure;
+        if (pl->nSize >= sizeof(W737ProfileLevel) && pl->eLevel > 0 && pl->eLevel < OMX_VIDEO_VP9Level52) {
+            pl->eLevel = OMX_VIDEO_VP9Level52;
+        }
+    }
+    return rc;
+}
+
 static unsigned int w737_make(
     void *self, const char *name, const void *callbacks, void *appData, void **component) {
     W737OMXPlugin *p = (W737OMXPlugin *)self;
@@ -121,6 +159,15 @@ static unsigned int w737_make(
         return OMX_ErrorUndefined;
     }
     unsigned int err = fn(p->real_plugin, REAL_CODEC_NAME, callbacks, appData, component);
+    if (err == OMX_ErrorNone && component && *component) {
+        W737OMXCompHead *comp = (W737OMXCompHead *)(*component);
+        if (comp->GetParameter && comp->GetParameter != w737_get_param) {
+            g_real_get_param = comp->GetParameter;
+        }
+        if (g_real_get_param) {
+            comp->GetParameter = w737_get_param;
+        }
+    }
     __android_log_print(
         4, "W737Vp9OMX", "makeComponentInstance(%s -> %s) = 0x%x",
         name, REAL_CODEC_NAME, err);
@@ -227,7 +274,7 @@ mkdir -p "${OVERLAY_VENDOR}/lib"
 install -m 0644 "${BUILD_DIR}/libstagefrighthw.so" "${OUT_SO}"
 ls -lh "${OUT_SO}"
 
-echo "=== [3/4] Registering OMX.w737.vp9.decoder in Waydroid vendor XML overlays ==="
+echo "=== [3/4] Registering OMX.qcom.video.decoder.vp9 & Samsung/SDM850 props ==="
 python3 - << 'VP9XMLPATCH'
 import os
 from pathlib import Path
@@ -237,6 +284,15 @@ import xml.etree.ElementTree as ET
 rootfs_etc = Path("/var/lib/waydroid/rootfs/vendor/etc")
 overlay_etc = Path("/var/lib/waydroid/overlay/vendor/etc")
 overlay_etc.mkdir(parents=True, exist_ok=True)
+
+
+def _strip_codec(xml_text: str, codec_name: str) -> str:
+    return re.sub(
+        rf'[ \t]*<MediaCodec\b[^>]*name="{re.escape(codec_name)}"[^>]*>.*?</MediaCodec>\r?\n?',
+        "",
+        xml_text,
+        flags=re.S,
+    )
 
 
 def _patch_codec(xml_text: str, codec_name: str, rules: list[tuple[str, str]]) -> str:
@@ -261,10 +317,10 @@ if not vid_src.is_file():
 vid_dst = overlay_etc / "media_codecs_google_video.xml"
 
 if vid_src.is_file():
-    vid_xml = vid_src.read_text(encoding="utf-8")
-    if 'name="OMX.w737.vp9.decoder"' not in vid_xml:
+    vid_xml = _strip_codec(vid_src.read_text(encoding="utf-8"), "OMX.w737.vp9.decoder")
+    if 'name="OMX.qcom.video.decoder.vp9"' not in vid_xml:
         w737_block = (
-            '        <MediaCodec name="OMX.w737.vp9.decoder" type="video/x-vnd.on2.vp9">\n'
+            '        <MediaCodec name="OMX.qcom.video.decoder.vp9" type="video/x-vnd.on2.vp9">\n'
             '            <Limit name="size" min="2x2" max="4096x2160" />\n'
             '            <Limit name="alignment" value="2x2" />\n'
             '            <Limit name="block-size" value="16x16" />\n'
@@ -299,7 +355,7 @@ if vid_src.is_file():
     if not vid_dst.is_file() or vid_dst.read_text(encoding="utf-8") != vid_xml:
         vid_dst.write_text(vid_xml, encoding="utf-8", newline="\n")
         os.chmod(vid_dst, 0o644)
-        print(f"Updated {vid_dst} with OMX.w737.vp9.decoder")
+        print(f"Updated {vid_dst} with OMX.qcom.video.decoder.vp9")
 
 # 2. media_codecs_performance.xml
 perf_src = overlay_etc / "media_codecs_performance.xml"
@@ -308,10 +364,10 @@ if not perf_src.is_file():
 perf_dst = overlay_etc / "media_codecs_performance.xml"
 
 if perf_src.is_file():
-    perf_xml = perf_src.read_text(encoding="utf-8")
-    if 'name="OMX.w737.vp9.decoder"' not in perf_xml:
+    perf_xml = _strip_codec(perf_src.read_text(encoding="utf-8"), "OMX.w737.vp9.decoder")
+    if 'name="OMX.qcom.video.decoder.vp9"' not in perf_xml:
         perf_block = (
-            '        <MediaCodec name="OMX.w737.vp9.decoder" type="video/x-vnd.on2.vp9" update="true">\n'
+            '        <MediaCodec name="OMX.qcom.video.decoder.vp9" type="video/x-vnd.on2.vp9" update="true">\n'
             '            <Limit name="measured-frame-rate-320x180" range="800-1000" />\n'
             '            <Limit name="measured-frame-rate-640x360" range="500-700" />\n'
             '            <Limit name="measured-frame-rate-1280x720" range="300-400" />\n'
@@ -327,9 +383,79 @@ if perf_src.is_file():
     if not perf_dst.is_file() or perf_dst.read_text(encoding="utf-8") != perf_xml:
         perf_dst.write_text(perf_xml, encoding="utf-8", newline="\n")
         os.chmod(perf_dst, 0o644)
-        print(f"Updated {perf_dst} with OMX.w737.vp9.decoder performance table")
+        print(f"Updated {perf_dst} with OMX.qcom.video.decoder.vp9 performance table")
 VP9XMLPATCH
 
+python3 - << 'VP9PROPPATCH'
+from pathlib import Path
+import re
+
+ID_PROPS = {
+    "ro.product.brand": "samsung",
+    "ro.product.manufacturer": "samsung",
+    "ro.product.system.brand": "samsung",
+    "ro.product.system.manufacturer": "samsung",
+    "ro.product.vendor.brand": "samsung",
+    "ro.product.vendor.manufacturer": "samsung",
+    "ro.soc.manufacturer": "Qualcomm",
+    "ro.soc.model": "SDM850",
+}
+
+prop_path = Path("/var/lib/waydroid/waydroid_base.prop")
+if prop_path.is_file():
+    lines = prop_path.read_text(encoding="utf-8").splitlines()
+    seen: set[str] = set()
+    out: list[str] = []
+    changed = False
+    for line in lines:
+        s = line.strip()
+        if "=" in s and not s.startswith("#"):
+            k, _v = s.split("=", 1)
+            k = k.strip()
+            if k in ID_PROPS:
+                target = f"{k}={ID_PROPS[k]}"
+                if line != target:
+                    changed = True
+                out.append(target)
+                seen.add(k)
+                continue
+        out.append(line)
+    for k, v in ID_PROPS.items():
+        if k not in seen:
+            out.append(f"{k}={v}")
+            changed = True
+    if changed:
+        prop_path.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
+        print(f"Updated {prop_path} with Samsung/Qualcomm SDM850 identity props")
+
+init_path = Path("/usr/local/sbin/w737-waydroid-init")
+if init_path.is_file():
+    src = init_path.read_text(encoding="utf-8")
+    m = re.search(r"(desired\s*=\s*\{)(.*?)(\n[ \t]*\})", src, flags=re.S)
+    if m:
+        body = m.group(2)
+        indent = re.search(r'\n([ \t]+)"', body)
+        pad = indent.group(1) if indent else "    "
+        new_body = body
+        for k, v in ID_PROPS.items():
+            if f'"{k}":' in new_body:
+                new_body = re.sub(
+                    rf'("{re.escape(k)}"\s*:\s*)"[^"]*"',
+                    rf'\1"{v}"',
+                    new_body,
+                    count=1,
+                )
+            else:
+                if not new_body.endswith("\n"):
+                    new_body += "\n"
+                new_body += f'{pad}"{k}": "{v}",\n'
+        if new_body != body:
+            init_path.write_text(src[:m.start(2)] + new_body + src[m.end(2):], encoding="utf-8", newline="\n")
+            print(f"Updated {init_path} desired property map")
+VP9PROPPATCH
+
+waydroid shell -- sh -c 'am force-stop com.google.android.youtube; rm -rf /data/data/com.google.android.youtube/cache/* /data/data/com.google.android.youtube/code_cache/*' 2>/dev/null || true
+
 echo "=== [4/4] Done ==="
-echo "Installed /var/lib/waydroid/overlay/vendor/lib/libstagefrighthw.so (OMX.w737.vp9.decoder)"
-echo "Reboot once ('sudo reboot') so Waydroid mounts the new vendor overlay."
+echo "Installed /var/lib/waydroid/overlay/vendor/lib/libstagefrighthw.so (OMX.qcom.video.decoder.vp9)"
+echo "Reboot once ('sudo reboot') so Waydroid mounts the new vendor overlay and identity props."
