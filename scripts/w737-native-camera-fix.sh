@@ -490,31 +490,46 @@ build_dir = Path(sys.argv[1])
 src = build_dir / "lib" / "cam34.orig.so"
 dst = build_dir / "lib" / "camera.device@3.4-external-impl.so"
 
-orig_yv12  = bytes.fromhex("4f f0 23 00 39 44 58 bf 45 f2 59 60 58 bf c3 f2 31 20")
-prev_ycbcr = bytes.fromhex("4f f0 23 00 39 44 00 bf 00 bf 00 bf 00 bf 00 bf 00 bf")
-new_rgba   = bytes.fromhex("4f f0 23 00 39 44 58 bf 4f f0 01 00 00 bf 00 bf 00 bf")
-assert len(orig_yv12) == len(prev_ycbcr) == len(new_rgba) == 18
+mid = bytes.fromhex("41 f8 1c 0c 31 68 da f8 00 00 39 44 38 44")
+ldr_r6 = bytes.fromhex("51 f8 1c 6c")
+mov_r6 = bytes.fromhex("4f f0 23 06")
+
+head_yv12  = bytes.fromhex("4f f0 23 00 39 44 58 bf 45 f2 59 60 58 bf c3 f2 31 20")
+head_ycbcr = bytes.fromhex("4f f0 23 00 39 44 00 bf 00 bf 00 bf 00 bf 00 bf 00 bf")
+head_rgba  = bytes.fromhex("4f f0 23 00 39 44 58 bf 4f f0 01 00 00 bf 00 bf 00 bf")
+
+p_orig   = head_yv12  + mid + ldr_r6
+p_ycbcr  = head_ycbcr + mid + ldr_r6
+p_rgba1  = head_rgba  + mid + ldr_r6
+p_target = head_rgba  + mid + mov_r6
+assert len(p_orig) == len(p_ycbcr) == len(p_rgba1) == len(p_target) == 36
 
 data = src.read_bytes()
-orig_cnt = data.count(orig_yv12)
-prev_cnt = data.count(prev_ycbcr)
-new_cnt = data.count(new_rgba)
+orig_cnt = data.count(p_orig)
+ycbcr_cnt = data.count(p_ycbcr)
+rgba1_cnt = data.count(p_rgba1)
+target_cnt = data.count(p_target)
 if orig_cnt == 1:
-    patched = data.replace(orig_yv12, new_rgba, 1)
+    patched = data.replace(p_orig, p_target, 1)
     assert len(patched) == len(data)
     dst.write_bytes(patched)
-    print(f"Patched configureStreams YV12 -> RGBA_8888 in {dst} cleanly")
-elif prev_cnt == 1:
-    patched = data.replace(prev_ycbcr, new_rgba, 1)
+    print(f"Patched configureStreams YV12 -> RGBA_8888 (mStreamMap YCBCR_420_888) in {dst} cleanly")
+elif ycbcr_cnt == 1:
+    patched = data.replace(p_ycbcr, p_target, 1)
     assert len(patched) == len(data)
     dst.write_bytes(patched)
-    print(f"Patched configureStreams YCBCR_420_888 -> RGBA_8888 in {dst} cleanly")
-elif new_cnt == 1:
+    print(f"Patched configureStreams YCBCR_420_888 -> RGBA_8888 (mStreamMap YCBCR_420_888) in {dst} cleanly")
+elif rgba1_cnt == 1:
+    patched = data.replace(p_rgba1, p_target, 1)
+    assert len(patched) == len(data)
+    dst.write_bytes(patched)
+    print(f"Upgraded configureStreams RGBA_8888 (mStreamMap YCBCR_420_888) in {dst} cleanly")
+elif target_cnt == 1:
     dst.write_bytes(data)
-    print(f"Preserved already-patched configureStreams RGBA_8888 in {dst}")
+    print(f"Preserved already-patched configureStreams RGBA_8888 (mStreamMap YCBCR_420_888) in {dst}")
 else:
     raise AssertionError(
-        f"{src}: expected 1 match (orig_cnt={orig_cnt}, prev_cnt={prev_cnt}, new_cnt={new_cnt})"
+        f"{src}: expected 1 match (orig_cnt={orig_cnt}, ycbcr_cnt={ycbcr_cnt}, rgba1_cnt={rgba1_cnt}, target_cnt={target_cnt})"
     )
 PATCHCAM34
 
@@ -942,7 +957,7 @@ W737YCbCrLayout _ZN7android8hardware6camera6common4V1_06helper14HandleImporter9l
         u32 droid_fmt = hw[31];
         u32 drm_fmt = hw[25];
         u32 width = hw[23];
-        u32 pstride = hw[15];
+        u32 pstride = hw[30];
         if ((droid_fmt == 1U || droid_fmt == 2U) &&
             (drm_fmt == 0x34324241U || drm_fmt == 0x34324258U) &&
             width > 0U) {
