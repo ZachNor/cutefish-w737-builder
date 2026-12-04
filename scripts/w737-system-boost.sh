@@ -389,7 +389,7 @@ echo "=== [4/6] Installing True S-Pen (SOURCE_STYLUS + 4096 Pressure + Eraser) &
 mkdir -p /etc/udev/rules.d
 cat << 'SPENUDEV' > /etc/udev/rules.d/99-w737-spen.rules
 ATTRS{name}=="W737 S Pen Stylus", ENV{LIBINPUT_IGNORE_DEVICE}="1", MODE="0666"
-ATTRS{name}=="W737 Touch Proxy", MODE="0666"
+ATTRS{name}=="W737 Touch Proxy", ENV{LIBINPUT_IGNORE_DEVICE}="1", MODE="0666"
 SPENUDEV
 udevadm control --reload-rules >/dev/null 2>&1 || true
 
@@ -957,55 +957,77 @@ def _waydroid_running() -> bool:
         return False
 
 
-def _cleanup_waydroid_node(ev_node: str | None) -> None:
-    if not ev_node or not _waydroid_running():
+def _cleanup_waydroid_nodes(ev_nodes: list[str]) -> None:
+    if not ev_nodes or not _waydroid_running():
         return
     try:
-        subprocess.run(["waydroid", "shell", "--", "rm", "-f", ev_node], capture_output=True, timeout=4, check=False)
+        subprocess.run(["waydroid", "shell", "--", "rm", "-f", *ev_nodes], capture_output=True, timeout=4, check=False)
     except Exception:
         pass
 
 
-def _waydroid_stylus_watcher(router: PalmRejectRouter, stop_evt: threading.Event) -> None:
-    attached_node: str | None = None
-    last_check = 0.0
+def _waydroid_input_watcher(router: PalmRejectRouter, stop_evt: threading.Event) -> None:
+    attached: dict[str, tuple[int, int]] = {}
+    targets = ("W737 S Pen Stylus", "W737 Touch Proxy")
+
     while not stop_evt.is_set():
-        now = time.monotonic()
-        if (now - last_check) < 2.0:
-            stop_evt.wait(0.4)
-            continue
-        last_check = now
+        nodes: list[tuple[str, str, int, int]] = []
+        for label in targets:
+            ev_node = find_virtual_event_node(label)
+            if not ev_node or not Path(ev_node).exists():
+                continue
+            try:
+                os.chmod(ev_node, 0o666)
+                st = os.stat(ev_node)
+                nodes.append((label, ev_node, os.major(st.st_rdev), os.minor(st.st_rdev)))
+            except OSError:
+                continue
 
-        ev_node = find_virtual_event_node("W737 S Pen Stylus")
-        if not ev_node or not Path(ev_node).exists():
+        if not nodes:
             router.native_stylus_ready = False
-            stop_evt.wait(1.0)
-            continue
-        try:
-            os.chmod(ev_node, 0o666)
-        except OSError:
-            pass
-
-        if not _waydroid_running():
-            router.native_stylus_ready = False
-            attached_node = None
             stop_evt.wait(2.0)
             continue
 
+        if not _waydroid_running():
+            router.native_stylus_ready = False
+            attached.clear()
+            stop_evt.wait(2.0)
+            continue
+
+        current_map = {ev_p: (mj, mn) for _, ev_p, mj, mn in nodes}
+        if attached == current_map:
+            checks = " && ".join(
+                f'[ "$(stat -c \'%t:%T\' {ev_p} 2>/dev/null)" = "$(printf \'%x:%x\' {mj} {mn})" ]'
+                for _, ev_p, mj, mn in nodes
+            )
+            try:
+                r_chk = subprocess.run(
+                    ["waydroid", "shell", "--", "sh", "-c", checks],
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+                if r_chk.returncode == 0:
+                    stop_evt.wait(15.0)
+                    continue
+            except Exception:
+                pass
+            attached.clear()
+
+        setup_cmds = []
+        for _, ev_p, mj, mn in nodes:
+            setup_cmds.append(
+                f"CUR=$(stat -c '%t:%T' {ev_p} 2>/dev/null || true); "
+                f"EXP=$(printf '%x:%x' {mj} {mn}); "
+                f"if [ ! -c {ev_p} ] || [ \"$CUR\" != \"$EXP\" ]; then "
+                f"rm -f {ev_p}; mkdir -p /dev/input; mknod -m 0666 {ev_p} c {mj} {mn}; "
+                f"else chmod 0666 {ev_p}; fi"
+            )
         try:
-            st = os.stat(ev_node)
-            maj, min_n = os.major(st.st_rdev), os.minor(st.st_rdev)
             subprocess.run(
-                [
-                    "waydroid", "shell", "--", "sh", "-c",
-                    f"CUR=$(stat -c '%t:%T' {ev_node} 2>/dev/null || true); "
-                    f"EXP=$(printf '%x:%x' {maj} {min_n}); "
-                    f"if [ ! -c {ev_node} ] || [ \"$CUR\" != \"$EXP\" ]; then "
-                    f"rm -f {ev_node}; mkdir -p /dev/input; mknod -m 0666 {ev_node} c {maj} {min_n}; "
-                    f"else chmod 0666 {ev_node}; fi",
-                ],
+                ["waydroid", "shell", "--", "sh", "-c", "; ".join(setup_cmds)],
                 capture_output=True,
-                timeout=6,
+                timeout=8,
                 check=False,
             )
             r = subprocess.run(
@@ -1015,14 +1037,18 @@ def _waydroid_stylus_watcher(router: PalmRejectRouter, stop_evt: threading.Event
                 timeout=6,
                 check=False,
             )
-            if "W737 S Pen Stylus" in r.stdout:
-                router.native_stylus_ready = True
-                attached_node = ev_node
-            else:
-                router.native_stylus_ready = False
+            out = r.stdout
+            router.native_stylus_ready = ("W737 S Pen Stylus" in out)
+            if all(label in out for label, _, _, _ in nodes):
+                attached = current_map
+                stop_evt.wait(15.0)
+                continue
         except Exception:
             router.native_stylus_ready = False
-    _cleanup_waydroid_node(attached_node)
+
+        stop_evt.wait(2.0)
+
+    _cleanup_waydroid_nodes(list(attached.keys()))
 
 
 def run_bridge() -> None:
@@ -1099,8 +1125,11 @@ def run_bridge() -> None:
                     touch_grabbed = False
 
                 t_caps = touch_dev.capabilities()
-                t_keys = sorted(set(t_caps.get(ecodes.EV_KEY, [])) | {ecodes.BTN_TOUCH})
-                touch_has_finger = ecodes.BTN_TOOL_FINGER in t_keys
+                phys_keys = set(t_caps.get(ecodes.EV_KEY, []))
+                touch_has_finger = ecodes.BTN_TOOL_FINGER in phys_keys
+                t_keys = [ecodes.BTN_TOUCH]
+                if touch_has_finger:
+                    t_keys.append(ecodes.BTN_TOOL_FINGER)
                 t_abs_list: list[tuple[int, AbsInfo]] = []
                 for code, info in t_caps.get(ecodes.EV_ABS, []):
                     if code == ecodes.ABS_MT_SLOT:
@@ -1145,9 +1174,8 @@ def run_bridge() -> None:
                 stylus_bounds=stylus_bounds,
             )
 
-            if stylus_dev is not None:
-                watcher = threading.Thread(target=_waydroid_stylus_watcher, args=(router, stop_evt), daemon=True)
-                watcher.start()
+            watcher = threading.Thread(target=_waydroid_input_watcher, args=(router, stop_evt), daemon=True)
+            watcher.start()
 
             print(
                 f"w737-spen-bridge: stylus={stylus_dev.path if stylus_dev else 'none'}(grab={stylus_grabbed}) "
