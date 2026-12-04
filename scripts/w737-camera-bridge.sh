@@ -95,8 +95,20 @@ import sys
 import time
 
 CAMERAS = {
-    "front": "/base/soc@0/cci@ac4a000/i2c-bus@1/camera@10",
-    "back": "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@37",
+    "front": {
+        "name": "/base/soc@0/cci@ac4a000/i2c-bus@1/camera@10",
+        "src_w": 2568,
+        "src_h": 1932,
+        "out_w": 1440,
+        "out_h": 1080,
+    },
+    "back": {
+        "name": "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@37",
+        "src_w": 3256,
+        "src_h": 2448,
+        "out_w": 1440,
+        "out_h": 1080,
+    },
 }
 DEV = "/dev/video20"
 PID_FILE = Path("/run/w737-camera.pid")
@@ -198,6 +210,7 @@ def stop_camera(restart_hal: bool = False) -> dict[str, object]:
 def stream_camera(mode: str) -> int:
     if mode not in CAMERAS:
         return 1
+    cfg = CAMERAS[mode]
     v4l_fd: int | None = None
     try:
         v4l_fd = os.open(DEV, os.O_RDWR)
@@ -221,8 +234,8 @@ def stream_camera(mode: str) -> int:
                 "<IIIIIIIII172s",
                 V4L2_BUF_TYPE_VIDEO_OUTPUT,
                 0,
-                1920,
-                1080,
+                cfg["out_w"],
+                cfg["out_h"],
                 V4L2_PIX_FMT_MJPEG,
                 V4L2_FIELD_NONE,
                 0,
@@ -249,13 +262,14 @@ def stream_camera(mode: str) -> int:
             except OSError:
                 pass
 
-        cam_name = CAMERAS[mode]
         cmd = [
             "gst-launch-1.0", "-q",
-            "libcamerasrc", f"camera-name={cam_name}",
-            "!", "video/x-raw,width=1920,height=1080",
+            "libcamerasrc", f"camera-name={cfg['name']}",
+            "!", f"video/x-raw,width={cfg['src_w']},height={cfg['src_h']}",
+            "!", "videoscale", "method=1", "add-borders=false",
+            "!", f"video/x-raw,width={cfg['out_w']},height={cfg['out_h']},pixel-aspect-ratio=1/1",
             "!", "videoconvert",
-            "!", "video/x-raw,format=I420,width=1920,height=1080",
+            "!", "video/x-raw,format=I420",
             "!", "jpegenc", "quality=85",
             "!", "fdsink", "fd=1",
         ]
@@ -333,7 +347,7 @@ def start_camera(mode: str, restart_hal: bool = False) -> dict[str, object]:
     PID_FILE.write_text(f"{proc.pid}\n", encoding="utf-8")
     MODE_FILE.write_text(f"{mode}\n", encoding="utf-8")
 
-    deadline = time.monotonic() + 2.5
+    deadline = time.monotonic() + 4.5
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             stop_camera(restart_hal=False)
@@ -621,8 +635,8 @@ cat << 'CAMHTML' > /usr/share/w737-camera/camera.html
     <div class="flash" id="flash"></div>
     <div class="focus-pill" id="focusPill">
       <span>Lấy nét</span>
-      <input id="focusRange" type="range" min="0" max="1023" value="350">
-      <span id="focusVal">350</span>
+      <input id="focusRange" type="range" min="0" max="1023" value="400">
+      <span id="focusVal">400</span>
     </div>
     <div class="toast" id="toast"></div>
   </div>
@@ -642,6 +656,12 @@ cat << 'CAMHTML' > /usr/share/w737-camera/camera.html
       <button class="tool-btn" id="rotBtn" onclick="cycleRotate()" title="Xoay 90 độ">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/>
+        </svg>
+      </button>
+      <button class="tool-btn" id="focusBtn" onclick="toggleFocusBar()" title="Chỉnh nét tay (Camera Sau)" style="display:none">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M4 16v2a2 2 0 0 0 2 2h2M16 20h2a2 2 0 0 0 2-2v-2"/>
+          <circle cx="12" cy="12" r="3"/>
         </svg>
       </button>
     </div>
@@ -736,13 +756,18 @@ async function startCamera(mode) {
         dot.classList.add("live");
       };
       img.src = "/api/camera/stream?t=" + Date.now();
-      lbl.textContent = mode === "front" ? "Camera Trước 5MP • 1080p" : "Camera Sau 8MP • 1080p";
+      lbl.textContent = mode === "front" ? "Camera Trước 5MP • Full 4:3" : "Camera Sau 8MP • Full 4:3";
       const fp = document.getElementById("focusPill");
+      const fb = document.getElementById("focusBtn");
       if (mode === "back") {
-        fp.classList.add("show");
+        fb.style.display = "grid";
+        fp.classList.toggle("show", focusOpen);
+        fb.classList.toggle("active", focusOpen);
         sendFocus(document.getElementById("focusRange").value);
       } else {
+        fb.style.display = "none";
         fp.classList.remove("show");
+        fb.classList.remove("active");
       }
     } else {
       lbl.textContent = "Lỗi bật camera";
@@ -857,7 +882,13 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("pagehide", stopCameraBeacon);
 
+let focusOpen = false;
 let focusTimer = null;
+function toggleFocusBar() {
+  focusOpen = !focusOpen;
+  document.getElementById("focusPill").classList.toggle("show", focusOpen && curMode === "back");
+  document.getElementById("focusBtn").classList.toggle("active", focusOpen);
+}
 function sendFocus(v) {
   fetch("/api/camera/focus", {
     method: "POST",
@@ -1219,11 +1250,14 @@ BTNCAMPATCH
   systemctl restart w737-button-daemon.service || true
 fi
 
-echo "=== [4/4] Quick 2s camera frame smoke test (stops cleanly afterwards to save battery) ==="
-/usr/local/sbin/w737-camera-ctl start front || true
-if [[ -s /run/w737-camera-frame.jpg ]]; then
-  echo "Smoke test OK: live JPEG frame ready ($(stat -c '%s' /run/w737-camera-frame.jpg) bytes)"
-fi
+echo "=== [4/4] Quick camera frame smoke test (front + back, stops cleanly afterwards) ==="
+for m in front back; do
+  /usr/local/sbin/w737-camera-ctl start "$m" || true
+  if [[ -s /run/w737-camera-frame.jpg ]]; then
+    DIMS="$(python3 -c 'from PIL import Image; print("x".join(map(str, Image.open("/run/w737-camera-frame.jpg").size)))' 2>/dev/null || echo unknown)"
+    echo "Smoke test ($m) OK: $(stat -c '%s' /run/w737-camera-frame.jpg) bytes (${DIMS})"
+  fi
+done
 /usr/local/sbin/w737-camera-ctl stop >/dev/null 2>&1 || true
 
 echo ""
