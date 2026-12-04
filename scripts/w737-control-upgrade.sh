@@ -497,6 +497,89 @@ if 'async function setAutoBright(' not in src:
     changed = True
 
 if changed:
+    pass
+
+wifi_fn_block = (
+    'def connect_wifi_network(ssid: str, pw: str = "") -> dict[str, object]:\n'
+    '    ssid = str(ssid or "").strip()\n'
+    '    pw = str(pw or "")\n'
+    '    if not ssid:\n'
+    '        return {"ok": False, "error": "missing ssid"}\n'
+    '    if not pw:\n'
+    '        rc, out, err = run_cmd(["nmcli", "connection", "up", "id", ssid], timeout=25)\n'
+    '        if rc == 0:\n'
+    '            return {"ok": True, "out": out, "error": err}\n'
+    '        rc2, out2, err2 = run_cmd(["nmcli", "dev", "wifi", "connect", ssid], timeout=25)\n'
+    '        return {"ok": rc2 == 0, "out": out2 or out, "error": err2 or err}\n'
+    '    rc, out, err = run_cmd(["nmcli", "dev", "wifi", "connect", ssid, "password", pw], timeout=25)\n'
+    '    if rc == 0:\n'
+    '        return {"ok": True, "out": out, "error": err}\n'
+    '    run_cmd(["nmcli", "connection", "delete", "id", ssid], timeout=8)\n'
+    '    rc2, out2, err2 = run_cmd(\n'
+    '        [\n'
+    '            "nmcli", "connection", "add",\n'
+    '            "type", "wifi",\n'
+    '            "ifname", "wlan0",\n'
+    '            "con-name", ssid,\n'
+    '            "ssid", ssid,\n'
+    '            "wifi-sec.key-mgmt", "wpa-psk",\n'
+    '            "wifi-sec.psk", pw,\n'
+    '        ],\n'
+    '        timeout=15,\n'
+    '    )\n'
+    '    if rc2 == 0:\n'
+    '        rc3, out3, err3 = run_cmd(["nmcli", "connection", "up", "id", ssid], timeout=25)\n'
+    '        return {"ok": rc3 == 0, "out": out3 or out2, "error": err3 or err2}\n'
+    '    return {"ok": False, "out": out2 or out, "error": err2 or err}\n\n\n'
+)
+
+if "def connect_wifi_network(" not in src:
+    src = src.replace(anchor_fn, wifi_fn_block + anchor_fn, 1)
+    changed = True
+
+if 'res = connect_wifi_network(ssid, pw)' not in src:
+    old_wifi_post = (
+        '        elif path == "/api/wifi/connect":\n'
+        '            ssid = str(body.get("ssid", "")).strip()\n'
+        '            pw = str(body.get("password", ""))\n'
+        '            if not ssid:\n'
+        '                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "missing ssid"})\n'
+        '                return\n'
+        '            cmd = ["nmcli", "dev", "wifi", "connect", ssid]\n'
+        '            if pw:\n'
+        '                cmd += ["password", pw]\n'
+        '            rc, out, err = run_cmd(cmd, timeout=25)\n'
+        '            self._send_json(HTTPStatus.OK, {"ok": rc == 0, "out": out, "error": err})'
+    )
+    new_wifi_post = (
+        '        elif path == "/api/wifi/connect":\n'
+        '            ssid = str(body.get("ssid", "")).strip()\n'
+        '            pw = str(body.get("password", ""))\n'
+        '            res = connect_wifi_network(ssid, pw)\n'
+        '            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)'
+    )
+    if old_wifi_post not in src:
+        raise RuntimeError("CTRLUPGRADE POST /api/wifi/connect anchor missing")
+    src = src.replace(old_wifi_post, new_wifi_post, 1)
+    changed = True
+
+if 'not x.startswith("192.168.240.")' not in src:
+    old_wifi_ip = '    return {"state": state, "ssid": conn, "ip": ip_out.split()[0] if ip_out else ""}'
+    new_wifi_ip = (
+        '    ips = [x for x in ip_out.split() if not x.startswith("192.168.240.") and ":" not in x]\n'
+        '    return {"state": state, "ssid": conn, "ip": ips[0] if ips else (ip_out.split()[0] if ip_out else "")}'
+    )
+    if old_wifi_ip in src:
+        src = src.replace(old_wifi_ip, new_wifi_ip, 1)
+        changed = True
+
+old_wifi_ph = 'placeholder="Nhập mật khẩu Wi-Fi (bỏ trống nếu mạng mở)"'
+new_wifi_ph = 'placeholder="Mật khẩu Wi-Fi (để trống nếu mạng đã lưu / mạng mở)"'
+if old_wifi_ph in src:
+    src = src.replace(old_wifi_ph, new_wifi_ph, 1)
+    changed = True
+
+if changed:
     p.write_text(src, encoding="utf-8", newline="\n")
     py_compile.compile(str(p), doraise=True)
     print(f"Upgraded & verified {p} cleanly!")

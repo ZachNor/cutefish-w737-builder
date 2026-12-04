@@ -1572,7 +1572,41 @@ def get_wifi_status() -> dict[str, object]:
             conn = parts[2] if len(parts) > 2 else ""
             break
     _, ip_out, _ = run_cmd(["hostname", "-I"])
-    return {"state": state, "ssid": conn, "ip": ip_out.split()[0] if ip_out else ""}
+    ips = [x for x in ip_out.split() if not x.startswith("192.168.240.") and ":" not in x]
+    return {"state": state, "ssid": conn, "ip": ips[0] if ips else (ip_out.split()[0] if ip_out else "")}
+
+
+def connect_wifi_network(ssid: str, pw: str = "") -> dict[str, object]:
+    ssid = str(ssid or "").strip()
+    pw = str(pw or "")
+    if not ssid:
+        return {"ok": False, "error": "missing ssid"}
+    if not pw:
+        rc, out, err = run_cmd(["nmcli", "connection", "up", "id", ssid], timeout=25)
+        if rc == 0:
+            return {"ok": True, "out": out, "error": err}
+        rc2, out2, err2 = run_cmd(["nmcli", "dev", "wifi", "connect", ssid], timeout=25)
+        return {"ok": rc2 == 0, "out": out2 or out, "error": err2 or err}
+    rc, out, err = run_cmd(["nmcli", "dev", "wifi", "connect", ssid, "password", pw], timeout=25)
+    if rc == 0:
+        return {"ok": True, "out": out, "error": err}
+    run_cmd(["nmcli", "connection", "delete", "id", ssid], timeout=8)
+    rc2, out2, err2 = run_cmd(
+        [
+            "nmcli", "connection", "add",
+            "type", "wifi",
+            "ifname", "wlan0",
+            "con-name", ssid,
+            "ssid", ssid,
+            "wifi-sec.key-mgmt", "wpa-psk",
+            "wifi-sec.psk", pw,
+        ],
+        timeout=15,
+    )
+    if rc2 == 0:
+        rc3, out3, err3 = run_cmd(["nmcli", "connection", "up", "id", ssid], timeout=25)
+        return {"ok": rc3 == 0, "out": out3 or out2, "error": err3 or err2}
+    return {"ok": False, "out": out2 or out, "error": err2 or err}
 
 
 def scan_wifi() -> list[dict[str, object]]:
@@ -1712,7 +1746,7 @@ HTML_PAGE = """<!DOCTYPE html>
       <div class="list" id="wifiList"></div>
       <div id="wifiForm" style="display:none;gap:8px;flex-direction:column;">
         <div class="sub" id="wifiTarget"></div>
-        <input id="wifiPass" type="password" placeholder="Nhập mật khẩu Wi-Fi (bỏ trống nếu mạng mở)">
+        <input id="wifiPass" type="password" placeholder="Mật khẩu Wi-Fi (để trống nếu mạng đã lưu / mạng mở)">
         <div class="row">
           <button class="pri" onclick="connectWifi()">Kết nối</button>
           <button onclick="document.getElementById('wifiForm').style.display='none'">Hủy</button>
@@ -1946,14 +1980,8 @@ class ControlHandler(BaseHTTPRequestHandler):
         elif path == "/api/wifi/connect":
             ssid = str(body.get("ssid", "")).strip()
             pw = str(body.get("password", ""))
-            if not ssid:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "missing ssid"})
-                return
-            cmd = ["nmcli", "dev", "wifi", "connect", ssid]
-            if pw:
-                cmd += ["password", pw]
-            rc, out, err = run_cmd(cmd, timeout=25)
-            self._send_json(HTTPStatus.OK, {"ok": rc == 0, "out": out, "error": err})
+            res = connect_wifi_network(ssid, pw)
+            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
         elif path == "/api/wifi/disconnect":
             rc, out, err = run_cmd(["nmcli", "dev", "disconnect", "wlan0"])
             self._send_json(HTTPStatus.OK, {"ok": rc == 0, "out": out, "error": err})
