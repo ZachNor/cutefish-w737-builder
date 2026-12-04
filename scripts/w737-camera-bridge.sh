@@ -7,12 +7,12 @@ if [[ "${EUID}" -ne 0 ]]; then
 fi
 
 echo "=== [1/4] Installing v4l2loopback + GStreamer libcamera & configuring /dev/video20 ==="
-if ! command -v gst-launch-1.0 >/dev/null 2>&1 || ! command -v v4l2-ctl >/dev/null 2>&1 || ! modinfo v4l2loopback >/dev/null 2>&1; then
+if ! command -v gst-launch-1.0 >/dev/null 2>&1 || ! command -v v4l2-ctl >/dev/null 2>&1 || ! modinfo v4l2loopback >/dev/null 2>&1 || ! python3 -c "import PIL" >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
   apt-get install -y --no-install-recommends \
     v4l2loopback-dkms gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-    gstreamer1.0-libcamera libcamera-tools v4l-utils
+    gstreamer1.0-libcamera libcamera-tools v4l-utils python3-pil
 fi
 
 echo "v4l2loopback" > /etc/modules-load.d/v4l2loopback.conf
@@ -101,6 +101,8 @@ CAMERAS = {
 DEV = "/dev/video20"
 PID_FILE = Path("/run/w737-camera.pid")
 MODE_FILE = Path("/run/w737-camera.mode")
+FRAME_FILE = Path("/run/w737-camera-frame.jpg")
+FRAME_TMP = Path("/run/w737-camera-frame.tmp")
 LOG_FILE = Path("/tmp/w737-camera.log")
 
 VIDIOC_S_FMT = 0xC0D05605
@@ -155,10 +157,10 @@ def get_status() -> dict[str, object]:
                 mode = MODE_FILE.read_text(encoding="utf-8").strip() if MODE_FILE.is_file() else "unknown"
                 if mode not in CAMERAS:
                     mode = "front"
-                return {"mode": mode, "running": True, "pid": pid}
+                return {"mode": mode, "running": True, "pid": pid, "has_frame": FRAME_FILE.is_file()}
         except (OSError, ValueError):
             pass
-    return {"mode": "off", "running": False}
+    return {"mode": "off", "running": False, "has_frame": False}
 
 
 def _kill_pid(pid: int, sig: int) -> None:
@@ -171,7 +173,7 @@ def _kill_pid(pid: int, sig: int) -> None:
             pass
 
 
-def stop_camera(restart_hal: bool = True) -> dict[str, object]:
+def stop_camera(restart_hal: bool = False) -> dict[str, object]:
     if PID_FILE.is_file():
         try:
             pid = int(PID_FILE.read_text(encoding="utf-8").strip())
@@ -186,6 +188,8 @@ def stop_camera(restart_hal: bool = True) -> dict[str, object]:
     subprocess.run(["pkill", "-x", "gst-launch-1.0"], capture_output=True, check=False)
     PID_FILE.unlink(missing_ok=True)
     MODE_FILE.unlink(missing_ok=True)
+    FRAME_FILE.unlink(missing_ok=True)
+    FRAME_TMP.unlink(missing_ok=True)
     if restart_hal:
         restart_android_camera_hal()
     return {"ok": True, "mode": "off", "running": False}
@@ -194,7 +198,11 @@ def stop_camera(restart_hal: bool = True) -> dict[str, object]:
 def stream_camera(mode: str) -> int:
     if mode not in CAMERAS:
         return 1
-    v4l_fd = os.open(DEV, os.O_RDWR)
+    v4l_fd: int | None = None
+    try:
+        v4l_fd = os.open(DEV, os.O_RDWR)
+    except OSError:
+        v4l_fd = None
     proc: subprocess.Popen[bytes] | None = None
     stopping = False
 
@@ -208,34 +216,38 @@ def stream_camera(mode: str) -> int:
     signal.signal(signal.SIGINT, _on_stop)
 
     try:
-        fmt = struct.pack(
-            "<IIIIIIIII172s",
-            V4L2_BUF_TYPE_VIDEO_OUTPUT,
-            0,
-            1280,
-            720,
-            V4L2_PIX_FMT_MJPEG,
-            V4L2_FIELD_NONE,
-            0,
-            524288,
-            V4L2_COLORSPACE_JPEG,
-            b"",
-        )
-        fcntl.ioctl(v4l_fd, VIDIOC_S_FMT, fmt)
+        if v4l_fd is not None:
+            fmt = struct.pack(
+                "<IIIIIIIII172s",
+                V4L2_BUF_TYPE_VIDEO_OUTPUT,
+                0,
+                1280,
+                720,
+                V4L2_PIX_FMT_MJPEG,
+                V4L2_FIELD_NONE,
+                0,
+                524288,
+                V4L2_COLORSPACE_JPEG,
+                b"",
+            )
+            try:
+                fcntl.ioctl(v4l_fd, VIDIOC_S_FMT, fmt)
+            except OSError:
+                pass
 
-        parm = struct.pack(
-            "<IIIII184s",
-            V4L2_BUF_TYPE_VIDEO_OUTPUT,
-            V4L2_CAP_TIMEPERFRAME,
-            0,
-            1,
-            30,
-            b"",
-        )
-        try:
-            fcntl.ioctl(v4l_fd, VIDIOC_S_PARM, parm)
-        except OSError:
-            pass
+            parm = struct.pack(
+                "<IIIII184s",
+                V4L2_BUF_TYPE_VIDEO_OUTPUT,
+                V4L2_CAP_TIMEPERFRAME,
+                0,
+                1,
+                30,
+                b"",
+            )
+            try:
+                fcntl.ioctl(v4l_fd, VIDIOC_S_PARM, parm)
+            except OSError:
+                pass
 
         cam_name = CAMERAS[mode]
         cmd = [
@@ -275,9 +287,15 @@ def stream_camera(mode: str) -> int:
                 frame = bytes(buf[:eoi + 2])
                 del buf[:eoi + 2]
                 try:
-                    os.write(v4l_fd, frame)
+                    FRAME_TMP.write_bytes(frame)
+                    os.replace(FRAME_TMP, FRAME_FILE)
                 except OSError:
                     pass
+                if v4l_fd is not None:
+                    try:
+                        os.write(v4l_fd, frame)
+                    except OSError:
+                        pass
     finally:
         if proc is not None and proc.poll() is None:
             proc.terminate()
@@ -285,30 +303,24 @@ def stream_camera(mode: str) -> int:
                 proc.wait(timeout=1.5)
             except subprocess.TimeoutExpired:
                 proc.kill()
-        try:
-            os.close(v4l_fd)
-        except OSError:
-            pass
+        if v4l_fd is not None:
+            try:
+                os.close(v4l_fd)
+            except OSError:
+                pass
     return 0
 
 
-def start_camera(mode: str) -> dict[str, object]:
+def start_camera(mode: str, restart_hal: bool = False) -> dict[str, object]:
     if mode not in CAMERAS:
         return {"ok": False, "error": f"unknown mode: {mode}"}
     stop_camera(restart_hal=False)
 
-    if not Path(DEV).exists():
-        subprocess.run(
-            ["modprobe", "v4l2loopback", "video_nr=20", "card_label=Galaxy Book2 Camera", "exclusive_caps=1", "max_buffers=4"],
-            capture_output=True,
-            check=False,
-        )
-    if not Path(DEV).exists():
-        return {"ok": False, "error": f"{DEV} not found"}
-    try:
-        os.chmod(DEV, 0o666)
-    except OSError:
-        pass
+    if Path(DEV).exists():
+        try:
+            os.chmod(DEV, 0o666)
+        except OSError:
+            pass
 
     with LOG_FILE.open("w", encoding="utf-8") as log_fh:
         proc = subprocess.Popen(
@@ -321,31 +333,38 @@ def start_camera(mode: str) -> dict[str, object]:
     PID_FILE.write_text(f"{proc.pid}\n", encoding="utf-8")
     MODE_FILE.write_text(f"{mode}\n", encoding="utf-8")
 
-    time.sleep(2.0)
-    if proc.poll() is not None:
-        stop_camera(restart_hal=False)
-        err = LOG_FILE.read_text(encoding="utf-8", errors="ignore")[-400:] if LOG_FILE.is_file() else "pipeline exited"
-        return {"ok": False, "mode": "off", "error": err}
+    deadline = time.monotonic() + 2.5
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            stop_camera(restart_hal=False)
+            err = LOG_FILE.read_text(encoding="utf-8", errors="ignore")[-400:] if LOG_FILE.is_file() else "pipeline exited"
+            return {"ok": False, "mode": "off", "error": err}
+        if FRAME_FILE.is_file():
+            break
+        time.sleep(0.1)
 
-    restart_android_camera_hal()
-    return {"ok": True, "mode": mode, "running": True, "pid": proc.pid}
+    if restart_hal:
+        restart_android_camera_hal()
+    return {"ok": True, "mode": mode, "running": True, "pid": proc.pid, "has_frame": FRAME_FILE.is_file()}
 
 
 def main() -> int:
     args = sys.argv[1:]
-    if len(args) >= 2 and args[0] == "--stream":
-        return stream_camera(args[1])
-    if not args or args[0] == "status":
+    with_hal = "--with-hal" in args
+    clean_args = [a for a in args if a != "--with-hal"]
+    if len(clean_args) >= 2 and clean_args[0] == "--stream":
+        return stream_camera(clean_args[1])
+    if not clean_args or clean_args[0] == "status":
         print(json.dumps(get_status()))
         return 0
-    if args[0] == "stop":
-        print(json.dumps(stop_camera(restart_hal=True)))
+    if clean_args[0] == "stop":
+        print(json.dumps(stop_camera(restart_hal=with_hal)))
         return 0
-    if args[0] == "start" and len(args) >= 2:
-        res = start_camera(args[1])
+    if clean_args[0] == "start" and len(clean_args) >= 2:
+        res = start_camera(clean_args[1], restart_hal=with_hal)
         print(json.dumps(res))
         return 0 if res.get("ok") else 1
-    print(json.dumps({"ok": False, "error": "usage: w737-camera-ctl [start front|back | stop | status]"}))
+    print(json.dumps({"ok": False, "error": "usage: w737-camera-ctl [start front|back [--with-hal] | stop | status]"}))
     return 1
 
 
@@ -354,7 +373,438 @@ if __name__ == "__main__":
 CAMCTL
 chmod +x /usr/local/sbin/w737-camera-ctl
 
-echo "=== [3/4] Patching W737 Control & button daemon (auto-stop camera on sleep) ==="
+mkdir -p /usr/share/w737-camera
+cat << 'CAMICON' > /usr/share/w737-camera/camera-icon.svg
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="32" fill="#181b22"/>
+  <rect x="20" y="34" width="88" height="64" rx="18" fill="#262b36" stroke="#8ab4f8" stroke-width="3"/>
+  <path d="M46 34l6-10h24l6 10" fill="#262b36" stroke="#8ab4f8" stroke-width="3" stroke-linejoin="round"/>
+  <circle cx="64" cy="66" r="21" fill="#0d1117" stroke="#a8c7fa" stroke-width="3.5"/>
+  <circle cx="64" cy="66" r="10" fill="#8ab4f8"/>
+  <circle cx="92" cy="48" r="4" fill="#3ddc84"/>
+</svg>
+CAMICON
+
+cat << 'CAMHTML' > /usr/share/w737-camera/camera.html
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/camera-manifest.json">
+<link rel="icon" href="/camera-icon.svg" type="image/svg+xml">
+<title>Pixel Camera</title>
+<style>
+  :root {
+    --bg: #000000;
+    --surface: #1d2027;
+    --surface-glass: rgba(24, 27, 34, 0.74);
+    --tonal: #272b35;
+    --text: #eef2fa;
+    --muted: #a1a7b8;
+    --accent: #a8c7fa;
+    --accent-fg: #0b2347;
+    --ok: #3ddc84;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100dvh; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: system-ui, -apple-system, Roboto, sans-serif;
+  }
+  .app {
+    display: flex; flex-direction: row; width: 100%; height: 100dvh;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  .stage {
+    position: relative; flex: 1; min-width: 0; min-height: 0;
+    margin: 12px 0 12px 12px; border-radius: 28px; overflow: hidden;
+    background: #08090c; display: flex; align-items: center; justify-content: center;
+  }
+  #stream {
+    width: 100%; height: 100%; object-fit: contain;
+    transition: transform 0.2s ease, opacity 0.2s ease;
+    opacity: 0;
+  }
+  #stream.ready { opacity: 1; }
+  .grid-overlay {
+    position: absolute; inset: 0; pointer-events: none; display: none;
+  }
+  .grid-overlay.on { display: block; }
+  .grid-overlay::before, .grid-overlay::after {
+    content: ""; position: absolute; inset: 0;
+  }
+  .grid-overlay::before {
+    background:
+      linear-gradient(to right, transparent 33.2%, rgba(255,255,255,0.22) 33.3%, transparent 33.5%, transparent 66.5%, rgba(255,255,255,0.22) 66.6%, transparent 66.8%),
+      linear-gradient(to bottom, transparent 33.2%, rgba(255,255,255,0.22) 33.3%, transparent 33.5%, transparent 66.5%, rgba(255,255,255,0.22) 66.6%, transparent 66.8%);
+  }
+  .flash {
+    position: absolute; inset: 0; background: #ffffff; opacity: 0;
+    pointer-events: none; transition: opacity 0.16s ease-out;
+  }
+  .flash.fire { opacity: 0.85; transition: none; }
+  .top-pill {
+    position: absolute; top: 16px; left: 16px; z-index: 5;
+    display: flex; align-items: center; gap: 10px;
+    background: var(--surface-glass); backdrop-filter: blur(12px);
+    padding: 6px 14px 6px 6px; border-radius: 999px;
+    border: 1px solid rgba(255,255,255,0.08);
+  }
+  .back-btn {
+    width: 34px; height: 34px; border-radius: 50%; border: 0;
+    background: rgba(255,255,255,0.1); color: var(--text);
+    display: grid; place-items: center; cursor: pointer; font-size: 18px;
+  }
+  .dot {
+    width: 9px; height: 9px; border-radius: 50%; background: var(--muted);
+  }
+  .dot.live { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .sensor-label { font-size: 13px; font-weight: 600; letter-spacing: 0.2px; }
+  .placeholder {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 10px; color: var(--muted);
+    pointer-events: none; font-size: 14px;
+  }
+  .placeholder.hide { display: none; }
+  .toast {
+    position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%) translateY(16px);
+    background: var(--surface-glass); backdrop-filter: blur(12px);
+    color: var(--text); padding: 10px 18px; border-radius: 999px;
+    font-size: 13px; font-weight: 500; opacity: 0; pointer-events: none;
+    transition: opacity 0.2s, transform 0.2s; z-index: 6;
+    border: 1px solid rgba(168,199,250,0.28);
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  .rail {
+    width: 126px; display: flex; flex-direction: column;
+    align-items: center; justify-content: space-between;
+    padding: 22px 12px;
+  }
+  .tools { display: flex; flex-direction: column; gap: 12px; align-items: center; }
+  .tool-btn {
+    width: 44px; height: 44px; border-radius: 50%; border: 0;
+    background: var(--tonal); color: var(--text);
+    display: grid; place-items: center; cursor: pointer;
+    transition: background 0.15s, color 0.15s, transform 0.12s;
+  }
+  .tool-btn:active { transform: scale(0.92); }
+  .tool-btn.active { background: var(--accent); color: var(--accent-fg); }
+
+  .shutter-wrap { display: flex; align-items: center; justify-content: center; }
+  .shutter {
+    width: 82px; height: 82px; border-radius: 50%;
+    border: 4px solid rgba(255,255,255,0.92); background: transparent;
+    padding: 5px; cursor: pointer; display: grid; place-items: center;
+  }
+  .shutter-core {
+    width: 100%; height: 100%; border-radius: 50%; background: #ffffff;
+    transition: transform 0.12s ease, background 0.12s ease;
+  }
+  .shutter:active .shutter-core, .shutter.busy .shutter-core {
+    transform: scale(0.86); background: var(--accent);
+  }
+
+  .bottom-actions { display: flex; flex-direction: column; gap: 16px; align-items: center; }
+  .flip-btn {
+    width: 52px; height: 52px; border-radius: 50%; border: 0;
+    background: var(--tonal); color: var(--text);
+    display: grid; place-items: center; cursor: pointer;
+  }
+  .flip-btn svg { transition: transform 0.35s cubic-bezier(0.2, 0.8, 0.2, 1); }
+  .flip-btn.spin svg { transform: rotate(180deg); }
+  .thumb {
+    width: 52px; height: 52px; border-radius: 50%; overflow: hidden;
+    border: 2px solid rgba(255,255,255,0.3); background: var(--surface);
+    cursor: pointer; padding: 0; display: grid; place-items: center;
+  }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; display: none; }
+  .thumb img.has { display: block; }
+
+  .modal {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.94); z-index: 20;
+    display: none; flex-direction: column; align-items: center; justify-content: center; padding: 20px;
+  }
+  .modal.open { display: flex; }
+  .modal img { max-width: 100%; max-height: 82dvh; border-radius: 18px; object-fit: contain; }
+  .modal button {
+    margin-top: 16px; border: 0; border-radius: 999px; padding: 12px 26px;
+    background: var(--accent); color: var(--accent-fg); font-size: 15px; font-weight: 600; cursor: pointer;
+  }
+
+  @media (orientation: portrait) {
+    .app { flex-direction: column; }
+    .stage { margin: 12px 12px 0 12px; }
+    .rail {
+      width: 100%; height: 158px; flex-direction: column;
+      justify-content: center; gap: 14px; padding: 10px 18px 14px;
+    }
+    .tools { flex-direction: row; gap: 18px; }
+    .bottom-actions {
+      position: relative; width: 100%; flex-direction: row; justify-content: space-around;
+    }
+    .rail-main {
+      width: 100%; display: flex; flex-direction: row;
+      align-items: center; justify-content: space-evenly;
+    }
+  }
+  @media (orientation: landscape) {
+    .rail-main {
+      display: flex; flex-direction: column; align-items: center; gap: 26px;
+    }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="stage">
+    <div class="top-pill">
+      <button class="back-btn" onclick="goBack()" title="Quay lại W737 Control">&#8592;</button>
+      <span class="dot" id="liveDot"></span>
+      <span class="sensor-label" id="sensorLabel">Đang khởi động Camera...</span>
+    </div>
+    <div class="placeholder" id="placeholder">Đang kết nối cảm biến camera...</div>
+    <img id="stream" alt="Camera preview">
+    <div class="grid-overlay" id="gridOverlay"></div>
+    <div class="flash" id="flash"></div>
+    <div class="toast" id="toast"></div>
+  </div>
+
+  <div class="rail">
+    <div class="tools">
+      <button class="tool-btn" id="gridBtn" onclick="toggleGrid()" title="Lưới 3x3">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M9 3v18M15 3v18M3 9h18M3 15h18"/>
+        </svg>
+      </button>
+      <button class="tool-btn" id="mirrorBtn" onclick="toggleMirror()" title="Lật gương">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M12 3v18M8 7l-4 5 4 5V7zM16 7l4 5-4 5V7z"/>
+        </svg>
+      </button>
+      <button class="tool-btn" id="rotBtn" onclick="cycleRotate()" title="Xoay 90 độ">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/>
+        </svg>
+      </button>
+    </div>
+
+    <div class="rail-main">
+      <button class="flip-btn" id="flipBtn" onclick="flipCamera()" title="Đổi Camera Trước / Sau">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M17 2l4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/>
+          <path d="M7 22l-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/>
+        </svg>
+      </button>
+      <div class="shutter-wrap">
+        <button class="shutter" id="shutterBtn" onclick="capturePhoto()" title="Chụp ảnh">
+          <span class="shutter-core"></span>
+        </button>
+      </div>
+      <button class="thumb" onclick="openPreview()" title="Ảnh vừa chụp">
+        <img id="thumbImg" alt="">
+      </button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="previewModal" onclick="closePreview()">
+  <img id="modalImg" src="" alt="Preview">
+  <button onclick="closePreview()">Đóng</button>
+</div>
+
+<script>
+let curMode = "front";
+let gridOn = localStorage.getItem("w737_cam_grid") === "1";
+let toastTimer = null;
+let starting = false;
+
+function getPrefs(mode) {
+  try {
+    const raw = localStorage.getItem("w737_cam_prefs_" + mode);
+    if (raw) return JSON.parse(raw);
+  } catch (e) {}
+  return { mirror: mode === "front", rotate: 0 };
+}
+
+function savePrefs(mode, prefs) {
+  try { localStorage.setItem("w737_cam_prefs_" + mode, JSON.stringify(prefs)); } catch (e) {}
+}
+
+function applyVisualPrefs() {
+  const p = getPrefs(curMode);
+  const t = [];
+  if (p.rotate) t.push(`rotate(${p.rotate}deg)`);
+  if (p.mirror) t.push("scaleX(-1)");
+  document.getElementById("stream").style.transform = t.join(" ");
+  document.getElementById("mirrorBtn").classList.toggle("active", !!p.mirror);
+  document.getElementById("rotBtn").classList.toggle("active", p.rotate !== 0);
+  document.getElementById("gridBtn").classList.toggle("active", gridOn);
+  document.getElementById("gridOverlay").classList.toggle("on", gridOn);
+}
+
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+}
+
+async function startCamera(mode) {
+  if (starting) return;
+  starting = true;
+  curMode = mode;
+  applyVisualPrefs();
+  const dot = document.getElementById("liveDot");
+  const lbl = document.getElementById("sensorLabel");
+  const img = document.getElementById("stream");
+  const ph = document.getElementById("placeholder");
+  dot.classList.remove("live");
+  img.classList.remove("ready");
+  ph.classList.remove("hide");
+  lbl.textContent = mode === "front" ? "Đang bật Camera Trước..." : "Đang bật Camera Sau...";
+
+  try {
+    const r = await fetch("/api/camera", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode }),
+    });
+    const d = await r.json();
+    if (d.ok) {
+      img.onload = () => {
+        img.classList.add("ready");
+        ph.classList.add("hide");
+        dot.classList.add("live");
+      };
+      img.src = "/api/camera/stream?t=" + Date.now();
+      lbl.textContent = mode === "front" ? "Camera Trước 5MP" : "Camera Sau 8MP";
+    } else {
+      lbl.textContent = "Lỗi bật camera";
+      showToast(d.error || "Không mở được camera");
+    }
+  } catch (e) {
+    lbl.textContent = "Lỗi kết nối";
+  } finally {
+    starting = false;
+  }
+}
+
+function stopCameraBeacon() {
+  const img = document.getElementById("stream");
+  img.src = "";
+  img.classList.remove("ready");
+  document.getElementById("liveDot").classList.remove("live");
+  try {
+    navigator.sendBeacon("/api/camera", new Blob([JSON.stringify({ mode: "off" })], { type: "application/json" }));
+  } catch (e) {}
+}
+
+function flipCamera() {
+  const btn = document.getElementById("flipBtn");
+  btn.classList.toggle("spin");
+  startCamera(curMode === "front" ? "back" : "front");
+}
+
+function toggleGrid() {
+  gridOn = !gridOn;
+  try { localStorage.setItem("w737_cam_grid", gridOn ? "1" : "0"); } catch (e) {}
+  applyVisualPrefs();
+}
+
+function toggleMirror() {
+  const p = getPrefs(curMode);
+  p.mirror = !p.mirror;
+  savePrefs(curMode, p);
+  applyVisualPrefs();
+}
+
+function cycleRotate() {
+  const p = getPrefs(curMode);
+  p.rotate = (p.rotate + 90) % 360;
+  savePrefs(curMode, p);
+  applyVisualPrefs();
+  showToast(`Xoay ${p.rotate}°`);
+}
+
+async function capturePhoto() {
+  const btn = document.getElementById("shutterBtn");
+  if (btn.classList.contains("busy")) return;
+  btn.classList.add("busy");
+  const fl = document.getElementById("flash");
+  fl.classList.add("fire");
+  setTimeout(() => fl.classList.remove("fire"), 40);
+
+  const p = getPrefs(curMode);
+  try {
+    const r = await fetch("/api/camera/capture", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rotate: p.rotate, mirror: p.mirror }),
+    });
+    const d = await r.json();
+    if (d.ok) {
+      refreshThumb();
+      showToast(d.saved_android ? `Đã lưu: ${d.file} (DCIM/Camera)` : `Đã chụp: ${d.file}`);
+    } else {
+      showToast(d.error || "Chụp thất bại");
+    }
+  } catch (e) {
+    showToast("Lỗi khi lưu ảnh");
+  } finally {
+    btn.classList.remove("busy");
+  }
+}
+
+function refreshThumb() {
+  const t = document.getElementById("thumbImg");
+  const url = "/api/camera/latest.jpg?t=" + Date.now();
+  const probe = new Image();
+  probe.onload = () => { t.src = url; t.classList.add("has"); };
+  probe.src = url;
+}
+
+function openPreview() {
+  const t = document.getElementById("thumbImg");
+  if (!t.classList.contains("has")) {
+    showToast("Chưa có ảnh nào được chụp");
+    return;
+  }
+  document.getElementById("modalImg").src = "/api/camera/latest.jpg?t=" + Date.now();
+  document.getElementById("previewModal").classList.add("open");
+}
+
+function closePreview() {
+  document.getElementById("previewModal").classList.remove("open");
+}
+
+async function goBack() {
+  stopCameraBeacon();
+  window.location.href = "/";
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") {
+    stopCameraBeacon();
+  } else if (document.visibilityState === "visible") {
+    startCamera(curMode);
+  }
+});
+window.addEventListener("pagehide", stopCameraBeacon);
+
+applyVisualPrefs();
+refreshThumb();
+startCamera("front");
+</script>
+</body>
+</html>
+CAMHTML
+
+echo "=== [3/4] Patching W737 Control (Pixel Camera PWA + API) & button daemon ==="
 if [[ -f /usr/local/sbin/w737-device-control ]]; then
   python3 - << 'CAMPATCH'
 from pathlib import Path
@@ -411,10 +861,11 @@ if "get_camera_status(" not in src:
             '    <div class="card">\n      <h2><span>Wi-Fi</span>',
             '    <div class="card">\n'
             '      <h2><span>Camera (5MP / 8MP)</span><span class="sub" id="camStatus">Đang tắt</span></h2>\n'
-            '      <div class="sub">Bật khi cần chụp/video call; tự tắt khi tắt màn hình để tiết kiệm pin.</div>\n'
+            '      <div class="sub">Mở giao diện Pixel Camera full màn hình hoặc bật nhanh cảm biến (tự tắt khi tắt màn hình).</div>\n'
             '      <div class="row">\n'
-            '        <button class="pri" onclick="setCam(\'front\')">Camera Trước</button>\n'
-            '        <button class="pri" onclick="setCam(\'back\')">Camera Sau</button>\n'
+            '        <button class="pri" onclick="window.location.href=\'/camera\'">Mở Pixel Camera</button>\n'
+            '        <button onclick="setCam(\'front\')">Camera Trước</button>\n'
+            '        <button onclick="setCam(\'back\')">Camera Sau</button>\n'
             '        <button class="dang" onclick="setCam(\'off\')">Tắt Camera</button>\n'
             '      </div>\n'
             '    </div>\n\n'
@@ -447,6 +898,156 @@ if "get_camera_status(" not in src:
         src = src.replace(old, new, 1)
     p.write_text(src, encoding="utf-8", newline="\n")
     print("Patched w737-device-control with Camera Trước / Sau / Tắt Camera UI + API")
+elif "Mở Pixel Camera" not in src:
+    old_btn = '        <button class="pri" onclick="setCam(\'front\')">Camera Trước</button>'
+    new_btn = (
+        '        <button class="pri" onclick="window.location.href=\'/camera\'">Mở Pixel Camera</button>\n'
+        '        <button onclick="setCam(\'front\')">Camera Trước</button>'
+    )
+    if old_btn in src:
+        src = src.replace(old_btn, new_btn, 1)
+        p.write_text(src, encoding="utf-8", newline="\n")
+        print("Added Mở Pixel Camera button to existing Camera card")
+
+if "def capture_camera_photo(" not in src:
+    pixel_block = (
+        'CAMERA_FRAME = Path("/run/w737-camera-frame.jpg")\n'
+        'CAMERA_LAST = Path("/run/w737-camera-last-capture.jpg")\n'
+        'CAMERA_MANIFEST = json.dumps({\n'
+        '    "name": "Pixel Camera W737",\n'
+        '    "short_name": "Camera",\n'
+        '    "start_url": "/camera",\n'
+        '    "display": "fullscreen",\n'
+        '    "background_color": "#000000",\n'
+        '    "theme_color": "#000000",\n'
+        '    "icons": [{"src": "/camera-icon.svg", "sizes": "any", "type": "image/svg+xml"}],\n'
+        '})\n\n\n'
+        'def capture_camera_photo(rotate: int = 0, mirror: bool = False) -> dict[str, object]:\n'
+        '    from datetime import datetime\n'
+        '    import io\n'
+        '    if not CAMERA_FRAME.is_file():\n'
+        '        return {"ok": False, "error": "Camera chưa sẵn sàng khung hình"}\n'
+        '    try:\n'
+        '        raw = CAMERA_FRAME.read_bytes()\n'
+        '    except OSError as exc:\n'
+        '        return {"ok": False, "error": str(exc)}\n'
+        '    rot = int(rotate) % 360\n'
+        '    if rot not in (0, 90, 180, 270):\n'
+        '        rot = 0\n'
+        '    jpg_bytes = raw\n'
+        '    if mirror or rot != 0:\n'
+        '        try:\n'
+        '            from PIL import Image\n'
+        '            img = Image.open(io.BytesIO(raw)).convert("RGB")\n'
+        '            if mirror:\n'
+        '                transpose_enum = getattr(Image, "Transpose", Image)\n'
+        '                img = img.transpose(transpose_enum.FLIP_LEFT_RIGHT)\n'
+        '            if rot != 0:\n'
+        '                img = img.rotate(-rot, expand=True)\n'
+        '            buf = io.BytesIO()\n'
+        '            img.save(buf, "JPEG", quality=92)\n'
+        '            jpg_bytes = buf.getvalue()\n'
+        '        except Exception:\n'
+        '            pass\n'
+        '    try:\n'
+        '        CAMERA_LAST.write_bytes(jpg_bytes)\n'
+        '    except OSError:\n'
+        '        pass\n'
+        '    fname = f"IMG_{datetime.now().strftime(\'%Y%m%d_%H%M%S\')}.jpg"\n'
+        '    saved_android = False\n'
+        '    try:\n'
+        '        r = subprocess.run(\n'
+        '            [\n'
+        '                "waydroid", "shell", "--", "sh", "-c",\n'
+        '                f"mkdir -p /sdcard/DCIM/Camera && cat > /sdcard/DCIM/Camera/{fname} && "\n'
+        '                f"am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/DCIM/Camera/{fname} >/dev/null 2>&1",\n'
+        '            ],\n'
+        '            input=jpg_bytes,\n'
+        '            capture_output=True,\n'
+        '            timeout=10,\n'
+        '            check=False,\n'
+        '        )\n'
+        '        saved_android = r.returncode == 0\n'
+        '    except Exception:\n'
+        '        saved_android = False\n'
+        '    return {"ok": True, "file": fname, "saved_android": saved_android}\n\n\n'
+    )
+    pixel_replacements = [
+        (
+            'def find_backlight() -> Path | None:',
+            pixel_block + 'def find_backlight() -> Path | None:',
+        ),
+        (
+            '        elif path == "/api/camera":\n            self._send_json(HTTPStatus.OK, {"ok": True, **get_camera_status()})',
+            '        elif path == "/api/camera":\n'
+            '            self._send_json(HTTPStatus.OK, {"ok": True, **get_camera_status()})\n'
+            '        elif path == "/camera":\n'
+            '            hp = Path("/usr/share/w737-camera/camera.html")\n'
+            '            if hp.is_file():\n'
+            '                self._send(HTTPStatus.OK, "text/html; charset=utf-8", hp.read_bytes())\n'
+            '            else:\n'
+            '                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "camera UI missing"})\n'
+            '        elif path == "/camera-manifest.json":\n'
+            '            self._send(HTTPStatus.OK, "application/manifest+json", CAMERA_MANIFEST.encode("utf-8"))\n'
+            '        elif path == "/camera-icon.svg":\n'
+            '            ip = Path("/usr/share/w737-camera/camera-icon.svg")\n'
+            '            if ip.is_file():\n'
+            '                self._send(HTTPStatus.OK, "image/svg+xml", ip.read_bytes())\n'
+            '            else:\n'
+            '                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "icon missing"})\n'
+            '        elif path == "/api/camera/latest.jpg":\n'
+            '            if CAMERA_LAST.is_file():\n'
+            '                self._send(HTTPStatus.OK, "image/jpeg", CAMERA_LAST.read_bytes())\n'
+            '            else:\n'
+            '                self._send(HTTPStatus.NOT_FOUND, "text/plain", b"none")\n'
+            '        elif path == "/api/camera/stream":\n'
+            '            import time\n'
+            '            self.send_response(HTTPStatus.OK)\n'
+            '            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")\n'
+            '            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")\n'
+            '            self.end_headers()\n'
+            '            last_mtime = 0\n'
+            '            idle_deadline = time.monotonic() + 10.0\n'
+            '            while True:\n'
+            '                try:\n'
+            '                    st = CAMERA_FRAME.stat()\n'
+            '                    if st.st_mtime_ns != last_mtime:\n'
+            '                        data = CAMERA_FRAME.read_bytes()\n'
+            '                        if data:\n'
+            '                            last_mtime = st.st_mtime_ns\n'
+            '                            idle_deadline = time.monotonic() + 10.0\n'
+            '                            hdr = f"--frame\\r\\nContent-Type: image/jpeg\\r\\nContent-Length: {len(data)}\\r\\n\\r\\n".encode("ascii")\n'
+            '                            self.wfile.write(hdr + data + b"\\r\\n")\n'
+            '                            self.wfile.flush()\n'
+            '                except FileNotFoundError:\n'
+            '                    if time.monotonic() > idle_deadline:\n'
+            '                        break\n'
+            '                except (BrokenPipeError, ConnectionResetError, OSError):\n'
+            '                    break\n'
+            '                if time.monotonic() > idle_deadline:\n'
+            '                    break\n'
+            '                time.sleep(0.02)',
+        ),
+        (
+            '        elif path == "/api/camera":\n            mode = str(body.get("mode", "off")).strip()\n            res = set_camera_mode(mode)\n            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)',
+            '        elif path == "/api/camera":\n'
+            '            mode = str(body.get("mode", "off")).strip()\n'
+            '            res = set_camera_mode(mode)\n'
+            '            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)\n'
+            '        elif path == "/api/camera/capture":\n'
+            '            rot = int(body.get("rotate", 0))\n'
+            '            mir = bool(body.get("mirror", False))\n'
+            '            res = capture_camera_photo(rot, mir)\n'
+            '            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.SERVICE_UNAVAILABLE, res)',
+        ),
+    ]
+    missing_px = [old for old, _ in pixel_replacements if old not in src]
+    if missing_px:
+        raise RuntimeError(f"CAMPATCH Pixel UI target(s) missing: {missing_px}")
+    for old, new in pixel_replacements:
+        src = src.replace(old, new, 1)
+    p.write_text(src, encoding="utf-8", newline="\n")
+    print("Patched w737-device-control with Pixel Camera PWA (/camera) + MJPEG stream + DCIM capture")
 CAMPATCH
   systemctl restart w737-device-control.service || true
 fi
@@ -486,14 +1087,13 @@ BTNCAMPATCH
   systemctl restart w737-button-daemon.service || true
 fi
 
-echo "=== [4/4] Quick live test: starting Front Camera (MJPG 1280x720) & checking Android Camera HAL ==="
+echo "=== [4/4] Quick 2s camera frame smoke test (stops cleanly afterwards to save battery) ==="
 /usr/local/sbin/w737-camera-ctl start front || true
-v4l2-ctl -d /dev/video20 --get-fmt-video | grep -E "Width/Height|Pixel Format|Size Image" || true
-v4l2-ctl -d /dev/video20 --list-formats-ext || true
-if waydroid status 2>/dev/null | grep -qi "RUNNING"; then
-  sleep 2.5
-  waydroid shell -- dumpsys media.camera 2>/dev/null | grep -iE "Number of camera|Camera ID|Facing|external" | head -n 20 || true
+if [[ -s /run/w737-camera-frame.jpg ]]; then
+  echo "Smoke test OK: live JPEG frame ready ($(stat -c '%s' /run/w737-camera-frame.jpg) bytes)"
 fi
+/usr/local/sbin/w737-camera-ctl stop >/dev/null 2>&1 || true
 
 echo ""
-echo "Camera bridge ready! Open W737 Control (http://192.168.240.1:8737) to switch Camera Trước / Camera Sau / Tắt Camera."
+echo "Pixel Camera UI ready!"
+echo "Open http://192.168.240.1:8737/camera in Chrome on Android, then menu -> Add to Home screen for a standalone Pixel Camera icon!"
