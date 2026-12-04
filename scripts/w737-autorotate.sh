@@ -9,6 +9,9 @@ if [[ "${MODE}" != "--probe" ]]; then
 fi
 
 echo "=== W737 SLPI Accelerometer Probe ==="
+echo "Services (tqftpserv/rmtfs/pd-mapper):"
+systemctl is-active tqftpserv rmtfs pd-mapper 2>/dev/null || true
+ls -la /var/lib/tqftpserv /lib/firmware/qcom/sdm850/SAMSUNG/W737/ 2>/dev/null | head -n 25 || true
 python3 - << 'SLPIPROBE'
 import ctypes
 import os
@@ -174,29 +177,47 @@ def recv_msg(timeout: float = 1.5):
 
 
 accel_uid = None
+raw_qmi_logs = 0
 try:
+    # Query both specific "accel" and "" (all registered SLPI sensor types)
     send_pb(1, ssc_req(0xABABABABABABABAB, 0xABABABABABABABAB, 512, pbb(1, b"accel") + pbv(3, 1)))
+    send_pb(2, ssc_req(0xABABABABABABABAB, 0xABABABABABABABAB, 512, pbb(1, b"")))
     deadline = time.time() + 3.0
-    while time.time() < deadline and not accel_uid:
-        item = recv_msg(1.0)
-        if not item or item[0] != "pb":
+    while time.time() < deadline:
+        item = recv_msg(0.6)
+        if not item:
+            if accel_uid:
+                break
+            continue
+        if item[0] == "qmi":
+            if raw_qmi_logs < 10:
+                raw_qmi_logs += 1
+                print(f"qmi flags=0x{item[1]:02x} mid=0x{item[2]:04x} tlvs={item[3].hex()}")
             continue
         for f, w, v in pbd(item[1]):
             if f == 2 and w == 2 and isinstance(v, bytes):
                 ev = {ef: evv for ef, _, evv in pbd(v)}
                 if 1 in ev and 3 in ev and struct.unpack("<I", ev[1])[0] == 768:
-                    for sf, sw, sv in pbd(ev[3]):
-                        if sf == 2 and sw == 2 and isinstance(sv, bytes):
+                    suid_fields = pbd(ev[3])
+                    dtype = ""
+                    uids: list[tuple[int, int]] = []
+                    for sf, sw, sv in suid_fields:
+                        if sf == 1 and sw == 2 and isinstance(sv, bytes):
+                            dtype = sv.decode("utf-8", "ignore")
+                        elif sf == 2 and sw == 2 and isinstance(sv, bytes):
                             ud = {uf: uv for uf, _, uv in pbd(sv)}
                             if 1 in ud and 2 in ud:
-                                accel_uid = (
+                                uids.append((
                                     struct.unpack("<Q", ud[1])[0],
                                     struct.unpack("<Q", ud[2])[0],
-                                )
+                                ))
+                    print(f"SUID resp: data_type={dtype!r}, count={len(uids)}")
+                    if dtype == "accel" and uids and not accel_uid:
+                        accel_uid = uids[0]
     print("Accel SUID:", tuple(hex(x) for x in accel_uid) if accel_uid else None)
     if accel_uid:
-        send_pb(2, ssc_req(accel_uid[0], accel_uid[1], 1))
-        send_pb(3, ssc_req(accel_uid[0], accel_uid[1], 513, pbf(1, 5.0)))
+        send_pb(3, ssc_req(accel_uid[0], accel_uid[1], 1))
+        send_pb(4, ssc_req(accel_uid[0], accel_uid[1], 513, pbf(1, 5.0)))
         samples = 0
         deadline = time.time() + 4.5
         while time.time() < deadline and samples < 6:
@@ -242,7 +263,7 @@ try:
 finally:
     if accel_uid:
         try:
-            send_pb(4, ssc_req(accel_uid[0], accel_uid[1], 10))
+            send_pb(5, ssc_req(accel_uid[0], accel_uid[1], 10))
         except Exception:
             pass
     os.close(fd)
