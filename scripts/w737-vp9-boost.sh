@@ -274,7 +274,7 @@ mkdir -p "${OVERLAY_VENDOR}/lib"
 install -m 0644 "${BUILD_DIR}/libstagefrighthw.so" "${OUT_SO}"
 ls -lh "${OUT_SO}"
 
-echo "=== [3/4] Registering OMX.qcom.video.decoder.vp9 & Samsung/SDM850 props ==="
+echo "=== [3/4] Registering OMX.qcom.video.decoder.vp9, H.264 720p30 cap & SM-T860/SDM850 props ==="
 python3 - << 'VP9XMLPATCH'
 import os
 from pathlib import Path
@@ -337,9 +337,9 @@ if vid_src.is_file():
         vid_xml,
         "OMX.google.h264.decoder",
         [
-            (r'<Limit\s+name="size"\s+min="2x2"\s+max="[^"]+"\s*/>', '<Limit name="size" min="2x2" max="4080x4080" />'),
-            (r'<Limit\s+name="block-count"\s+range="[^"]+"\s*/>', '<Limit name="block-count" range="1-32768" />'),
-            (r'<Limit\s+name="blocks-per-second"\s+range="[^"]+"\s*/>', '<Limit name="blocks-per-second" range="1-1966080" />'),
+            (r'<Limit\s+name="size"\s+min="2x2"\s+max="[^"]+"\s*/>', '<Limit name="size" min="2x2" max="1280x1280" />'),
+            (r'<Limit\s+name="block-count"\s+range="[^"]+"\s*/>', '<Limit name="block-count" range="1-3600" />'),
+            (r'<Limit\s+name="blocks-per-second"\s+range="[^"]+"\s*/>', '<Limit name="blocks-per-second" range="1-120000" />'),
         ],
     )
     vid_xml = _patch_codec(
@@ -393,10 +393,13 @@ import re
 ID_PROPS = {
     "ro.product.brand": "samsung",
     "ro.product.manufacturer": "samsung",
+    "ro.product.model": "SM-T860",
     "ro.product.system.brand": "samsung",
     "ro.product.system.manufacturer": "samsung",
+    "ro.product.system.model": "SM-T860",
     "ro.product.vendor.brand": "samsung",
     "ro.product.vendor.manufacturer": "samsung",
+    "ro.product.vendor.model": "SM-T860",
     "ro.soc.manufacturer": "Qualcomm",
     "ro.soc.model": "SDM850",
 }
