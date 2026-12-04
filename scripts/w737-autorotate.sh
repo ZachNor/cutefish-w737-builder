@@ -24,11 +24,11 @@ out = subprocess.check_output(["qrtr-lookup"], text=True)
 node = port = None
 for line in out.splitlines():
     parts = line.split()
-    if len(parts) >= 5 and parts[0] == "4098":
+    if len(parts) >= 5 and parts[0] == "400":
         node, port = int(parts[3]), int(parts[4])
         break
-assert node is not None, "QRTR service 4098 (SLPI SSC) not found"
-print(f"Found SLPI SSC service 4098 at node={node} port={port}")
+assert node is not None, "QRTR service 400 (Snapdragon Sensor Core service) not found"
+print(f"Found SLPI SSC service 400 at node={node} port={port}")
 
 
 def vi(n: int) -> bytes:
