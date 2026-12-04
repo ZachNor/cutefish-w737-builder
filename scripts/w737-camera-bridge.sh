@@ -24,6 +24,37 @@ cat << 'UDEVRULE' > /etc/udev/rules.d/99-w737-v4l2loopback.rules
 KERNEL=="video20", MODE="0666"
 UDEVRULE
 
+[[ -x /usr/local/sbin/w737-camera-ctl ]] && /usr/local/sbin/w737-camera-ctl stop >/dev/null 2>&1 || true
+pkill -x gst-launch-1.0 2>/dev/null || true
+
+V4L2_VER="$(python3 - << 'V4L2PATCH'
+from pathlib import Path
+import re
+
+changed_ver = ""
+for hdr in sorted(Path("/usr/src").glob("v4l2loopback-*/v4l2loopback_formats.h")):
+    src = hdr.read_text(encoding="utf-8")
+    updated = re.sub(
+        r"(V4L2_PIX_FMT_MJPEG\b[^}]*?\.depth\s*=\s*)32",
+        r"\g<1>8",
+        src,
+        count=1,
+        flags=re.S,
+    )
+    if updated != src:
+        hdr.write_text(updated, encoding="utf-8", newline="\n")
+        changed_ver = hdr.parent.name.removeprefix("v4l2loopback-")
+        break
+print(changed_ver)
+V4L2PATCH
+)"
+
+if [[ -n "${V4L2_VER}" ]]; then
+  echo "Rebuilding v4l2loopback ${V4L2_VER} (MJPG depth=8 for Android 1843200 buffer limit)..."
+  dkms build -m v4l2loopback -v "${V4L2_VER}" -k "$(uname -r)" --force
+  dkms install -m v4l2loopback -v "${V4L2_VER}" -k "$(uname -r)" --force
+fi
+
 modprobe -r v4l2loopback 2>/dev/null || true
 modprobe v4l2loopback video_nr=20 card_label="Galaxy Book2 Camera" exclusive_caps=1 max_buffers=4
 chmod 0666 /dev/video20 2>/dev/null || true
@@ -35,8 +66,16 @@ if [[ -f "${NODES_FILE}" ]] && ! grep -q "/dev/video20" "${NODES_FILE}"; then
 fi
 
 if waydroid status 2>/dev/null | grep -qi "RUNNING"; then
-  if ! waydroid shell -- test -e /dev/video20 >/dev/null 2>&1; then
+  HOST_DEV="$(stat -c '%t:%T' /dev/video20 2>/dev/null || true)"
+  CONT_DEV="$(waydroid shell -- stat -c '%t:%T' /dev/video20 2>/dev/null | tr -d '\r\n' || true)"
+  if [[ -z "${CONT_DEV}" || "${HOST_DEV}" != "${CONT_DEV}" ]]; then
+    waydroid shell -- umount /dev/video20 >/dev/null 2>&1 || true
+    waydroid shell -- rm -f /dev/video20 >/dev/null 2>&1 || true
     lxc-device -P /var/lib/waydroid/lxc -n waydroid add /dev/video20 >/dev/null 2>&1 || true
+    CONT_DEV="$(waydroid shell -- stat -c '%t:%T' /dev/video20 2>/dev/null | tr -d '\r\n' || true)"
+    if [[ -n "${HOST_DEV}" && "${HOST_DEV}" != "${CONT_DEV}" ]]; then
+      echo "NOTE: Container /dev/video20 (${CONT_DEV:-none}) differs from host (${HOST_DEV}) — run 'sudo reboot' once to bind the patched module."
+    fi
   fi
   waydroid shell -- chmod 0666 /dev/video20 >/dev/null 2>&1 || true
 fi
@@ -449,6 +488,7 @@ fi
 
 echo "=== [4/4] Quick live test: starting Front Camera (MJPG 1280x720) & checking Android Camera HAL ==="
 /usr/local/sbin/w737-camera-ctl start front || true
+v4l2-ctl -d /dev/video20 --get-fmt-video | grep -E "Width/Height|Pixel Format|Size Image" || true
 v4l2-ctl -d /dev/video20 --list-formats-ext || true
 if waydroid status 2>/dev/null | grep -qi "RUNNING"; then
   sleep 2.5
