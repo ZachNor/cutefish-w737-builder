@@ -6,7 +6,7 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
-echo "=== [1/6] Keeping YouTube PiP & background apps alive (Sleep/LMK/SurfaceFlinger/zram) ==="
+echo "=== [1/5] Keeping YouTube PiP & background apps alive (Sleep/LMK/SurfaceFlinger/zram) ==="
 mkdir -p /etc/systemd /etc/sysctl.d
 
 cat << 'ZRAMCONF' > /etc/systemd/zram-generator.conf
@@ -146,7 +146,7 @@ if updated != src:
 BATSYNCPATCH
 fi
 
-echo "=== [2/6] Eliminating 5s USB-C Hub delay (usbcore autosuspend=-1 & 100ms PD poll) ==="
+echo "=== [2/5] Eliminating 5s USB-C Hub delay (usbcore autosuspend=-1 & 100ms PD poll) ==="
 mkdir -p /etc/modprobe.d /etc/udev/rules.d
 cat << 'USBMOD' > /etc/modprobe.d/w737-usb-fast.conf
 options usbcore autosuspend=-1
@@ -304,7 +304,7 @@ BTNFASPATCH
   systemctl restart w737-button-daemon.service 2>/dev/null || true
 fi
 
-echo "=== [3/6] Tuning CPU/GPU responsiveness & 0.85x smooth animations ==="
+echo "=== [3/5] Tuning CPU/GPU responsiveness & 0.85x smooth animations ==="
 cat << 'PERFTUNE' > /usr/local/sbin/w737-perf-tune
 #!/usr/bin/env python3
 """Responsive SDM850 schedutil + Adreno devfreq tuning for Galaxy Book2 SM-W737."""
@@ -388,7 +388,7 @@ if waydroid status 2>/dev/null | grep -qi RUNNING; then
   ' >/dev/null 2>&1 || true
 fi
 
-echo "=== [4/6] Installing True S-Pen (SOURCE_STYLUS + 4096 Pressure + Eraser) & Hardware Palm Rejection ==="
+echo "=== [4/5] Installing True S-Pen (SOURCE_STYLUS + 4096 Pressure + Eraser) & Hardware Palm Rejection ==="
 mkdir -p /etc/udev/rules.d
 cat << 'SPENUDEV' > /etc/udev/rules.d/99-w737-spen.rules
 ATTRS{name}=="W737 S Pen Stylus", ENV{LIBINPUT_IGNORE_DEVICE}="1", MODE="0666"
@@ -1269,22 +1269,13 @@ systemctl daemon-reload
 systemctl enable w737-spen-bridge.service
 systemctl restart w737-spen-bridge.service || true
 
-echo "=== [5/6] Reloading services ==="
+echo "=== [5/5] Reloading services ==="
 systemctl daemon-reload
 systemctl restart w737-battery-sync.service 2>/dev/null || true
 if systemctl is-enabled --quiet w737-device-control.service 2>/dev/null; then
   systemctl restart w737-device-control.service 2>/dev/null || true
 fi
 
-echo "=== [6/6] Egis ET510 (TrustZone) Fingerprint Hardware Readiness Probe ==="
-echo "kernel: $(uname -r)"
-echo "dev_nodes: $(ls -la /dev/qseecom /dev/ion 2>/dev/null | tr '\n' ' ' || echo none)"
-echo "kallsyms_qseecom: $(grep -E 'qcom_scm_qseecom|qseecom' /proc/kallsyms 2>/dev/null | head -n 5 | tr '\n' ';' || echo unavailable)"
-echo "dt_nodes: $(find /sys/firmware/devicetree/base -iname '*fp*' -o -iname '*finger*' -o -iname '*egis*' -o -iname '*qsee*' 2>/dev/null | head -n 10 | tr '\n' ' ' || echo none)"
-echo "dkms: $(dkms status 2>/dev/null | tr '\n' ';' || echo none)"
-echo "lsmod_sec: $(lsmod 2>/dev/null | grep -iE 'qsee|egis|fp|tz|scm' | tr '\n' ';' || echo none)"
-echo "kheaders: $(test -d /lib/modules/$(uname -r)/build && echo present || echo missing)"
-
 echo ""
 echo "w737-system-boost + True S-Pen Palm Rejection complete!"
-echo "Paste section [6/6] output in chat, then run 'sudo reboot' to load the new USB-C + SurfaceFlinger/LMK tuning."
+echo "Run 'sudo reboot' to load the new USB-C + SurfaceFlinger/LMK + S-Pen hover tuning."
