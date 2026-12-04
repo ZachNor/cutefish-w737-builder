@@ -59,18 +59,7 @@ ATTRS{name}=="W737 Touch Proxy", MODE="0666"
 SPENUDEV
 udevadm control --reload-rules >/dev/null 2>&1 || true
 
-for cfg in /var/lib/waydroid/lxc/waydroid/config_nodes /var/lib/waydroid/lxc/waydroid/config; do
-  if [[ -f "${cfg}" ]]; then
-    if ! grep -q "c 13:\* rwm" /var/lib/waydroid/lxc/waydroid/config /var/lib/waydroid/lxc/waydroid/config_nodes 2>/dev/null; then
-      if [[ -d /sys/fs/cgroup/cgroup.controllers || -e /sys/fs/cgroup/cgroup.controllers ]]; then
-        echo "lxc.cgroup2.devices.allow = c 13:* rwm" >> "${cfg}"
-      else
-        echo "lxc.cgroup.devices.allow = c 13:* rwm" >> "${cfg}"
-      fi
-    fi
-    break
-  fi
-done
+sed -i '/lxc\.cgroup2\?\.devices\.allow = c 13:\* rwm/d' /var/lib/waydroid/lxc/waydroid/config_nodes /var/lib/waydroid/lxc/waydroid/config 2>/dev/null || true
 
 cat << 'SPEN' > /usr/local/sbin/w737-spen-bridge
 #!/usr/bin/env python3
@@ -672,13 +661,6 @@ def _waydroid_stylus_watcher(router: PalmRejectRouter, stop_evt: threading.Event
         try:
             st = os.stat(ev_node)
             maj, min_n = os.major(st.st_rdev), os.minor(st.st_rdev)
-            if attached_node != ev_node:
-                subprocess.run(
-                    ["lxc-device", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "add", ev_node],
-                    capture_output=True,
-                    timeout=5,
-                    check=False,
-                )
             subprocess.run(
                 [
                     "waydroid", "shell", "--", "sh", "-c",
