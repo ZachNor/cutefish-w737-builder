@@ -22,7 +22,7 @@ vm.page-cluster = 0
 VMCONF
 sysctl -p /etc/sysctl.d/99-w737-vm.conf >/dev/null 2>&1 || true
 systemctl daemon-reload
-systemctl restart systemd-zram-setup@zram0.service 2>/dev/null || true
+systemctl start dev-zram0.swap 2>/dev/null || true
 
 python3 - << 'PROPPATCH'
 from pathlib import Path
@@ -104,6 +104,61 @@ if init_path.is_file():
             init_path.write_text(src[:m.start(2)] + new_body + src[m.end(2):], encoding="utf-8", newline="\n")
             print(f"Updated {init_path} desired property map")
 PROPPATCH
+
+python3 - << 'CODECPATCH'
+import os
+from pathlib import Path
+import re
+import xml.etree.ElementTree as ET
+
+src_candidates = [
+    Path("/var/lib/waydroid/rootfs/vendor/etc/media_codecs_google_video.xml"),
+    Path("/var/lib/waydroid/overlay/vendor/etc/media_codecs_google_video.xml"),
+]
+src_path = next((p for p in src_candidates if p.is_file()), None)
+dst_path = Path("/var/lib/waydroid/overlay/vendor/etc/media_codecs_google_video.xml")
+
+
+def _patch_codec(xml_text: str, codec_name: str, rules: list[tuple[str, str]]) -> str:
+    pattern = re.compile(
+        rf'(<MediaCodec\b[^>]*name="{re.escape(codec_name)}"[^>]*>.*?</MediaCodec>)',
+        flags=re.S,
+    )
+
+    def _repl(m: re.Match[str]) -> str:
+        blk = m.group(1)
+        for old_pat, new_str in rules:
+            blk = re.sub(old_pat, new_str, blk, count=1)
+        return blk
+
+    return pattern.sub(_repl, xml_text, count=1)
+
+
+if src_path is not None:
+    raw_xml = src_path.read_text(encoding="utf-8")
+    updated = _patch_codec(
+        raw_xml,
+        "OMX.google.vp9.decoder",
+        [
+            (r'<Limit\s+name="size"\s+min="2x2"\s+max="2048x2048"\s*/>', '<Limit name="size" min="2x2" max="4096x2160" />'),
+            (r'<Limit\s+name="block-count"\s+range="1-16384"\s*/>', '<Limit name="block-count" range="1-32768" />'),
+            (r'<Limit\s+name="blocks-per-second"\s+range="1-500000"\s*/>', '<Limit name="blocks-per-second" range="1-1966080" />'),
+        ],
+    )
+    updated = _patch_codec(
+        updated,
+        "OMX.google.h264.decoder",
+        [
+            (r'<Limit\s+name="blocks-per-second"\s+range="1-1966080"\s*/>', '<Limit name="blocks-per-second" range="1-245760" />'),
+        ],
+    )
+    ET.fromstring(updated)
+    if not dst_path.is_file() or dst_path.read_text(encoding="utf-8") != updated:
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        dst_path.write_text(updated, encoding="utf-8", newline="\n")
+        os.chmod(dst_path, 0o644)
+        print(f"Updated {dst_path} to prefer OMX.google.vp9.decoder for 1080p60/1440p")
+CODECPATCH
 
 if [[ -f /usr/local/sbin/w737-battery-sync ]]; then
   python3 - << 'BATSYNCPATCH'
