@@ -253,8 +253,12 @@ menuentry "Windows 11" --class windows {{
     insmod part_gpt
     insmod fat
     insmod chain
-    search --no-floppy --file --set=win_esp /EFI/Microsoft/Boot/bootmgfw.efi
-    chainloader ($win_esp)/EFI/Microsoft/Boot/bootmgfw.efi
+    search --no-floppy --file --set=root /EFI/Microsoft/Boot/bootmgfw.efi
+    chainloader /EFI/Microsoft/Boot/bootmgfw.efi
+}}
+
+menuentry "Windows 11 (UEFI Direct)" --class windows {{
+    exit
 }}
 """
 
