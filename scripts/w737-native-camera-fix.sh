@@ -15,6 +15,7 @@ OUT_FIX_32="${OVERLAY_VENDOR}/lib/libminigbm_gralloc_w737_fix.so"
 OUT_FIX_64="${OVERLAY_VENDOR}/lib64/libminigbm_gralloc_w737_fix.so"
 OUT_MAP_32="${OVERLAY_VENDOR}/lib/hw/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so"
 OUT_MAP_64="${OVERLAY_VENDOR}/lib64/hw/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so"
+OUT_ALLOC_64="${OVERLAY_VENDOR}/bin/hw/android.hardware.graphics.allocator@4.0-service.minigbm_gbm_mesa"
 
 trap 'rm -rf "${BUILD_DIR}"' EXIT
 rm -rf "${BUILD_DIR}"
@@ -62,6 +63,13 @@ if [[ ! -s "${BUILD_DIR}/lib/cam34.orig.so" ]] || ! file "${BUILD_DIR}/lib/cam34
   exit 1
 fi
 echo "Extracted 32-bit camera.device@3.4-external-impl.so cleanly (${BUILD_DIR}/lib/cam34.orig.so)"
+
+waydroid shell -- cat /vendor/bin/hw/android.hardware.graphics.allocator@4.0-service.minigbm_gbm_mesa > "${BUILD_DIR}/lib64/alloc4.orig"
+if [[ ! -s "${BUILD_DIR}/lib64/alloc4.orig" ]] || ! file "${BUILD_DIR}/lib64/alloc4.orig" | grep -q "ELF 64-bit"; then
+  echo "ERROR: Extracted ${BUILD_DIR}/lib64/alloc4.orig is not a valid ELF 64-bit binary." >&2
+  exit 1
+fi
+echo "Extracted 64-bit allocator@4.0 binary cleanly (${BUILD_DIR}/lib64/alloc4.orig)"
 
 echo "=== [2/4] Compiling 32/64-bit minigbm dmabuf shim & patching mapper@4.0 DT_NEEDED ==="
 cat << 'MINIGBMFIXC' > "${BUILD_DIR}/w737_minigbm_fix.c"
@@ -120,6 +128,9 @@ typedef int (*fn_cros_lock)(
 
 typedef int (*fn_cros_unlock)(
     void *self, const native_handle_t *handle, int *release_fence);
+
+typedef int (*fn_cros_is_supported)(void *self, const void *desc);
+typedef int (*fn_cros_allocate)(void *self, const void *desc, native_handle_t **out_handle);
 
 static dmabuf_map_t g_maps[MAX_DMABUF_MAPS];
 static volatile int g_map_lock = 0;
@@ -307,6 +318,74 @@ int _ZN19cros_gralloc_driver6unlockEPK13native_handlePi(
     }
     return real_fn(self, handle, release_fence);
 }
+
+static int w737_is_cam_rgba_desc(const void *desc) {
+    if (!desc) {
+        return 0;
+    }
+    const u8 *b = (const u8 *)desc;
+    u32 droid_fmt = *(const u32 *)(const void *)(b + 8);
+    u32 drm_fmt = *(const u32 *)(const void *)(b + 16);
+    u64 use_flags = *(const u64 *)(const void *)(b + 24);
+    if ((droid_fmt == 1U || droid_fmt == 2U) &&
+        (drm_fmt == 0x34324241U || drm_fmt == 0x34324258U) &&
+        ((use_flags & 0xc0ULL) != 0ULL)) {
+        return 1;
+    }
+    return 0;
+}
+
+int _ZN19cros_gralloc_driver12is_supportedEPK30cros_gralloc_buffer_descriptor(
+    void *self, const void *desc) {
+    static fn_cros_is_supported real_fn = 0;
+    if (!real_fn) {
+        real_fn = (fn_cros_is_supported)resolve_minigbm_sym(
+            "_ZN19cros_gralloc_driver12is_supportedEPK30cros_gralloc_buffer_descriptor",
+            (void *)_ZN19cros_gralloc_driver12is_supportedEPK30cros_gralloc_buffer_descriptor);
+    }
+    if (!real_fn) {
+        return 0;
+    }
+    int ret = real_fn(self, desc);
+    if (!ret && w737_is_cam_rgba_desc(desc)) {
+        u64 *flags_ptr = (u64 *)(void *)((u8 *)(uptr)desc + 24);
+        u64 orig_flags = *flags_ptr;
+        *flags_ptr = orig_flags & ~0xc0ULL;
+        ret = real_fn(self, desc);
+        *flags_ptr = orig_flags;
+    }
+    return ret;
+}
+
+int _ZN19cros_gralloc_driver8allocateEPK30cros_gralloc_buffer_descriptorPP13native_handle(
+    void *self, const void *desc, native_handle_t **out_handle) {
+    static fn_cros_allocate real_fn = 0;
+    static int log_cnt = 0;
+    if (!real_fn) {
+        real_fn = (fn_cros_allocate)resolve_minigbm_sym(
+            "_ZN19cros_gralloc_driver8allocateEPK30cros_gralloc_buffer_descriptorPP13native_handle",
+            (void *)_ZN19cros_gralloc_driver8allocateEPK30cros_gralloc_buffer_descriptorPP13native_handle);
+    }
+    if (!real_fn) {
+        return -1;
+    }
+    int ret = real_fn(self, desc, out_handle);
+    if (ret != 0 && w737_is_cam_rgba_desc(desc)) {
+        u64 *flags_ptr = (u64 *)(void *)((u8 *)(uptr)desc + 24);
+        u64 orig_flags = *flags_ptr;
+        *flags_ptr = orig_flags & ~0xc0ULL;
+        ret = real_fn(self, desc, out_handle);
+        *flags_ptr = orig_flags;
+        if (log_cnt < 4) {
+            log_cnt++;
+            __android_log_print(
+                4, "W737MinigbmFix",
+                "allocate RGBA_8888 camera retry #%d ret=%d",
+                log_cnt, ret);
+        }
+    }
+    return ret;
+}
 MINIGBMFIXC
 
 build_minigbm_shim() {
@@ -349,7 +428,11 @@ build_minigbm_shim() {
 
   local syms_out
   syms_out="$(readelf -Ws "${out_so}")"
-  for sym in _ZN19cros_gralloc_driver4lockEPK13native_handleibPK9rectanglejPPh _ZN19cros_gralloc_driver6unlockEPK13native_handlePi; do
+  for sym in \
+    _ZN19cros_gralloc_driver4lockEPK13native_handleibPK9rectanglejPPh \
+    _ZN19cros_gralloc_driver6unlockEPK13native_handlePi \
+    _ZN19cros_gralloc_driver12is_supportedEPK30cros_gralloc_buffer_descriptor \
+    _ZN19cros_gralloc_driver8allocateEPK30cros_gralloc_buffer_descriptorPP13native_handle; do
     if ! grep -qw "${sym}" <<< "${syms_out}"; then
       echo "ERROR: Exported symbol missing in ${out_so}: ${sym}" >&2
       exit 1
@@ -369,9 +452,12 @@ old = b"libminigbm_gralloc_gbm_mesa.so\x00"
 new = b"libminigbm_gralloc_w737_fix.so\x00"
 assert len(old) == len(new) == 31
 
-for ld in ("lib", "lib64"):
-    src = build_dir / ld / "mapper4.orig.so"
-    dst = build_dir / ld / "android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so"
+targets = [
+    (build_dir / "lib" / "mapper4.orig.so", build_dir / "lib" / "android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so"),
+    (build_dir / "lib64" / "mapper4.orig.so", build_dir / "lib64" / "android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so"),
+    (build_dir / "lib64" / "alloc4.orig", build_dir / "lib64" / "android.hardware.graphics.allocator@4.0-service.minigbm_gbm_mesa"),
+]
+for src, dst in targets:
     data = src.read_bytes()
     if data.count(old) == 1:
         patched = data.replace(old, new, 1)
@@ -391,6 +477,10 @@ for ld in lib lib64; do
     exit 1
   fi
 done
+if ! readelf -d "${BUILD_DIR}/lib64/android.hardware.graphics.allocator@4.0-service.minigbm_gbm_mesa" | grep NEEDED | grep -q "libminigbm_gralloc_w737_fix.so"; then
+  echo "ERROR: allocator@4.0 missing libminigbm_gralloc_w737_fix.so in DT_NEEDED" >&2
+  exit 1
+fi
 
 python3 - "${BUILD_DIR}" << 'PATCHCAM34'
 from pathlib import Path
@@ -400,33 +490,46 @@ build_dir = Path(sys.argv[1])
 src = build_dir / "lib" / "cam34.orig.so"
 dst = build_dir / "lib" / "camera.device@3.4-external-impl.so"
 
-old = bytes.fromhex("4f f0 23 00 39 44 58 bf 45 f2 59 60 58 bf c3 f2 31 20")
-new = bytes.fromhex("4f f0 23 00 39 44 00 bf 00 bf 00 bf 00 bf 00 bf 00 bf")
-assert len(old) == len(new) == 18
+orig_yv12  = bytes.fromhex("4f f0 23 00 39 44 58 bf 45 f2 59 60 58 bf c3 f2 31 20")
+prev_ycbcr = bytes.fromhex("4f f0 23 00 39 44 00 bf 00 bf 00 bf 00 bf 00 bf 00 bf")
+new_rgba   = bytes.fromhex("4f f0 23 00 39 44 58 bf 4f f0 01 00 00 bf 00 bf 00 bf")
+assert len(orig_yv12) == len(prev_ycbcr) == len(new_rgba) == 18
 
 data = src.read_bytes()
-old_cnt = data.count(old)
-new_cnt = data.count(new)
-if old_cnt == 1:
-    patched = data.replace(old, new, 1)
+orig_cnt = data.count(orig_yv12)
+prev_cnt = data.count(prev_ycbcr)
+new_cnt = data.count(new_rgba)
+if orig_cnt == 1:
+    patched = data.replace(orig_yv12, new_rgba, 1)
     assert len(patched) == len(data)
     dst.write_bytes(patched)
-    print(f"Patched configureStreams YV12 -> YCBCR_420_888 in {dst} cleanly")
+    print(f"Patched configureStreams YV12 -> RGBA_8888 in {dst} cleanly")
+elif prev_cnt == 1:
+    patched = data.replace(prev_ycbcr, new_rgba, 1)
+    assert len(patched) == len(data)
+    dst.write_bytes(patched)
+    print(f"Patched configureStreams YCBCR_420_888 -> RGBA_8888 in {dst} cleanly")
 elif new_cnt == 1:
     dst.write_bytes(data)
-    print(f"Preserved already-patched configureStreams in {dst}")
+    print(f"Preserved already-patched configureStreams RGBA_8888 in {dst}")
 else:
-    raise AssertionError(f"{src}: expected 1 match (old_cnt={old_cnt}, new_cnt={new_cnt})")
+    raise AssertionError(
+        f"{src}: expected 1 match (orig_cnt={orig_cnt}, prev_cnt={prev_cnt}, new_cnt={new_cnt})"
+    )
 PATCHCAM34
 
 echo "Compiling streamlined 32-bit libw737_camfix.so (libyuv safety hooks)..."
 cat << 'CAMFIXC' > "${BUILD_DIR}/w737_camfix.c"
 typedef __UINT8_TYPE__ u8;
 typedef __UINT32_TYPE__ u32;
+typedef __UINT64_TYPE__ u64;
 typedef __UINTPTR_TYPE__ uptr;
 typedef __SIZE_TYPE__ usize;
 
 #define BIONIC_RTLD_NEXT ((void *)0xfffffffeU)
+#define BIONIC_RTLD_LAZY 0x00001
+#define BIONIC_RTLD_NOLOAD 0x00004
+#define W737_RGBA_MAGIC_CSTRIDE 0x57375247U
 #define O_CREAT_BIONIC 00000100
 #define O_TMPFILE_BIONIC 020000000
 #define ANDROID_LENS_FACING 0x00080005U
@@ -434,6 +537,7 @@ typedef __SIZE_TYPE__ usize;
 #define ANDROID_LENS_FACING_BACK 1U
 #define ANDROID_LENS_FACING_EXTERNAL 2U
 
+void *dlopen(const char *filename, int flag);
 void *dlsym(void *handle, const char *symbol);
 int __android_log_print(int prio, const char *tag, const char *fmt, ...);
 
@@ -449,6 +553,42 @@ typedef struct {
     u32 tag;
     u8 pad[56];
 } W737MetaEntry;
+
+typedef struct {
+    int version;
+    int numFds;
+    int numInts;
+    int data[1];
+} w737_native_handle_t;
+
+typedef struct {
+    void *y;
+    void *cb;
+    void *cr;
+    u32 yStride;
+    u32 cStride;
+    u32 chromaStep;
+} W737YCbCrLayout;
+
+static void *resolve_cam_sym(const char *lib_name, const char *sym, void *self_fn) {
+    void *p = dlsym(BIONIC_RTLD_NEXT, sym);
+    if (p && p != self_fn) {
+        return p;
+    }
+    if (lib_name) {
+        void *h = dlopen(lib_name, BIONIC_RTLD_LAZY | BIONIC_RTLD_NOLOAD);
+        if (!h) {
+            h = dlopen(lib_name, BIONIC_RTLD_LAZY);
+        }
+        if (h) {
+            p = dlsym(h, sym);
+            if (p && p != self_fn) {
+                return p;
+            }
+        }
+    }
+    return 0;
+}
 
 static volatile int g_last_video_id = -1;
 
@@ -770,6 +910,88 @@ int I420ToNV21(
         dst_y, dst_stride_y, dst_vu, dst_stride_vu, width, height);
 }
 
+typedef int (*fn_I420ToABGR)(
+    const u8 *src_y, int src_stride_y,
+    const u8 *src_u, int src_stride_u,
+    const u8 *src_v, int src_stride_v,
+    u8 *dst_abgr, int dst_stride_abgr,
+    int width, int height);
+
+typedef void *(*fn_importer_lock)(
+    void *self, const void * const *buf_ref, u64 cpu_usage, const void *access_region);
+
+typedef W737YCbCrLayout (*fn_importer_lock_ycbcr)(
+    void *self, const void * const *buf_ref, u64 cpu_usage, const void *access_region);
+
+W737YCbCrLayout _ZN7android8hardware6camera6common4V1_06helper14HandleImporter9lockYCbCrERPK13native_handleyRKNS0_8graphics6mapper4V2_07IMapper4RectE(
+    void *self, const void * const *buf_ref, u64 cpu_usage, const void *access_region) {
+    static fn_importer_lock real_lock = 0;
+    static fn_importer_lock_ycbcr real_lock_ycbcr = 0;
+    static int log_rgba = 0;
+    W737YCbCrLayout out;
+    out.y = 0;
+    out.cb = 0;
+    out.cr = 0;
+    out.yStride = 0;
+    out.cStride = 0;
+    out.chromaStep = 0;
+
+    const w737_native_handle_t *h = (buf_ref && *buf_ref) ? (const w737_native_handle_t *)(*buf_ref) : 0;
+    if (h && h->numFds >= 1 && h->numFds <= 4 && (h->numFds + h->numInts) >= 31) {
+        const u32 *hw = (const u32 *)(const void *)h;
+        u32 droid_fmt = hw[31];
+        u32 drm_fmt = hw[25];
+        u32 width = hw[23];
+        u32 pstride = hw[15];
+        if ((droid_fmt == 1U || droid_fmt == 2U) &&
+            (drm_fmt == 0x34324241U || drm_fmt == 0x34324258U) &&
+            width > 0U) {
+            if (!real_lock) {
+                real_lock = (fn_importer_lock)resolve_cam_sym(
+                    "camera.device@3.4-external-impl.so",
+                    "_ZN7android8hardware6camera6common4V1_06helper14HandleImporter4lockERPK13native_handleyRKNS0_8graphics6mapper4V2_07IMapper4RectE",
+                    0);
+            }
+            if (real_lock) {
+                void *rgba = real_lock(self, buf_ref, cpu_usage, access_region);
+                if (rgba) {
+                    u32 bstride = hw[7];
+                    if (bstride < width * 4U && pstride >= width) {
+                        bstride = pstride * 4U;
+                    }
+                    if (log_rgba < 4) {
+                        log_rgba++;
+                        __android_log_print(
+                            4, "W737CamFix",
+                            "lockYCbCr RGBA_8888 #%d handle=%p w=%u fmt=%u drm=0x%x bstride=%u ptr=%p",
+                            log_rgba, (const void *)h, (unsigned int)width,
+                            (unsigned int)droid_fmt, (unsigned int)drm_fmt,
+                            (unsigned int)bstride, rgba);
+                    }
+                    out.y = rgba;
+                    out.cb = (u8 *)rgba + 1;
+                    out.cr = (u8 *)rgba + 2;
+                    out.yStride = bstride;
+                    out.cStride = W737_RGBA_MAGIC_CSTRIDE;
+                    out.chromaStep = 2U;
+                    return out;
+                }
+            }
+        }
+    }
+
+    if (!real_lock_ycbcr) {
+        real_lock_ycbcr = (fn_importer_lock_ycbcr)resolve_cam_sym(
+            "camera.device@3.4-external-impl.so",
+            "_ZN7android8hardware6camera6common4V1_06helper14HandleImporter9lockYCbCrERPK13native_handleyRKNS0_8graphics6mapper4V2_07IMapper4RectE",
+            (void *)_ZN7android8hardware6camera6common4V1_06helper14HandleImporter9lockYCbCrERPK13native_handleyRKNS0_8graphics6mapper4V2_07IMapper4RectE);
+    }
+    if (real_lock_ycbcr) {
+        return real_lock_ycbcr(self, buf_ref, cpu_usage, access_region);
+    }
+    return out;
+}
+
 int I420ToNV12(
     const u8 *src_y, int src_stride_y,
     const u8 *src_u, int src_stride_u,
@@ -778,7 +1000,26 @@ int I420ToNV12(
     u8 *dst_uv, int dst_stride_uv,
     int width, int height) {
     static fn_I420ToNV real_fn = 0;
+    static fn_I420ToABGR real_abgr = 0;
     static int log_repairs = 0;
+    static int log_abgr = 0;
+    if ((u32)dst_stride_uv == W737_RGBA_MAGIC_CSTRIDE && dst_y && dst_uv == dst_y + 1) {
+        if (!real_abgr) {
+            real_abgr = (fn_I420ToABGR)resolve_cam_sym("libyuv.so", "I420ToABGR", 0);
+        }
+        if (real_abgr) {
+            if (log_abgr < 4) {
+                log_abgr++;
+                __android_log_print(
+                    4, "W737CamFix",
+                    "I420ToABGR RGBA_8888 #%d %dx%d dst=%p stride=%d",
+                    log_abgr, width, height, (const void *)dst_y, dst_stride_y);
+            }
+            return real_abgr(
+                src_y, src_stride_y, src_u, src_stride_u, src_v, src_stride_v,
+                dst_y, dst_stride_y, width, height);
+        }
+    }
     return call_nv_hook(
         "I420ToNV12", &real_fn, &log_repairs,
         src_y, src_stride_y, src_u, src_stride_u, src_v, src_stride_v,
@@ -812,7 +1053,9 @@ if grep -qE "libc\.so\.6|/tmp/" <<< "${NEEDED_OUT}"; then
 fi
 
 SYMS_OUT="$(readelf -Ws "${BUILD_DIR}/libw737_camfix.so")"
-for sym in I420Copy I420ToNV21 I420ToNV12 open openat __open_2 add_camera_metadata_entry update_camera_metadata_entry; do
+for sym in \
+  I420Copy I420ToNV21 I420ToNV12 open openat __open_2 add_camera_metadata_entry update_camera_metadata_entry \
+  _ZN7android8hardware6camera6common4V1_06helper14HandleImporter9lockYCbCrERPK13native_handleyRKNS0_8graphics6mapper4V2_07IMapper4RectE; do
   if ! grep -qw "${sym}" <<< "${SYMS_OUT}"; then
     echo "ERROR: Exported symbol missing in libw737_camfix.so: ${sym}" >&2
     exit 1
@@ -820,11 +1063,12 @@ for sym in I420Copy I420ToNV21 I420ToNV12 open openat __open_2 add_camera_metada
 done
 echo "Verified all 32/64-bit shims and patched mapper@4.0 libraries"
 
-echo "=== [3/4] Installing all 7 overlay files into Waydroid /vendor overlay ==="
+echo "=== [3/4] Installing all 8 overlay files into Waydroid /vendor overlay ==="
 install -D -m 0644 "${BUILD_DIR}/lib/libminigbm_gralloc_w737_fix.so" "${OUT_FIX_32}"
 install -D -m 0644 "${BUILD_DIR}/lib64/libminigbm_gralloc_w737_fix.so" "${OUT_FIX_64}"
 install -D -m 0644 "${BUILD_DIR}/lib/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so" "${OUT_MAP_32}"
 install -D -m 0644 "${BUILD_DIR}/lib64/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so" "${OUT_MAP_64}"
+install -D -m 0755 "${BUILD_DIR}/lib64/android.hardware.graphics.allocator@4.0-service.minigbm_gbm_mesa" "${OUT_ALLOC_64}"
 install -D -m 0644 "${BUILD_DIR}/libw737_camfix.so" "${OUT_CAMFIX_32}"
 install -D -m 0644 "${BUILD_DIR}/lib/camera.device@3.4-external-impl.so" "${OUT_CAM34}"
 
@@ -850,10 +1094,10 @@ if [[ -f /var/lib/waydroid/waydroid.cfg ]] && ! grep -qE '^\s*mount_overlays\s*=
 fi
 
 echo "Installed overlay files:"
-ls -la "${OUT_FIX_32}" "${OUT_FIX_64}" "${OUT_MAP_32}" "${OUT_MAP_64}" "${OUT_CAMFIX_32}" "${OUT_CAM34}" "${OUT_RC}"
+ls -la "${OUT_FIX_32}" "${OUT_FIX_64}" "${OUT_MAP_32}" "${OUT_MAP_64}" "${OUT_ALLOC_64}" "${OUT_CAMFIX_32}" "${OUT_CAM34}" "${OUT_RC}"
 
 echo "=== [4/4] Next steps ==="
 echo "1. Reboot to remount Waydroid vendor overlay: sudo reboot"
 echo "2. After reboot, start /dev/video20 + HAL: sudo /usr/local/sbin/w737-camera-ctl start front --with-hal"
 echo "3. Open Chrome (webcammictest.com) or Messenger and verify: sudo waydroid shell -- logcat -d | grep -iE 'W737MinigbmFix|W737CamFix|cr_VideoCapture' | tail -n 35"
-echo "Rollback anytime: sudo rm -f '${OUT_FIX_32}' '${OUT_FIX_64}' '${OUT_MAP_32}' '${OUT_MAP_64}' '${OUT_CAMFIX_32}' '${OUT_CAM34}' '${OUT_RC}' && sudo reboot"
+echo "Rollback anytime: sudo rm -f '${OUT_FIX_32}' '${OUT_FIX_64}' '${OUT_MAP_32}' '${OUT_MAP_64}' '${OUT_ALLOC_64}' '${OUT_CAMFIX_32}' '${OUT_CAM34}' '${OUT_RC}' && sudo reboot"
