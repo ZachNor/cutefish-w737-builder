@@ -45,6 +45,7 @@ public class BrightnessSyncService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        HostApi.init(getApplicationContext());
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null) {
             NotificationChannel ch = new NotificationChannel(

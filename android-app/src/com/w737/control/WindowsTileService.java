@@ -15,6 +15,7 @@ public class WindowsTileService extends TileService {
     @Override
     public void onStartListening() {
         super.onStartListening();
+        HostApi.init(getApplicationContext());
         Tile tile = getQsTile();
         if (tile != null) {
             tile.setLabel(getString(R.string.tile_win_label));
@@ -26,6 +27,7 @@ public class WindowsTileService extends TileService {
 
     @Override
     public void onClick() {
+        HostApi.init(getApplicationContext());
         unlockAndRun(() -> {
             AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Chuyển sang Windows 11 ARM?")

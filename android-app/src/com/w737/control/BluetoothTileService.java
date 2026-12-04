@@ -68,11 +68,13 @@ public class BluetoothTileService extends TileService {
     @Override
     public void onStartListening() {
         super.onStartListening();
+        HostApi.init(getApplicationContext());
         refreshTile();
     }
 
     @Override
     public void onClick() {
+        HostApi.init(getApplicationContext());
         final boolean target = !currentPowered;
         executor.execute(() -> {
             try {

@@ -6,6 +6,7 @@ import android.graphics.Color;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.View;
+import android.webkit.CookieManager;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -17,6 +18,9 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.util.Collections;
+import java.util.Map;
+
 public class MainActivity extends Activity {
     private WebView webView;
     private LinearLayout errorView;
@@ -24,6 +28,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        HostApi.init(getApplicationContext());
         startForegroundService(new Intent(this, BrightnessSyncService.class));
 
         FrameLayout root = new FrameLayout(this);
@@ -44,6 +49,9 @@ public class MainActivity extends Activity {
         ws.setJavaScriptEnabled(true);
         ws.setDomStorageEnabled(true);
         ws.setCacheMode(WebSettings.LOAD_NO_CACHE);
+        CookieManager cookieManager = CookieManager.getInstance();
+        cookieManager.setAcceptCookie(true);
+        cookieManager.setAcceptThirdPartyCookies(webView, false);
 
         errorView = new LinearLayout(this);
         errorView.setOrientation(LinearLayout.VERTICAL);
@@ -64,7 +72,7 @@ public class MainActivity extends Activity {
         retry.setOnClickListener(v -> {
             errorView.setVisibility(View.GONE);
             webView.setVisibility(View.VISIBLE);
-            webView.loadUrl(HostApi.BASE_URL);
+            loadAuthenticatedUrl(HostApi.BASE_URL);
         });
 
         errorView.addView(msg);
@@ -72,6 +80,18 @@ public class MainActivity extends Activity {
 
         webView.setWebChromeClient(new WebChromeClient());
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                if (request != null && request.getUrl() != null) {
+                    String target = request.getUrl().toString();
+                    if (target.startsWith(HostApi.BASE_URL)) {
+                        loadAuthenticatedUrl(target);
+                        return true;
+                    }
+                }
+                return false;
+            }
+
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
@@ -99,7 +119,20 @@ public class MainActivity extends Activity {
             FrameLayout.LayoutParams.MATCH_PARENT
         ));
         setContentView(root);
-        webView.loadUrl(HostApi.BASE_URL);
+        loadAuthenticatedUrl(HostApi.BASE_URL);
+    }
+
+    private void loadAuthenticatedUrl(String url) {
+        if (webView == null) {
+            return;
+        }
+        String token = HostApi.getToken();
+        if (token != null && !token.isEmpty()) {
+            Map<String, String> headers = Collections.singletonMap(HostApi.TOKEN_HEADER, token);
+            webView.loadUrl(url, headers);
+        } else {
+            webView.loadUrl(url);
+        }
     }
 
     @Override

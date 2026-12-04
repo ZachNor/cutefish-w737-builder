@@ -18,6 +18,7 @@ public class WifiTileService extends TileService {
     @Override
     public void onStartListening() {
         super.onStartListening();
+        HostApi.init(getApplicationContext());
         executor.execute(() -> {
             String ssid = "";
             boolean ok = false;
