@@ -78,7 +78,7 @@ src = src.replace('\n  if (s.fp) renderFp(s.fp);', '')
 src = remove_span(src, 'let fpAutoUnlock = true;\n', 'async function pwr(action) {')
 
 if src != orig:
-    fd, tmp_name = tempfile.mkstemp(prefix="w737-devctrl-", suffix=".py", dir="/tmp")
+    fd, tmp_name = tempfile.mkstemp(prefix=".w737-devctrl-", suffix=".py", dir=str(p.parent))
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
