@@ -103,11 +103,11 @@ int I420Copy(
     int abs_h = height < 0 ? -height : height;
     if (dst_y && width > 0 && abs_h > 0 && dst_stride_y >= width) {
         usize y_size = (usize)dst_stride_y * (usize)abs_h;
-        usize max_span = (y_size << 2) + 65536U;
+        usize max_span = (y_size << 2) + (32U << 20);
         int half_w = (width + 1) >> 1;
         int half_h = (abs_h + 1) >> 1;
-        int u_ok = ptr_sane(dst_u, dst_y, y_size >> 1, max_span) && (dst_stride_u >= half_w);
-        int v_ok = ptr_sane(dst_v, dst_y, y_size >> 1, max_span) && (dst_stride_v >= half_w);
+        int u_ok = ptr_sane(dst_u, dst_y, 1U, max_span) && (dst_stride_u >= half_w);
+        int v_ok = ptr_sane(dst_v, dst_y, 1U, max_span) && (dst_stride_v >= half_w);
 
         if (!u_ok || !v_ok) {
             int c_stride = dst_stride_y >> 1;
@@ -133,7 +133,7 @@ int I420Copy(
             dst_v = new_v;
             dst_stride_u = c_stride;
             dst_stride_v = c_stride;
-        } else if (log_pass < 2) {
+        } else if (abs_h >= 64 && log_pass < 2) {
             log_pass++;
             __android_log_print(
                 4, "W737CamFix",
@@ -174,8 +174,8 @@ static int call_nv_hook(
     int abs_h = height < 0 ? -height : height;
     if (dst_y && width > 0 && abs_h > 0 && dst_stride_y >= width) {
         usize y_size = (usize)dst_stride_y * (usize)abs_h;
-        usize max_span = (y_size << 2) + 65536U;
-        if (!ptr_sane(dst_uv, dst_y, y_size >> 1, max_span) || dst_stride_uv < width) {
+        usize max_span = (y_size << 2) + (32U << 20);
+        if (!ptr_sane(dst_uv, dst_y, 1U, max_span) || dst_stride_uv < width) {
             u8 *new_uv = dst_y + y_size;
             if (*log_repairs < 5) {
                 (*log_repairs)++;
