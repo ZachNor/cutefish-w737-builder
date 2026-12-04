@@ -781,7 +781,7 @@ async function startCamera(mode) {
     const r = await fetch("/api/camera", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mode }),
+      body: JSON.stringify({ mode, hal: false }),
     });
     const d = await r.json();
     if (d.ok) {
@@ -822,7 +822,7 @@ function stopCameraBeacon() {
   img.classList.remove("ready");
   document.getElementById("liveDot").classList.remove("live");
   try {
-    navigator.sendBeacon("/api/camera", new Blob([JSON.stringify({ mode: "off" })], { type: "application/json" }));
+    navigator.sendBeacon("/api/camera", new Blob([JSON.stringify({ mode: "off", hal: false })], { type: "application/json" }));
   } catch (e) {}
 }
 
@@ -959,6 +959,7 @@ echo "=== [3/4] Patching W737 Control (Pixel Camera PWA + API) & button daemon =
 if [[ -f /usr/local/sbin/w737-device-control ]]; then
   python3 - << 'CAMPATCH'
 from pathlib import Path
+import re
 
 p = Path("/usr/local/sbin/w737-device-control")
 src = p.read_text(encoding="utf-8")
@@ -975,8 +976,10 @@ get_cam_fn = (
     '    return {"mode": "off", "running": False}\n\n\n'
 )
 set_cam_fn = (
-    'def set_camera_mode(mode: str) -> dict[str, object]:\n'
+    'def set_camera_mode(mode: str, with_hal: bool = True) -> dict[str, object]:\n'
     '    cmd = ["/usr/local/sbin/w737-camera-ctl", "stop"] if mode == "off" else ["/usr/local/sbin/w737-camera-ctl", "start", mode]\n'
+    '    if with_hal:\n'
+    '        cmd.append("--with-hal")\n'
     '    rc, out, err = run_cmd(cmd, timeout=15)\n'
     '    if out.strip():\n'
     '        try:\n'
@@ -996,6 +999,17 @@ if "def get_camera_status(" not in src:
 if "def set_camera_mode(" not in src:
     src = src.replace(anchor_fn, set_cam_fn + anchor_fn, 1)
     changed = True
+elif "with_hal: bool" not in src:
+    updated = re.sub(
+        r"def set_camera_mode\(.*?\n(?=\n*(?:def |[A-Z_]+\s*=))",
+        set_cam_fn.rstrip() + "\n\n",
+        src,
+        count=1,
+        flags=re.S,
+    )
+    if updated != src:
+        src = updated
+        changed = True
 
 if '"camera": get_camera_status()' not in src:
     replacements = [
@@ -1242,6 +1256,14 @@ if 'elif path == "/api/camera/focus":' not in src:
     if old_cap_post not in src:
         raise RuntimeError("CAMPATCH POST /api/camera/capture anchor missing")
     src = src.replace(old_cap_post, new_focus_post, 1)
+    changed = True
+
+if 'with_hal = bool(body.get("hal", True))' not in src and '            res = set_camera_mode(mode)\n' in src:
+    src = src.replace(
+        '            res = set_camera_mode(mode)\n',
+        '            with_hal = bool(body.get("hal", True))\n            res = set_camera_mode(mode, with_hal)\n',
+        1,
+    )
     changed = True
 
 if changed:
