@@ -44,11 +44,13 @@ fi
 echo "=== [2/4] Installing /usr/local/sbin/w737-camera-ctl ==="
 cat << 'CAMCTL' > /usr/local/sbin/w737-camera-ctl
 #!/usr/bin/env python3
-"""On-demand Galaxy Book2 Front (s5k5e3yx) / Back (s5k4h5yc) camera bridge to /dev/video20."""
+"""On-demand Galaxy Book2 Front (s5k5e3yx) / Back (s5k4h5yc) MJPEG camera bridge to /dev/video20."""
+import fcntl
 import json
 import os
 from pathlib import Path
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -61,6 +63,14 @@ DEV = "/dev/video20"
 PID_FILE = Path("/run/w737-camera.pid")
 MODE_FILE = Path("/run/w737-camera.mode")
 LOG_FILE = Path("/tmp/w737-camera.log")
+
+VIDIOC_S_FMT = 0xC0D05605
+VIDIOC_S_PARM = 0xC0CC5616
+V4L2_BUF_TYPE_VIDEO_OUTPUT = 2
+V4L2_PIX_FMT_MJPEG = 0x47504A4D
+V4L2_FIELD_NONE = 1
+V4L2_COLORSPACE_JPEG = 7
+V4L2_CAP_TIMEPERFRAME = 0x1000
 
 
 def waydroid_running() -> bool:
@@ -86,7 +96,9 @@ def restart_android_camera_hal() -> None:
         subprocess.run(
             [
                 "waydroid", "shell", "--", "sh", "-c",
-                f"chmod 0666 {DEV} 2>/dev/null; stop vendor.camera-provider-2-7-ext; start vendor.camera-provider-2-7-ext",
+                f"chmod 0666 {DEV} 2>/dev/null; "
+                "killall android.hardware.camera.provider@2.7-external-service 2>/dev/null || "
+                "kill -9 $(pidof android.hardware.camera.provider@2.7-external-service) 2>/dev/null || true",
             ],
             capture_output=True,
             timeout=8,
@@ -110,24 +122,135 @@ def get_status() -> dict[str, object]:
     return {"mode": "off", "running": False}
 
 
+def _kill_pid(pid: int, sig: int) -> None:
+    try:
+        os.killpg(pid, sig)
+    except OSError:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
 def stop_camera(restart_hal: bool = True) -> dict[str, object]:
     if PID_FILE.is_file():
         try:
             pid = int(PID_FILE.read_text(encoding="utf-8").strip())
-            os.kill(pid, signal.SIGTERM)
+            _kill_pid(pid, signal.SIGTERM)
             deadline = time.monotonic() + 1.5
             while time.monotonic() < deadline and Path(f"/proc/{pid}").is_dir():
                 time.sleep(0.1)
             if Path(f"/proc/{pid}").is_dir():
-                os.kill(pid, signal.SIGKILL)
+                _kill_pid(pid, signal.SIGKILL)
         except (OSError, ValueError):
             pass
-    subprocess.run(["pkill", "-f", f"gst-launch-1.0.*{DEV}"], capture_output=True, check=False)
+    subprocess.run(["pkill", "-x", "gst-launch-1.0"], capture_output=True, check=False)
     PID_FILE.unlink(missing_ok=True)
     MODE_FILE.unlink(missing_ok=True)
     if restart_hal:
         restart_android_camera_hal()
     return {"ok": True, "mode": "off", "running": False}
+
+
+def stream_camera(mode: str) -> int:
+    if mode not in CAMERAS:
+        return 1
+    v4l_fd = os.open(DEV, os.O_RDWR)
+    proc: subprocess.Popen[bytes] | None = None
+    stopping = False
+
+    def _on_stop(_signum: int, _frame: object) -> None:
+        nonlocal stopping
+        stopping = True
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+
+    signal.signal(signal.SIGTERM, _on_stop)
+    signal.signal(signal.SIGINT, _on_stop)
+
+    try:
+        fmt = struct.pack(
+            "<IIIIIIIII172s",
+            V4L2_BUF_TYPE_VIDEO_OUTPUT,
+            0,
+            1280,
+            720,
+            V4L2_PIX_FMT_MJPEG,
+            V4L2_FIELD_NONE,
+            0,
+            524288,
+            V4L2_COLORSPACE_JPEG,
+            b"",
+        )
+        fcntl.ioctl(v4l_fd, VIDIOC_S_FMT, fmt)
+
+        parm = struct.pack(
+            "<IIIII184s",
+            V4L2_BUF_TYPE_VIDEO_OUTPUT,
+            V4L2_CAP_TIMEPERFRAME,
+            0,
+            1,
+            30,
+            b"",
+        )
+        try:
+            fcntl.ioctl(v4l_fd, VIDIOC_S_PARM, parm)
+        except OSError:
+            pass
+
+        cam_name = CAMERAS[mode]
+        cmd = [
+            "gst-launch-1.0", "-q",
+            "libcamerasrc", f"camera-name={cam_name}",
+            "!", "video/x-raw,width=1280,height=720",
+            "!", "videoconvert",
+            "!", "video/x-raw,format=I420,width=1280,height=720",
+            "!", "jpegenc", "quality=85",
+            "!", "fdsink", "fd=1",
+        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=sys.stderr, bufsize=0)
+        assert proc.stdout is not None
+        out_fd = proc.stdout.fileno()
+        buf = bytearray()
+        while not stopping:
+            try:
+                data = os.read(out_fd, 65536)
+            except OSError:
+                break
+            if not data:
+                break
+            buf.extend(data)
+            while True:
+                soi = buf.find(b"\xff\xd8")
+                if soi < 0:
+                    if len(buf) > 2:
+                        del buf[:-1]
+                    break
+                if soi > 0:
+                    del buf[:soi]
+                eoi = buf.find(b"\xff\xd9", 2)
+                if eoi < 0:
+                    if len(buf) > 2_000_000:
+                        buf.clear()
+                    break
+                frame = bytes(buf[:eoi + 2])
+                del buf[:eoi + 2]
+                try:
+                    os.write(v4l_fd, frame)
+                except OSError:
+                    pass
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        try:
+            os.close(v4l_fd)
+        except OSError:
+            pass
+    return 0
 
 
 def start_camera(mode: str) -> dict[str, object]:
@@ -148,18 +271,9 @@ def start_camera(mode: str) -> dict[str, object]:
     except OSError:
         pass
 
-    cam_name = CAMERAS[mode]
-    cmd = [
-        "gst-launch-1.0", "-q",
-        "libcamerasrc", f"camera-name={cam_name}",
-        "!", "video/x-raw,width=1280,height=720",
-        "!", "videoconvert",
-        "!", "video/x-raw,format=YUY2,width=1280,height=720",
-        "!", "v4l2sink", f"device={DEV}", "sync=false",
-    ]
     with LOG_FILE.open("w", encoding="utf-8") as log_fh:
         proc = subprocess.Popen(
-            cmd,
+            [sys.executable, "/usr/local/sbin/w737-camera-ctl", "--stream", mode],
             stdout=log_fh,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -168,7 +282,7 @@ def start_camera(mode: str) -> dict[str, object]:
     PID_FILE.write_text(f"{proc.pid}\n", encoding="utf-8")
     MODE_FILE.write_text(f"{mode}\n", encoding="utf-8")
 
-    time.sleep(1.5)
+    time.sleep(2.0)
     if proc.poll() is not None:
         stop_camera(restart_hal=False)
         err = LOG_FILE.read_text(encoding="utf-8", errors="ignore")[-400:] if LOG_FILE.is_file() else "pipeline exited"
@@ -180,6 +294,8 @@ def start_camera(mode: str) -> dict[str, object]:
 
 def main() -> int:
     args = sys.argv[1:]
+    if len(args) >= 2 and args[0] == "--stream":
+        return stream_camera(args[1])
     if not args or args[0] == "status":
         print(json.dumps(get_status()))
         return 0
@@ -331,10 +447,11 @@ BTNCAMPATCH
   systemctl restart w737-button-daemon.service || true
 fi
 
-echo "=== [4/4] Quick live test: starting Front Camera & checking Android Camera HAL ==="
+echo "=== [4/4] Quick live test: starting Front Camera (MJPG 1280x720) & checking Android Camera HAL ==="
 /usr/local/sbin/w737-camera-ctl start front || true
+v4l2-ctl -d /dev/video20 --list-formats-ext || true
 if waydroid status 2>/dev/null | grep -qi "RUNNING"; then
-  sleep 1
+  sleep 2.5
   waydroid shell -- dumpsys media.camera 2>/dev/null | grep -iE "Number of camera|Camera ID|Facing|external" | head -n 20 || true
 fi
 
