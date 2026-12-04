@@ -8,14 +8,18 @@ fi
 
 BUILD_DIR="/tmp/w737_camfix_build"
 OVERLAY_VENDOR="/var/lib/waydroid/overlay/vendor"
-OUT_SO="${OVERLAY_VENDOR}/lib/libw737_camfix.so"
+OUT_CAMFIX_32="${OVERLAY_VENDOR}/lib/libw737_camfix.so"
 OUT_RC="${OVERLAY_VENDOR}/etc/init/android.hardware.camera.provider@2.7-external-service.rc"
+OUT_FIX_32="${OVERLAY_VENDOR}/lib/libminigbm_gralloc_w737_fix.so"
+OUT_FIX_64="${OVERLAY_VENDOR}/lib64/libminigbm_gralloc_w737_fix.so"
+OUT_MAP_32="${OVERLAY_VENDOR}/lib/hw/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so"
+OUT_MAP_64="${OVERLAY_VENDOR}/lib64/hw/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so"
 
 trap 'rm -rf "${BUILD_DIR}"' EXIT
 rm -rf "${BUILD_DIR}"
-mkdir -p "${BUILD_DIR}"
+mkdir -p "${BUILD_DIR}/lib" "${BUILD_DIR}/lib64"
 
-echo "=== [1/4] Installing clang/lld & extracting 32-bit Android libc/libdl/liblog ==="
+echo "=== [1/4] Installing clang/lld & extracting 32/64-bit Android libs ==="
 if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1 || ! command -v readelf >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
@@ -23,35 +27,54 @@ if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1 || 
 fi
 
 if ! waydroid status 2>/dev/null | grep -qi "RUNNING"; then
-  echo "ERROR: Waydroid container is not RUNNING. Start Waydroid first so APEX/Bionic libs can be read." >&2
+  echo "ERROR: Waydroid container is not RUNNING. Start Waydroid first so APEX/vendor libs can be extracted." >&2
   exit 1
 fi
 
-waydroid shell -- sh -c 'cat /apex/com.android.runtime/lib/bionic/libc.so 2>/dev/null || cat /system/lib/libc.so' > "${BUILD_DIR}/libc.so"
-waydroid shell -- sh -c 'cat /apex/com.android.runtime/lib/bionic/libdl.so 2>/dev/null || cat /system/lib/libdl.so' > "${BUILD_DIR}/libdl.so"
-waydroid shell -- sh -c 'cat /system/lib/liblog.so 2>/dev/null || cat /apex/com.android.vndk.v33/lib/liblog.so' > "${BUILD_DIR}/liblog.so"
+extract_abi() {
+  local abi="$1"
+  local ld="$2"
+  local arch_tag="$3"
+  local dir="${BUILD_DIR}/${ld}"
 
-for lib in "${BUILD_DIR}/libc.so" "${BUILD_DIR}/libdl.so" "${BUILD_DIR}/liblog.so"; do
-  if [[ ! -s "${lib}" ]] || ! file "${lib}" | grep -q "ELF 32-bit"; then
-    echo "ERROR: Extracted ${lib} is not a valid 32-bit ARM ELF shared object." >&2
-    exit 1
-  fi
-done
-echo "Extracted 32-bit libc.so ($(stat -c '%s' "${BUILD_DIR}/libc.so") B), libdl.so ($(stat -c '%s' "${BUILD_DIR}/libdl.so") B), liblog.so ($(stat -c '%s' "${BUILD_DIR}/liblog.so") B)"
+  waydroid shell -- sh -c "cat /apex/com.android.runtime/${ld}/bionic/libc.so 2>/dev/null || cat /system/${ld}/libc.so" > "${dir}/libc.so"
+  waydroid shell -- sh -c "cat /apex/com.android.runtime/${ld}/bionic/libdl.so 2>/dev/null || cat /system/${ld}/libdl.so" > "${dir}/libdl.so"
+  waydroid shell -- sh -c "cat /system/${ld}/liblog.so 2>/dev/null || cat /apex/com.android.vndk.v33/${ld}/liblog.so" > "${dir}/liblog.so"
+  waydroid shell -- cat "/vendor/${ld}/libminigbm_gralloc_gbm_mesa.so" > "${dir}/libminigbm_gralloc_gbm_mesa.so"
+  waydroid shell -- cat "/vendor/${ld}/hw/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so" > "${dir}/mapper4.orig.so"
 
-echo "=== [2/4] Compiling 32-bit ARM LD_PRELOAD shim (libw737_camfix.so) ==="
-cat << 'CAMFIXC' > "${BUILD_DIR}/w737_camfix.c"
+  for f in libc.so libdl.so liblog.so libminigbm_gralloc_gbm_mesa.so mapper4.orig.so; do
+    if [[ ! -s "${dir}/${f}" ]] || ! file "${dir}/${f}" | grep -q "${arch_tag}"; then
+      echo "ERROR: Extracted ${abi} ${dir}/${f} is not a valid ${arch_tag} ELF." >&2
+      exit 1
+    fi
+  done
+  echo "Extracted ${abi} libs cleanly (${dir})"
+}
+
+extract_abi "32-bit" "lib" "ELF 32-bit"
+extract_abi "64-bit" "lib64" "ELF 64-bit"
+
+echo "=== [2/4] Compiling 32/64-bit minigbm dmabuf shim & patching mapper@4.0 DT_NEEDED ==="
+cat << 'MINIGBMFIXC' > "${BUILD_DIR}/w737_minigbm_fix.c"
 typedef __UINT8_TYPE__ u8;
 typedef __UINT64_TYPE__ u64;
 typedef __UINTPTR_TYPE__ uptr;
 typedef __SIZE_TYPE__ usize;
 
+#ifdef __LP64__
+#define BIONIC_RTLD_NEXT ((void *)(__UINTPTR_TYPE__)-1L)
+#else
 #define BIONIC_RTLD_NEXT ((void *)0xfffffffeU)
+#endif
 #define BIONIC_RTLD_LAZY 0x00001
 #define BIONIC_RTLD_NOLOAD 0x00004
+
 #define DMA_BUF_IOCTL_SYNC 0x40086200U
 #define DMA_BUF_SYNC_START_RW 3ULL
 #define DMA_BUF_SYNC_END_RW 7ULL
+#define DMA_BUF_SYNC_START_R 1ULL
+#define DMA_BUF_SYNC_END_R 5ULL
 #define MAX_DMABUF_MAPS 32
 
 void *dlopen(const char *filename, int flag);
@@ -78,8 +101,16 @@ typedef struct {
     void *ptr;
     usize size;
     int fd;
+    int ro;
     int used;
 } dmabuf_map_t;
+
+typedef int (*fn_cros_lock)(
+    void *self, const native_handle_t *handle, int acquire_fence,
+    int close_acquire_fence, const void *rect, unsigned int map_flags, u8 **addr);
+
+typedef int (*fn_cros_unlock)(
+    void *self, const native_handle_t *handle, int *release_fence);
 
 static dmabuf_map_t g_maps[MAX_DMABUF_MAPS];
 static volatile int g_map_lock = 0;
@@ -92,7 +123,7 @@ static void map_unlock(void) {
     __sync_lock_release(&g_map_lock);
 }
 
-static void record_map(const void *handle, void *ptr, usize size, int fd) {
+static void record_map(const void *handle, void *ptr, usize size, int fd, int ro) {
     int free_idx = -1;
     map_lock();
     for (int i = 0; i < MAX_DMABUF_MAPS; i++) {
@@ -100,6 +131,7 @@ static void record_map(const void *handle, void *ptr, usize size, int fd) {
             g_maps[i].ptr = ptr;
             g_maps[i].size = size;
             g_maps[i].fd = fd;
+            g_maps[i].ro = ro;
             map_unlock();
             return;
         }
@@ -112,12 +144,13 @@ static void record_map(const void *handle, void *ptr, usize size, int fd) {
         g_maps[free_idx].ptr = ptr;
         g_maps[free_idx].size = size;
         g_maps[free_idx].fd = fd;
+        g_maps[free_idx].ro = ro;
         g_maps[free_idx].used = 1;
     }
     map_unlock();
 }
 
-static int take_map(const void *handle, void **out_ptr, usize *out_size, int *out_fd) {
+static int take_map(const void *handle, void **out_ptr, usize *out_size, int *out_fd, int *out_ro) {
     int found = 0;
     map_lock();
     for (int i = 0; i < MAX_DMABUF_MAPS; i++) {
@@ -125,6 +158,7 @@ static int take_map(const void *handle, void **out_ptr, usize *out_size, int *ou
             *out_ptr = g_maps[i].ptr;
             *out_size = g_maps[i].size;
             *out_fd = g_maps[i].fd;
+            *out_ro = g_maps[i].ro;
             g_maps[i].used = 0;
             g_maps[i].handle = 0;
             g_maps[i].ptr = 0;
@@ -136,30 +170,205 @@ static int take_map(const void *handle, void **out_ptr, usize *out_size, int *ou
     return found;
 }
 
-static usize lookup_mapped_size(const void *ptr) {
-    if (!ptr) return 0;
-    uptr pv = (uptr)ptr;
-    usize sz = 0;
-    map_lock();
-    for (int i = 0; i < MAX_DMABUF_MAPS; i++) {
-        if (g_maps[i].used && g_maps[i].ptr) {
-            uptr base = (uptr)g_maps[i].ptr;
-            if (pv >= base && (pv - base) < g_maps[i].size) {
-                sz = g_maps[i].size - (usize)(pv - base);
-                break;
+static void *resolve_minigbm_sym(const char *sym, void *self_fn) {
+    static void *h = 0;
+    void *p = 0;
+
+    if (!h) {
+        h = dlopen("libminigbm_gralloc_gbm_mesa.so", BIONIC_RTLD_LAZY | BIONIC_RTLD_NOLOAD);
+        if (!h) {
+            h = dlopen("libminigbm_gralloc_gbm_mesa.so", BIONIC_RTLD_LAZY);
+        }
+    }
+    if (h) {
+        p = dlsym(h, sym);
+        if (p && p != self_fn) {
+            return p;
+        }
+    }
+    p = dlsym(BIONIC_RTLD_NEXT, sym);
+    if (p && p != self_fn) {
+        return p;
+    }
+    return 0;
+}
+
+int _ZN19cros_gralloc_driver4lockEPK13native_handleibPK9rectanglejPPh(
+    void *self, const native_handle_t *handle, int acquire_fence,
+    int close_acquire_fence, const void *rect, unsigned int map_flags, u8 **addr) {
+    static fn_cros_lock real_fn = 0;
+    static int log_fb = 0;
+    static int log_fail = 0;
+
+    if (!real_fn) {
+        real_fn = (fn_cros_lock)resolve_minigbm_sym(
+            "_ZN19cros_gralloc_driver4lockEPK13native_handleibPK9rectanglejPPh",
+            (void *)_ZN19cros_gralloc_driver4lockEPK13native_handleibPK9rectanglejPPh);
+    }
+
+    int ret = real_fn ? real_fn(self, handle, acquire_fence, close_acquire_fence, rect, map_flags, addr) : -1;
+    if (ret == 0) {
+        return 0;
+    }
+
+    int fd = (handle && handle->numFds >= 1) ? handle->data[0] : -1;
+    long sz = -1;
+    if (fd >= 0 && addr) {
+        sz = lseek(fd, 0, 2);
+        if (sz > 0) {
+            int ro = 0;
+            void *p = mmap(0, (usize)sz, 3, 1, fd, 0);
+            if (p == (void *)(-1)) {
+                p = mmap(0, (usize)sz, 1, 1, fd, 0);
+                ro = 1;
+            }
+            if (p != (void *)(-1)) {
+                dma_buf_sync_t sync_start;
+                sync_start.flags = ro ? DMA_BUF_SYNC_START_R : DMA_BUF_SYNC_START_RW;
+                ioctl(fd, (int)DMA_BUF_IOCTL_SYNC, &sync_start);
+                record_map(handle, p, (usize)sz, fd, ro);
+                addr[0] = (u8 *)p;
+                if (log_fb < 5) {
+                    log_fb++;
+                    __android_log_print(
+                        4, "W737MinigbmFix",
+                        "dmabuf lock fallback #%d handle=%p fd=%d sz=%u ro=%d ptr=%p (real_ret=%d)",
+                        log_fb, (const void *)handle, fd, (unsigned int)sz, ro, p, ret);
+                }
+                return 0;
             }
         }
     }
-    map_unlock();
-    return sz;
+    if (log_fail < 5) {
+        log_fail++;
+        __android_log_print(
+            6, "W737MinigbmFix",
+            "dmabuf lock fallback failed real_ret=%d handle=%p numFds=%d fd=%d sz=%ld",
+            ret, (const void *)handle, handle ? handle->numFds : -1, fd, sz);
+    }
+    return ret;
 }
 
-typedef int (*fn_cros_lock)(
-    void *self, const native_handle_t *handle, int acquire_fence,
-    int close_acquire_fence, const void *rect, unsigned int map_flags, u8 **addr);
+int _ZN19cros_gralloc_driver6unlockEPK13native_handlePi(
+    void *self, const native_handle_t *handle, int *release_fence) {
+    static fn_cros_unlock real_fn = 0;
+    void *ptr = 0;
+    usize sz = 0;
+    int fd = -1;
+    int ro = 0;
 
-typedef int (*fn_cros_unlock)(
-    void *self, const native_handle_t *handle, int *release_fence);
+    if (handle && take_map(handle, &ptr, &sz, &fd, &ro)) {
+        dma_buf_sync_t sync_end;
+        sync_end.flags = ro ? DMA_BUF_SYNC_END_R : DMA_BUF_SYNC_END_RW;
+        ioctl(fd, (int)DMA_BUF_IOCTL_SYNC, &sync_end);
+        munmap(ptr, sz);
+        if (release_fence) {
+            *release_fence = -1;
+        }
+        return 0;
+    }
+
+    if (!real_fn) {
+        real_fn = (fn_cros_unlock)resolve_minigbm_sym(
+            "_ZN19cros_gralloc_driver6unlockEPK13native_handlePi",
+            (void *)_ZN19cros_gralloc_driver6unlockEPK13native_handlePi);
+    }
+    if (!real_fn) {
+        return -1;
+    }
+    return real_fn(self, handle, release_fence);
+}
+MINIGBMFIXC
+
+build_minigbm_shim() {
+  local target="$1"
+  local ld="$2"
+  local arch_tag="$3"
+  local dir="${BUILD_DIR}/${ld}"
+  local out_so="${dir}/libminigbm_gralloc_w737_fix.so"
+
+  clang --target="${target}" -fuse-ld=lld -shared -fPIC -O2 -nostdlib \
+    -Wall -Wextra -Wl,-soname,libminigbm_gralloc_w737_fix.so \
+    -o "${out_so}" \
+    "${BUILD_DIR}/w737_minigbm_fix.c" \
+    "${dir}/libminigbm_gralloc_gbm_mesa.so" \
+    "${dir}/libc.so" \
+    "${dir}/libdl.so" \
+    "${dir}/liblog.so"
+
+  local f_out
+  f_out="$(file "${out_so}")"
+  echo "Built (${ld}): ${f_out}"
+  if ! grep -q "${arch_tag}" <<< "${f_out}"; then
+    echo "ERROR: Unexpected ELF architecture for ${out_so}" >&2
+    exit 1
+  fi
+
+  local needed_out
+  needed_out="$(readelf -d "${out_so}" | grep NEEDED || true)"
+  echo "${needed_out}"
+  for req in libminigbm_gralloc_gbm_mesa.so libc.so libdl.so liblog.so; do
+    if ! grep -q "${req}" <<< "${needed_out}"; then
+      echo "ERROR: Missing DT_NEEDED ${req} in ${out_so}" >&2
+      exit 1
+    fi
+  done
+  if grep -qE "libc\.so\.6|/tmp/" <<< "${needed_out}"; then
+    echo "ERROR: Host glibc or /tmp path leaked into DT_NEEDED of ${out_so}" >&2
+    exit 1
+  fi
+
+  local syms_out
+  syms_out="$(readelf -Ws "${out_so}")"
+  for sym in _ZN19cros_gralloc_driver4lockEPK13native_handleibPK9rectanglejPPh _ZN19cros_gralloc_driver6unlockEPK13native_handlePi; do
+    if ! grep -qw "${sym}" <<< "${syms_out}"; then
+      echo "ERROR: Exported symbol missing in ${out_so}: ${sym}" >&2
+      exit 1
+    fi
+  done
+}
+
+build_minigbm_shim "armv7a-linux-androideabi33" "lib" "ELF 32-bit"
+build_minigbm_shim "aarch64-linux-android33" "lib64" "ELF 64-bit"
+
+python3 - "${BUILD_DIR}" << 'PATCHMAPPER'
+from pathlib import Path
+import sys
+
+build_dir = Path(sys.argv[1])
+old = b"libminigbm_gralloc_gbm_mesa.so\x00"
+new = b"libminigbm_gralloc_w737_fix.so\x00"
+assert len(old) == len(new) == 31
+
+for ld in ("lib", "lib64"):
+    src = build_dir / ld / "mapper4.orig.so"
+    dst = build_dir / ld / "android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so"
+    data = src.read_bytes()
+    count = data.count(old)
+    assert count == 1, f"{src}: expected 1 occurrence of {old!r}, found {count}"
+    patched = data.replace(old, new, 1)
+    assert len(patched) == len(data)
+    dst.write_bytes(patched)
+    print(f"Patched DT_NEEDED in {dst} cleanly (31-byte exact swap)")
+PATCHMAPPER
+
+for ld in lib lib64; do
+  if ! readelf -d "${BUILD_DIR}/${ld}/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so" | grep NEEDED | grep -q "libminigbm_gralloc_w737_fix.so"; then
+    echo "ERROR: mapper@4.0 (${ld}) missing libminigbm_gralloc_w737_fix.so in DT_NEEDED" >&2
+    exit 1
+  fi
+done
+
+echo "Compiling streamlined 32-bit libw737_camfix.so (libyuv safety hooks)..."
+cat << 'CAMFIXC' > "${BUILD_DIR}/w737_camfix.c"
+typedef __UINT8_TYPE__ u8;
+typedef __UINTPTR_TYPE__ uptr;
+typedef __SIZE_TYPE__ usize;
+
+#define BIONIC_RTLD_NEXT ((void *)0xfffffffeU)
+
+void *dlsym(void *handle, const char *symbol);
+int __android_log_print(int prio, const char *tag, const char *fmt, ...);
 
 typedef int (*fn_I420Copy)(
     const u8 *src_y, int src_stride_y,
@@ -189,7 +398,7 @@ static int ptr_sane(const u8 *p, const u8 *base, usize min_off, usize max_span) 
 
 __attribute__((constructor))
 static void w737_camfix_init(void) {
-    __android_log_print(4, "W737CamFix", "W737CamFix loaded (32-bit ARM)");
+    __android_log_print(4, "W737CamFix", "W737CamFix loaded (32-bit ARM libyuv guard)");
 }
 
 int I420Copy(
@@ -214,21 +423,6 @@ int I420Copy(
 
     int abs_h = height < 0 ? -height : height;
     if (dst_y && width > 0 && abs_h > 0 && dst_stride_y >= width) {
-        static int log_clamp = 0;
-        usize mapped_sz = lookup_mapped_size(dst_y);
-        if (mapped_sz > 0) {
-            usize req_sz = (usize)dst_stride_y * (usize)abs_h + (((usize)width * (usize)abs_h) >> 1);
-            if (req_sz > mapped_sz) {
-                if (log_clamp < 5) {
-                    log_clamp++;
-                    __android_log_print(
-                        4, "W737CamFix",
-                        "I420Copy stride clamp #%d %dx%d stride %d -> %d (mapped_sz=%u)",
-                        log_clamp, width, height, dst_stride_y, width, (unsigned int)mapped_sz);
-                }
-                dst_stride_y = width;
-            }
-        }
         usize y_size = (usize)dst_stride_y * (usize)abs_h;
         usize max_span = (y_size << 2) + (32U << 20);
         int half_w = (width + 1) >> 1;
@@ -300,21 +494,6 @@ static int call_nv_hook(
 
     int abs_h = height < 0 ? -height : height;
     if (dst_y && width > 0 && abs_h > 0 && dst_stride_y >= width) {
-        static int log_clamp = 0;
-        usize mapped_sz = lookup_mapped_size(dst_y);
-        if (mapped_sz > 0) {
-            usize req_sz = (usize)dst_stride_y * (usize)abs_h + (((usize)width * (usize)abs_h) >> 1);
-            if (req_sz > mapped_sz) {
-                if (log_clamp < 5) {
-                    log_clamp++;
-                    __android_log_print(
-                        4, "W737CamFix",
-                        "%s stride clamp #%d %dx%d stride %d -> %d (mapped_sz=%u)",
-                        sym, log_clamp, width, height, dst_stride_y, width, (unsigned int)mapped_sz);
-                }
-                dst_stride_y = width;
-            }
-        }
         usize y_size = (usize)dst_stride_y * (usize)abs_h;
         usize max_span = (y_size << 2) + (32U << 20);
         if (!ptr_sane(dst_uv, dst_y, 1U, max_span) || dst_stride_uv < width) {
@@ -372,120 +551,14 @@ int I420ToNV12(
         src_y, src_stride_y, src_u, src_stride_u, src_v, src_stride_v,
         dst_y, dst_stride_y, dst_uv, dst_stride_uv, width, height);
 }
-
-static void *resolve_minigbm_sym(const char *sym, void *self_fn) {
-    void *p = dlsym(BIONIC_RTLD_NEXT, sym);
-    if (p && p != self_fn) {
-        return p;
-    }
-    static void *h = 0;
-    if (!h) {
-        h = dlopen("libminigbm_gralloc_gbm_mesa.so", BIONIC_RTLD_LAZY | BIONIC_RTLD_NOLOAD);
-        if (!h) {
-            h = dlopen("/vendor/lib/libminigbm_gralloc_gbm_mesa.so", BIONIC_RTLD_LAZY | BIONIC_RTLD_NOLOAD);
-        }
-    }
-    if (h) {
-        p = dlsym(h, sym);
-        if (p && p != self_fn) {
-            return p;
-        }
-    }
-    return 0;
-}
-
-int _ZN19cros_gralloc_driver4lockEPK13native_handleibPK9rectanglejPPh(
-    void *self, const native_handle_t *handle, int acquire_fence,
-    int close_acquire_fence, const void *rect, unsigned int map_flags, u8 **addr) {
-    static fn_cros_lock real_fn = 0;
-    static int log_res = 0;
-    static int log_fb = 0;
-    static int log_fail = 0;
-    if (!real_fn) {
-        real_fn = (fn_cros_lock)resolve_minigbm_sym(
-            "_ZN19cros_gralloc_driver4lockEPK13native_handleibPK9rectanglejPPh",
-            (void *)_ZN19cros_gralloc_driver4lockEPK13native_handleibPK9rectanglejPPh);
-        if (!log_res) {
-            log_res = 1;
-            __android_log_print(4, "W737CamFix", "resolved cros_gralloc_driver::lock real_fn=%p", (void *)real_fn);
-        }
-    }
-
-    int ret = real_fn ? real_fn(self, handle, acquire_fence, close_acquire_fence, rect, map_flags, addr) : -1;
-    if (ret == 0) {
-        return 0;
-    }
-
-    int fd = (handle && handle->numFds >= 1) ? handle->data[0] : -1;
-    long sz = -1;
-    if (fd >= 0 && addr) {
-        sz = lseek(fd, 0, 2);
-        if (sz > 0) {
-            void *p = mmap(0, (usize)sz, 3, 1, fd, 0);
-            if (p != (void *)(-1)) {
-                dma_buf_sync_t sync_start;
-                sync_start.flags = DMA_BUF_SYNC_START_RW;
-                ioctl(fd, (int)DMA_BUF_IOCTL_SYNC, &sync_start);
-                record_map(handle, p, (usize)sz, fd);
-                addr[0] = (u8 *)p;
-                if (log_fb < 5) {
-                    log_fb++;
-                    __android_log_print(
-                        4, "W737CamFix",
-                        "dmabuf lock fallback #%d handle=%p fd=%d sz=%u ptr=%p (real_ret=%d)",
-                        log_fb, (const void *)handle, fd, (unsigned int)sz, p, ret);
-                }
-                return 0;
-            }
-        }
-    }
-    if (log_fail < 5) {
-        log_fail++;
-        __android_log_print(
-            6, "W737CamFix",
-            "dmabuf lock fallback skipped real_ret=%d handle=%p numFds=%d fd=%d sz=%ld",
-            ret, (const void *)handle, handle ? handle->numFds : -1, fd, sz);
-    }
-    return ret;
-}
-
-int _ZN19cros_gralloc_driver6unlockEPK13native_handlePi(
-    void *self, const native_handle_t *handle, int *release_fence) {
-    static fn_cros_unlock real_fn = 0;
-    void *ptr = 0;
-    usize sz = 0;
-    int fd = -1;
-
-    if (handle && take_map(handle, &ptr, &sz, &fd)) {
-        dma_buf_sync_t sync_end;
-        sync_end.flags = DMA_BUF_SYNC_END_RW;
-        ioctl(fd, (int)DMA_BUF_IOCTL_SYNC, &sync_end);
-        munmap(ptr, sz);
-        if (release_fence) {
-            *release_fence = -1;
-        }
-        return 0;
-    }
-
-    if (!real_fn) {
-        real_fn = (fn_cros_unlock)resolve_minigbm_sym(
-            "_ZN19cros_gralloc_driver6unlockEPK13native_handlePi",
-            (void *)_ZN19cros_gralloc_driver6unlockEPK13native_handlePi);
-    }
-    if (!real_fn) {
-        return -1;
-    }
-    return real_fn(self, handle, release_fence);
-}
 CAMFIXC
 
 clang --target=armv7a-linux-androideabi33 -fuse-ld=lld -shared -fPIC -O2 -nostdlib \
   -Wall -Wextra -Wl,-soname,libw737_camfix.so \
   -o "${BUILD_DIR}/libw737_camfix.so" \
   "${BUILD_DIR}/w737_camfix.c" \
-  "${BUILD_DIR}/libc.so" \
-  "${BUILD_DIR}/libdl.so" \
-  "${BUILD_DIR}/liblog.so"
+  "${BUILD_DIR}/lib/libdl.so" \
+  "${BUILD_DIR}/lib/liblog.so"
 
 FILE_OUT="$(file "${BUILD_DIR}/libw737_camfix.so")"
 echo "Built: ${FILE_OUT}"
@@ -496,26 +569,31 @@ fi
 
 NEEDED_OUT="$(readelf -d "${BUILD_DIR}/libw737_camfix.so" | grep NEEDED || true)"
 echo "${NEEDED_OUT}"
-if ! grep -q "libc.so" <<< "${NEEDED_OUT}" || ! grep -q "libdl.so" <<< "${NEEDED_OUT}" || ! grep -q "liblog.so" <<< "${NEEDED_OUT}"; then
-  echo "ERROR: Missing libc.so, libdl.so or liblog.so DT_NEEDED" >&2
+if ! grep -q "libdl.so" <<< "${NEEDED_OUT}" || ! grep -q "liblog.so" <<< "${NEEDED_OUT}"; then
+  echo "ERROR: Missing libdl.so or liblog.so DT_NEEDED in libw737_camfix.so" >&2
   exit 1
 fi
 if grep -qE "libc\.so\.6|/tmp/" <<< "${NEEDED_OUT}"; then
-  echo "ERROR: Host glibc or /tmp path leaked into DT_NEEDED" >&2
+  echo "ERROR: Host glibc or /tmp path leaked into DT_NEEDED of libw737_camfix.so" >&2
   exit 1
 fi
 
 SYMS_OUT="$(readelf -Ws "${BUILD_DIR}/libw737_camfix.so")"
-for sym in I420Copy I420ToNV21 I420ToNV12 _ZN19cros_gralloc_driver4lockEPK13native_handleibPK9rectanglejPPh _ZN19cros_gralloc_driver6unlockEPK13native_handlePi; do
+for sym in I420Copy I420ToNV21 I420ToNV12; do
   if ! grep -qw "${sym}" <<< "${SYMS_OUT}"; then
-    echo "ERROR: Exported symbol missing: ${sym}" >&2
+    echo "ERROR: Exported symbol missing in libw737_camfix.so: ${sym}" >&2
     exit 1
   fi
 done
-echo "Verified exported hooks: I420Copy, I420ToNV21, I420ToNV12, cros_gralloc_driver::lock, cros_gralloc_driver::unlock"
+echo "Verified all 32/64-bit shims and patched mapper@4.0 libraries"
 
-echo "=== [3/4] Installing into Waydroid /vendor overlay ==="
-install -D -m 0644 "${BUILD_DIR}/libw737_camfix.so" "${OUT_SO}"
+echo "=== [3/4] Installing all 6 overlay files into Waydroid /vendor overlay ==="
+install -D -m 0644 "${BUILD_DIR}/lib/libminigbm_gralloc_w737_fix.so" "${OUT_FIX_32}"
+install -D -m 0644 "${BUILD_DIR}/lib64/libminigbm_gralloc_w737_fix.so" "${OUT_FIX_64}"
+install -D -m 0644 "${BUILD_DIR}/lib/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so" "${OUT_MAP_32}"
+install -D -m 0644 "${BUILD_DIR}/lib64/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so" "${OUT_MAP_64}"
+install -D -m 0644 "${BUILD_DIR}/libw737_camfix.so" "${OUT_CAMFIX_32}"
+
 mkdir -p "$(dirname "${OUT_RC}")"
 cat << 'RCFILE' > "${OUT_RC}"
 service vendor.camera-provider-2-7-ext /vendor/bin/hw/android.hardware.camera.provider@2.7-external-service
@@ -538,10 +616,10 @@ if [[ -f /var/lib/waydroid/waydroid.cfg ]] && ! grep -qE '^\s*mount_overlays\s*=
 fi
 
 echo "Installed overlay files:"
-ls -la "${OUT_SO}" "${OUT_RC}"
+ls -la "${OUT_FIX_32}" "${OUT_FIX_64}" "${OUT_MAP_32}" "${OUT_MAP_64}" "${OUT_CAMFIX_32}" "${OUT_RC}"
 
 echo "=== [4/4] Next steps ==="
 echo "1. Reboot to remount Waydroid vendor overlay: sudo reboot"
 echo "2. After reboot, start /dev/video20 + HAL: sudo /usr/local/sbin/w737-camera-ctl start front --with-hal"
-echo "3. Open Android Camera / Messenger and verify logs: sudo waydroid shell -- logcat -d | grep W737CamFix"
-echo "Rollback anytime: sudo rm -f '${OUT_SO}' '${OUT_RC}' && sudo reboot"
+echo "3. Open Chrome (webcammictest.com) or Messenger and verify: sudo waydroid shell -- logcat -d | grep -iE 'W737MinigbmFix|W737CamFix|cr_VideoCapture' | tail -n 35"
+echo "Rollback anytime: sudo rm -f '${OUT_FIX_32}' '${OUT_FIX_64}' '${OUT_MAP_32}' '${OUT_MAP_64}' '${OUT_CAMFIX_32}' '${OUT_RC}' && sudo reboot"
