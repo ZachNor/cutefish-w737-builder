@@ -239,14 +239,15 @@ waydroid shell -- /apex/com.android.art/bin/dex2oat64 \
   --runtime-arg "-Xbootclasspath-locations:${BCP}" \
   --android-root=/system
 
-OAT_VERIFY="$(waydroid shell -- /apex/com.android.art/bin/oatdump \
+waydroid shell -- /apex/com.android.art/bin/oatdump \
   --oat-file="${CONT_TMP}/verify.odex" \
   --class-filter=LetterboxUiController \
   --method-filter=overrideOrientationIfNeeded \
-  --no-disassemble 2>&1)"
-if ! python3 - "${OAT_VERIFY}" << 'VERIFYOAT'
+  --no-disassemble > "${HOST_TMP}/oat_verify.txt" 2>&1
+if ! python3 - "${HOST_TMP}/oat_verify.txt" << 'VERIFYOAT'
+from pathlib import Path
 import sys
-txt = sys.argv[1]
+txt = Path(sys.argv[1]).read_text(encoding="utf-8", errors="ignore")
 idx_guard = txt.find("mIsOverrideToNosensorOrientationEnabled")
 assert idx_guard >= 0, "mIsOverrideToNosensorOrientationEnabled not found in oatdump output"
 tail = txt[idx_guard:idx_guard + 2500]
