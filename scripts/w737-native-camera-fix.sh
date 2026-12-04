@@ -249,18 +249,19 @@ int _ZN19cros_gralloc_driver4lockEPK13native_handleibPK9rectanglejPPh(
                 record_map(handle, p, (usize)sz, fd, ro);
                 u32 num_planes = 0;
                 u32 off1 = 0;
-                if (handle->numFds >= 1 && handle->numFds <= 4 &&
+                if (handle->numFds >= 1 && handle->numFds <= 5 &&
                     (handle->numFds + handle->numInts) >= 31) {
                     const u32 *hwords = (const u32 *)(const void *)handle;
+                    u32 magic = hwords[29];
                     u32 np = hwords[33];
-                    if (np >= 1 && np <= 4) {
+                    if (magic == 0xabcddcbaU && np >= 1 && np <= 4) {
                         num_planes = np;
                         for (u32 pi = 0; pi < np; pi++) {
-                            u32 poff = hwords[11 + pi];
+                            u32 poff = hwords[12 + pi];
                             addr[pi] = ((usize)poff < (usize)sz) ? ((u8 *)p + poff) : (u8 *)p;
                         }
                         if (np > 1) {
-                            off1 = hwords[12];
+                            off1 = hwords[13];
                         }
                     }
                 }
@@ -952,15 +953,16 @@ W737YCbCrLayout _ZN7android8hardware6camera6common4V1_06helper14HandleImporter9l
     out.chromaStep = 0;
 
     const w737_native_handle_t *h = (buf_ref && *buf_ref) ? (const w737_native_handle_t *)(*buf_ref) : 0;
-    if (h && h->numFds >= 1 && h->numFds <= 4 && (h->numFds + h->numInts) >= 31) {
+    if (h && h->numFds >= 1 && h->numFds <= 5 && (h->numFds + h->numInts) >= 31) {
         const u32 *hw = (const u32 *)(const void *)h;
+        u32 bstride = hw[8];
+        u32 drm_fmt = hw[23];
+        u32 magic = hw[29];
         u32 droid_fmt = hw[31];
-        u32 drm_fmt = hw[25];
-        u32 width = hw[23];
-        u32 pstride = hw[30];
-        if ((droid_fmt == 1U || droid_fmt == 2U) &&
+        if (magic == 0xabcddcbaU &&
+            (droid_fmt == 1U || droid_fmt == 2U) &&
             (drm_fmt == 0x34324241U || drm_fmt == 0x34324258U) &&
-            width > 0U) {
+            bstride > 0U) {
             if (!real_lock) {
                 real_lock = (fn_importer_lock)resolve_cam_sym(
                     "camera.device@3.4-external-impl.so",
@@ -970,16 +972,12 @@ W737YCbCrLayout _ZN7android8hardware6camera6common4V1_06helper14HandleImporter9l
             if (real_lock) {
                 void *rgba = real_lock(self, buf_ref, cpu_usage, access_region);
                 if (rgba) {
-                    u32 bstride = hw[7];
-                    if (bstride < width * 4U && pstride >= width) {
-                        bstride = pstride * 4U;
-                    }
                     if (log_rgba < 4) {
                         log_rgba++;
                         __android_log_print(
                             4, "W737CamFix",
-                            "lockYCbCr RGBA_8888 #%d handle=%p w=%u fmt=%u drm=0x%x bstride=%u ptr=%p",
-                            log_rgba, (const void *)h, (unsigned int)width,
+                            "lockYCbCr RGBA_8888 #%d handle=%p fmt=%u drm=0x%x bstride=%u ptr=%p",
+                            log_rgba, (const void *)h,
                             (unsigned int)droid_fmt, (unsigned int)drm_fmt,
                             (unsigned int)bstride, rgba);
                     }
@@ -990,6 +988,13 @@ W737YCbCrLayout _ZN7android8hardware6camera6common4V1_06helper14HandleImporter9l
                     out.cStride = W737_RGBA_MAGIC_CSTRIDE;
                     out.chromaStep = 2U;
                     return out;
+                }
+                if (log_rgba < 4) {
+                    log_rgba++;
+                    __android_log_print(
+                        6, "W737CamFix",
+                        "lockYCbCr RGBA_8888 real_lock returned NULL (fmt=%u bstride=%u)",
+                        (unsigned int)droid_fmt, (unsigned int)bstride);
                 }
             }
         }
