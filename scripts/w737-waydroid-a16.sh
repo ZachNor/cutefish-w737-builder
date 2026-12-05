@@ -69,9 +69,12 @@ if [[ "${MODE}" == "status" ]]; then
       dumpsys media.player 2>/dev/null | grep -iE "c2\.v4l2|venus" | head -n 30 || true
     '
     echo "--- minigbm HW-video stride alignment ---"
-    waydroid shell -- cat /vendor/lib64/libminigbm_gralloc_gbm_mesa.so 2>/dev/null | python3 - << 'CHKMINIGBM' || true
+    TMP_CHK="$(mktemp /tmp/w737-minigbm-chk.XXXXXX.so)"
+    waydroid shell -- cat /vendor/lib64/libminigbm_gralloc_gbm_mesa.so > "${TMP_CHK}" 2>/dev/null || true
+    python3 - "${TMP_CHK}" << 'CHKMINIGBM' || true
 import struct, sys
-d = sys.stdin.buffer.read()
+with open(sys.argv[1], "rb") as f:
+    d = f.read()
 if len(d) < 64 or d[:4] != b"\x7fELF" or d[4] != 2:
     print("minigbm HW-video stride alignment: unknown")
     sys.exit(0)
@@ -115,6 +118,7 @@ elif len(found) == 1:
 else:
     print(f"minigbm HW-video stride alignment: unknown (matches={len(found)})")
 CHKMINIGBM
+    rm -f "${TMP_CHK}"
   else
     echo "Waydroid is not RUNNING; start Waydroid to inspect runtime properties."
   fi
