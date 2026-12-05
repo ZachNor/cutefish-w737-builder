@@ -4,6 +4,9 @@ set -euo pipefail
 MODE="apply"
 for arg in "$@"; do
   case "${arg}" in
+    --play-store|play-store)
+      MODE="play-store"
+      ;;
     --debloat-only|debloat-only)
       MODE="debloat-only"
       ;;
@@ -14,7 +17,7 @@ for arg in "$@"; do
       MODE="status"
       ;;
     -h|--help)
-      echo "Usage: sudo bash $0 [--debloat-only | --restore | --status]"
+      echo "Usage: sudo bash $0 [--play-store | --debloat-only | --restore | --status]"
       exit 0
       ;;
     *)
@@ -28,6 +31,8 @@ if [[ "${EUID}" -ne 0 ]]; then
   echo "Run as root: curl ... | sudo bash" >&2
   exit 1
 fi
+
+rm -rf /tmp/w737-gapps-* 2>/dev/null || true
 
 wait_for_waydroid() {
   local _i
@@ -85,7 +90,7 @@ fi
 if [[ "${MODE}" == "apply" ]]; then
   echo "=== [1/3] Installing missing official Google Apps (Keep, Calendar, Contacts, Files, YouTube Music) ==="
   python3 - << 'GAPPSINSTALL'
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import io
 import os
@@ -194,7 +199,7 @@ def main() -> None:
     missing = [app for app in APPS if not pkg_installed(str(app["pkg"]))]
     for app in APPS:
         if app not in missing:
-            print(f"Already installed: {app['name']} ({app['pkg']})")
+            print(f"Already installed: {app['name']} ({app['pkg']})", flush=True)
 
     if missing:
         chunk_size = 1200 * 1024
@@ -205,14 +210,20 @@ def main() -> None:
                 e = min(sz - 1, s + chunk_size - 1)
                 jobs.append((str(app["pkg"]), idx, str(app["url"]), s, e))
 
-        print(f"Downloading {len(missing)} Google addon archive(s) ({len(jobs)} ranged chunks)...")
+        print(f"Downloading {len(missing)} Google addon archive(s) ({len(jobs)} ranged chunks)...", flush=True)
         by_pkg: dict[str, dict[int, bytes]] = {str(a["pkg"]): {} for a in missing}
         try:
+            done = 0
             with ThreadPoolExecutor(max_workers=24) as pool:
-                for pkg, idx, data in pool.map(download_chunk, jobs):
+                futures = [pool.submit(download_chunk, j) for j in jobs]
+                for fut in as_completed(futures):
+                    pkg, idx, data = fut.result()
                     by_pkg[pkg][idx] = data
+                    done += 1
+                    if done % 10 == 0 or done == len(jobs):
+                        print(f"Downloaded {done}/{len(jobs)} chunks...", flush=True)
         except Exception as exc:
-            print(f"Parallel range fetch warning ({exc}); falling back per package...")
+            print(f"Parallel range fetch warning ({exc}); falling back per package...", flush=True)
             for app in missing:
                 pkg = str(app["pkg"])
                 raw = download_single_stream(app)
@@ -254,7 +265,7 @@ def main() -> None:
                     )
                 if not pkg_installed(pkg):
                     raise SystemExit(f"ERROR: {pkg} still missing after pm install Success!")
-                print(f"Installed {app['name']} ({pkg}) cleanly ({len(apk_data)} bytes APK)")
+                print(f"Installed {app['name']} ({pkg}) cleanly ({len(apk_data)} bytes APK)", flush=True)
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -273,8 +284,14 @@ if __name__ == "__main__":
 GAPPSINSTALL
 fi
 
+FORCE_DEBLOAT="0"
+if [[ "${MODE}" == "play-store" ]]; then
+  FORCE_DEBLOAT="1"
+fi
+
 echo "=== [2/3] Replacing redundant default LineageOS/AOSP apps safely ==="
 waydroid shell -- sh -c '
+  force_debloat="$1"
   home_pkg="$(cmd role get-role-holders android.app.role.HOME 2>/dev/null | tr -d "\r\n" || true)"
   echo "Protected Home launcher: ${home_pkg:-com.android.launcher3}"
 
@@ -290,7 +307,7 @@ waydroid shell -- sh -c '
     if ! pm path "${old_pkg}" >/dev/null 2>&1; then
       return 0
     fi
-    if [ -n "${new_pkg}" ] && ! pm path "${new_pkg}" >/dev/null 2>&1; then
+    if [ "${force_debloat}" != "1" ] && [ -n "${new_pkg}" ] && ! pm path "${new_pkg}" >/dev/null 2>&1; then
       echo "Keeping ${old_pkg} (counterpart ${new_pkg} not installed)"
       return 0
     fi
@@ -322,12 +339,17 @@ waydroid shell -- sh -c '
     pm disable --user 0 com.android.documentsui/com.android.documentsui.LauncherActivity >/dev/null 2>&1 || true
     echo "Hid duplicate AOSP Files launcher icon (DocumentsUI SAF picker preserved)"
   fi
-'
+' sh "${FORCE_DEBLOAT}"
 
 echo "=== [3/3] Refreshing tablet orientation compat & verifying launcher apps ==="
 rm -f /var/lib/waydroid/.w737-compat-applied-v3
 if [[ -x /usr/local/sbin/w737-battery-sync ]]; then
   /usr/local/sbin/w737-battery-sync --once-compat >/dev/null 2>&1 || true
+fi
+
+if [[ "${MODE}" == "play-store" ]]; then
+  echo "Opening Google Play Store directly to Google Keep (tap Install for ~2s Vietnam CDN download)..."
+  waydroid shell -- am start -a android.intent.action.VIEW -d "market://details?id=com.google.android.keep" com.android.vending >/dev/null 2>&1 || true
 fi
 
 waydroid shell -- sh -c '
