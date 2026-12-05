@@ -292,8 +292,10 @@ if [[ -n "${SINK_OUT}" ]]; then
   SINK_INSP="$(su -s /bin/sh tablet -c "XDG_RUNTIME_DIR=/run/user/${TABLET_UID} wpctl inspect @DEFAULT_AUDIO_SINK@" 2>/dev/null || true)"
   if grep -q 'pulse\.min\.req = 256/48000' /etc/pipewire/pipewire-pulse.conf.d/51-w737-pulse.conf 2>/dev/null \
     && [[ "${SINK_INSP}" == *'session.suspend-timeout-seconds = "0"'* ]] \
+    && [[ "${SINK_INSP}" == *'api.alsa.disable-tsched = "true"'* ]] \
+    && [[ "${SINK_INSP}" == *'node.always-process = "true"'* ]] \
     && [[ "${SINK_INSP}" == *'dither.noise = "2"'* ]]; then
-    pass "PipeWire anti-pop tuning active (suspend=0, wannamaker3 dither=2, min.req=256/48000)"
+    pass "PipeWire anti-pop tuning active (disable-tsched, always-process, dither=2, suspend=0)"
   else
     warn "PipeWire anti-pop tuning incomplete (run w737-waydroid-a16.sh --optimize)"
   fi
@@ -422,6 +424,11 @@ if systemctl is-active --quiet w737-camera-autod.service; then
     pass "w737-camera-autod LXC 6 cgroup2 boot-safe (no lxc-device race)"
   else
     warn "w737-camera-autod still references lxc-device (update w737-camera-bridge.sh)"
+  fi
+  if [[ -f /usr/local/sbin/w737-camera-ctl ]] && grep -q "_ramp_vcm" /usr/local/sbin/w737-camera-ctl; then
+    pass "Back camera dw9807 VCM soft-landing ramp active (anti-click)"
+  else
+    warn "Back camera dw9807 VCM lacks soft-landing ramp (run w737-waydroid-a16.sh --optimize)"
   fi
   FRONT_JSON="$(/usr/local/sbin/w737-camera-ctl start front 2>/dev/null || true)"
   if [[ "${FRONT_JSON}" == *'"ok": true'* ]] && [[ -s /run/w737-camera-frame.jpg ]]; then

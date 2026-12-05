@@ -473,8 +473,9 @@ PATCHVENUS60
 
 apply_host_audio_no_pop_tuning() {
   mkdir -p /etc/wireplumber/wireplumber.conf.d /etc/pipewire/pipewire.conf.d /etc/pipewire/pipewire-pulse.conf.d /etc/tmpfiles.d
+  local audio_cfg_changed=0
 
-  cat << 'WPNOPOP' > /etc/wireplumber/wireplumber.conf.d/51-w737-no-pop.conf
+  cat << 'WPNOPOP' > /etc/wireplumber/wireplumber.conf.d/51-w737-no-pop.conf.tmp
 monitor.alsa.rules = [
   {
     matches = [
@@ -486,7 +487,9 @@ monitor.alsa.rules = [
       update-props = {
         session.suspend-timeout-seconds = 0
         node.pause-on-idle = false
+        node.always-process = true
         audio.rate = 48000
+        api.alsa.disable-tsched = true
         api.alsa.period-size = 960
         api.alsa.headroom = 1920
         dither.method = "wannamaker3"
@@ -496,8 +499,14 @@ monitor.alsa.rules = [
   }
 ]
 WPNOPOP
+  if ! cmp -s /etc/wireplumber/wireplumber.conf.d/51-w737-no-pop.conf.tmp /etc/wireplumber/wireplumber.conf.d/51-w737-no-pop.conf; then
+    mv -f /etc/wireplumber/wireplumber.conf.d/51-w737-no-pop.conf.tmp /etc/wireplumber/wireplumber.conf.d/51-w737-no-pop.conf
+    audio_cfg_changed=1
+  else
+    rm -f /etc/wireplumber/wireplumber.conf.d/51-w737-no-pop.conf.tmp
+  fi
 
-  cat << 'PWAUDIO' > /etc/pipewire/pipewire.conf.d/51-w737-audio.conf
+  cat << 'PWAUDIO' > /etc/pipewire/pipewire.conf.d/51-w737-audio.conf.tmp
 context.properties = {
   default.clock.rate = 48000
   default.clock.allowed-rates = [ 48000 ]
@@ -506,8 +515,14 @@ context.properties = {
   default.clock.max-quantum = 1920
 }
 PWAUDIO
+  if ! cmp -s /etc/pipewire/pipewire.conf.d/51-w737-audio.conf.tmp /etc/pipewire/pipewire.conf.d/51-w737-audio.conf; then
+    mv -f /etc/pipewire/pipewire.conf.d/51-w737-audio.conf.tmp /etc/pipewire/pipewire.conf.d/51-w737-audio.conf
+    audio_cfg_changed=1
+  else
+    rm -f /etc/pipewire/pipewire.conf.d/51-w737-audio.conf.tmp
+  fi
 
-  cat << 'PWPULSE' > /etc/pipewire/pipewire-pulse.conf.d/51-w737-pulse.conf
+  cat << 'PWPULSE' > /etc/pipewire/pipewire-pulse.conf.d/51-w737-pulse.conf.tmp
 pulse.properties = {
   pulse.min.req = 256/48000
   pulse.default.req = 480/48000
@@ -515,6 +530,12 @@ pulse.properties = {
   pulse.idle.timeout = 0
 }
 PWPULSE
+  if ! cmp -s /etc/pipewire/pipewire-pulse.conf.d/51-w737-pulse.conf.tmp /etc/pipewire/pipewire-pulse.conf.d/51-w737-pulse.conf; then
+    mv -f /etc/pipewire/pipewire-pulse.conf.d/51-w737-pulse.conf.tmp /etc/pipewire/pipewire-pulse.conf.d/51-w737-pulse.conf
+    audio_cfg_changed=1
+  else
+    rm -f /etc/pipewire/pipewire-pulse.conf.d/51-w737-pulse.conf.tmp
+  fi
 
   local pm
   for pm in /sys/devices/platform/sound/*/pmdown_time; do
@@ -528,10 +549,156 @@ PMDOWNTF
     local tablet_uid
     tablet_uid="$(id -u tablet)"
     if [[ -d "/run/user/${tablet_uid}" ]]; then
-      su -s /bin/sh tablet -c "XDG_RUNTIME_DIR=/run/user/${tablet_uid} systemctl --user restart pipewire pipewire-pulse wireplumber" >/dev/null 2>&1 || true
+      if [[ "${audio_cfg_changed}" -eq 1 ]] || ! su -s /bin/sh tablet -c "XDG_RUNTIME_DIR=/run/user/${tablet_uid} systemctl --user is-active --quiet wireplumber" 2>/dev/null; then
+        su -s /bin/sh tablet -c "XDG_RUNTIME_DIR=/run/user/${tablet_uid} systemctl --user restart pipewire pipewire-pulse wireplumber" >/dev/null 2>&1 || true
+      fi
     fi
   fi
-  echo "Applied PipeWire/WirePlumber/ASoC anti-pop audio tuning (960/48000 + wannamaker3 dither + pmdown=-1)"
+  echo "Applied PipeWire/WirePlumber/ASoC anti-pop audio tuning (disable-tsched + always-process + wannamaker3 dither)"
+}
+
+upgrade_camera_vcm_soft_landing() {
+  local cam_bin="/usr/local/sbin/w737-camera-ctl"
+  if [[ ! -f "${cam_bin}" ]]; then
+    echo "Skipping w737-camera-ctl VCM soft-landing upgrade (${cam_bin} not found)"
+    return 0
+  fi
+
+  local res
+  res="$(python3 - "${cam_bin}" << 'UPGCAMVCM'
+from pathlib import Path
+import py_compile
+import sys
+
+p = Path(sys.argv[1])
+src = p.read_text(encoding="utf-8")
+
+if "_ramp_vcm" in src and "_VCM_CUR_FOCUS" in src:
+    print("ALREADY_OK")
+    sys.exit(0)
+
+old_vcm = (
+    'def _drive_vcm(subdev: str, focus_val: int) -> bool:\n'
+    '    r = subprocess.run(\n'
+    '        ["v4l2-ctl", "-d", subdev, "--set-ctrl", f"focus_absolute={focus_val}"],\n'
+    '        capture_output=True,\n'
+    '        text=True,\n'
+    '        timeout=4,\n'
+    '        check=False,\n'
+    '    )\n'
+    '    return r.returncode == 0\n\n\n'
+    'def set_focus(val: int) -> dict[str, object]:\n'
+    '    subdev = find_vcm_subdev()\n'
+    '    if not subdev:\n'
+    '        return {"ok": False, "error": "dw9807 VCM not found"}\n'
+    '    focus_val = max(0, min(1023, int(val)))\n'
+    '    try:\n'
+    '        FOCUS_FILE.parent.mkdir(parents=True, exist_ok=True)\n'
+    '        FOCUS_FILE.write_text(f"{focus_val}\\n", encoding="utf-8")\n'
+    '    except OSError:\n'
+    '        pass\n'
+    '    r = subprocess.run(\n'
+    '        ["v4l2-ctl", "-d", subdev, "--set-ctrl", f"focus_absolute={focus_val}"],\n'
+    '        capture_output=True,\n'
+    '        text=True,\n'
+    '        timeout=4,\n'
+    '        check=False,\n'
+    '    )\n'
+    '    return {"ok": r.returncode == 0, "focus": focus_val, "subdev": subdev, "error": r.stderr.strip()}'
+)
+
+new_vcm = (
+    '_VCM_CUR_FOCUS: list[int] = [0]\n\n\n'
+    'def _ramp_vcm(\n'
+    '    subdev: str,\n'
+    '    target_val: int,\n'
+    '    max_step: int = 160,\n'
+    '    step_delay_s: float = 0.012,\n'
+    '    *,\n'
+    '    run_fn: object | None = None,\n'
+    '    sleep_fn: object | None = None,\n'
+    ') -> tuple[bool, str]:\n'
+    '    """Step dw9807 focus_absolute smoothly to avoid audible VCM spring clicks."""\n'
+    '    target = max(0, min(1023, int(target_val)))\n'
+    '    cur = max(0, min(1023, _VCM_CUR_FOCUS[0]))\n'
+    '    step = max(1, int(max_step))\n'
+    '    runner = run_fn or subprocess.run\n'
+    '    sleeper = sleep_fn or time.sleep\n\n'
+    '    steps: list[int] = []\n'
+    '    pos = cur\n'
+    '    while pos != target:\n'
+    '        pos = min(target, pos + step) if target > pos else max(target, pos - step)\n'
+    '        steps.append(pos)\n'
+    '    if not steps:\n'
+    '        steps = [target]\n\n'
+    '    last_err = ""\n'
+    '    for idx, step_val in enumerate(steps):\n'
+    '        r = runner(\n'
+    '            ["v4l2-ctl", "-d", subdev, "--set-ctrl", f"focus_absolute={step_val}"],\n'
+    '            capture_output=True,\n'
+    '            text=True,\n'
+    '            timeout=4,\n'
+    '            check=False,\n'
+    '        )\n'
+    '        if r.returncode != 0:\n'
+    '            return False, (r.stderr or "").strip()\n'
+    '        _VCM_CUR_FOCUS[0] = step_val\n'
+    '        last_err = (r.stderr or "").strip()\n'
+    '        if idx + 1 < len(steps) and step_delay_s > 0:\n'
+    '            sleeper(step_delay_s)\n'
+    '    return True, last_err\n\n\n'
+    'def _drive_vcm(subdev: str, focus_val: int) -> bool:\n'
+    '    ok, _ = _ramp_vcm(subdev, focus_val)\n'
+    '    return ok\n\n\n'
+    'def set_focus(val: int) -> dict[str, object]:\n'
+    '    subdev = find_vcm_subdev()\n'
+    '    if not subdev:\n'
+    '        return {"ok": False, "error": "dw9807 VCM not found"}\n'
+    '    focus_val = max(0, min(1023, int(val)))\n'
+    '    try:\n'
+    '        FOCUS_FILE.parent.mkdir(parents=True, exist_ok=True)\n'
+    '        FOCUS_FILE.write_text(f"{focus_val}\\n", encoding="utf-8")\n'
+    '    except OSError:\n'
+    '        pass\n'
+    '    ok, err = _ramp_vcm(subdev, focus_val)\n'
+    '    return {"ok": ok, "focus": focus_val, "subdev": subdev, "error": err}'
+)
+
+old_close = (
+    '        if vcm_fd is not None:\n'
+    '            try:\n'
+    '                os.close(vcm_fd)\n'
+    '            except OSError:\n'
+    '                pass'
+)
+
+new_close = (
+    '        if vcm_fd is not None:\n'
+    '            vcm_dev = find_vcm_subdev()\n'
+    '            if vcm_dev and _VCM_CUR_FOCUS[0] > 0:\n'
+    '                _ramp_vcm(vcm_dev, 0, max_step=160, step_delay_s=0.012)\n'
+    '            try:\n'
+    '                os.close(vcm_fd)\n'
+    '            except OSError:\n'
+    '                pass'
+)
+
+if old_vcm not in src or old_close not in src:
+    raise SystemExit(f"ERROR: Expected VCM functions/_stop_pipeline block not found in {p}")
+
+updated = src.replace(old_vcm, new_vcm, 1).replace(old_close, new_close, 1)
+p.write_text(updated, encoding="utf-8", newline="\n")
+py_compile.compile(str(p), doraise=True)
+print("PATCHED")
+UPGCAMVCM
+)"
+  if [[ "${res}" == "PATCHED" ]]; then
+    systemctl restart w737-camera-autod.service >/dev/null 2>&1 || true
+    sleep 1
+    echo "Upgraded ${cam_bin} with dw9807 VCM soft-landing ramp (eliminates lens snap clicks)"
+  else
+    echo "${cam_bin} already has dw9807 VCM soft-landing ramp"
+  fi
 }
 
 upgrade_spen_bridge_usb_hid_support() {
@@ -784,6 +951,14 @@ apply_live_a16_container_tuning() {
     return 0
   fi
 
+  local _
+  for _ in $(seq 1 15); do
+    if waydroid shell -- sh -c '[ "$(getprop sys.boot_completed | tr -d "\r\n")" = "1" ] && [ "$(cmd user is-user-unlocked 0 2>/dev/null | tr -d "\r\n")" = "true" ]' >/dev/null 2>&1; then
+      break
+    fi
+    sleep 2
+  done
+
   waydroid shell -- sh -c '
     mkdir -p /dev/input && chown 1000:1000 /dev/input && chmod 0775 /dev/input >/dev/null 2>&1 || true
     if pm path com.w737.control >/dev/null 2>&1; then
@@ -791,7 +966,7 @@ apply_live_a16_container_tuning() {
       cmd appops set com.w737.control START_FOREGROUND allow >/dev/null 2>&1 || true
       cmd appops set com.w737.control RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true
       cmd appops set com.w737.control RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
-      am start-foreground-service -n com.w737.control/.BrightnessSyncService >/dev/null 2>&1 || true
+      am start-foreground-service -n com.w737.control/.BrightnessSyncService >/dev/null 2>&1 || am startservice -n com.w737.control/.BrightnessSyncService >/dev/null 2>&1 || true
     fi
     for k in window_animation_scale transition_animation_scale animator_duration_scale; do
       settings put global "$k" 0.5 >/dev/null 2>&1 || true
@@ -853,8 +1028,9 @@ if [[ "${MODE}" == "optimize" ]]; then
   echo "=== [2/5] Ensuring gb2-venus default decoder FPS=60 ==="
   patch_venus_default_60fps
 
-  echo "=== [3/5] Applying host audio anti-pop, USB HID passthrough, I2C touch & RT tuning ==="
+  echo "=== [3/5] Applying host audio anti-pop, camera VCM soft-landing, USB HID, I2C touch & RT tuning ==="
   apply_host_audio_no_pop_tuning
+  upgrade_camera_vcm_soft_landing
   upgrade_spen_bridge_usb_hid_support
   apply_host_touch_and_rt_tuning
 
@@ -1061,6 +1237,7 @@ patch_minigbm_video_stride
 install_a16_media_and_idc_overlays
 patch_venus_default_60fps
 apply_host_audio_no_pop_tuning
+upgrade_camera_vcm_soft_landing
 upgrade_spen_bridge_usb_hid_support
 apply_host_touch_and_rt_tuning
 upgrade_battery_sync_a16_compat

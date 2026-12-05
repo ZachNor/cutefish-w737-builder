@@ -353,15 +353,54 @@ def compute_sharpness(jpeg_bytes: bytes) -> float:
         return 0.0
 
 
+_VCM_CUR_FOCUS: list[int] = [0]
+
+
+def _ramp_vcm(
+    subdev: str,
+    target_val: int,
+    max_step: int = 160,
+    step_delay_s: float = 0.012,
+    *,
+    run_fn: object | None = None,
+    sleep_fn: object | None = None,
+) -> tuple[bool, str]:
+    """Step dw9807 focus_absolute smoothly to avoid audible VCM spring clicks."""
+    target = max(0, min(1023, int(target_val)))
+    cur = max(0, min(1023, _VCM_CUR_FOCUS[0]))
+    step = max(1, int(max_step))
+    runner = run_fn or subprocess.run
+    sleeper = sleep_fn or time.sleep
+
+    steps: list[int] = []
+    pos = cur
+    while pos != target:
+        pos = min(target, pos + step) if target > pos else max(target, pos - step)
+        steps.append(pos)
+    if not steps:
+        steps = [target]
+
+    last_err = ""
+    for idx, step_val in enumerate(steps):
+        r = runner(
+            ["v4l2-ctl", "-d", subdev, "--set-ctrl", f"focus_absolute={step_val}"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            check=False,
+        )
+        if r.returncode != 0:
+            return False, (r.stderr or "").strip()
+        _VCM_CUR_FOCUS[0] = step_val
+        last_err = (r.stderr or "").strip()
+        if idx + 1 < len(steps) and step_delay_s > 0:
+            sleeper(step_delay_s)
+    return True, last_err
+
+
 def _drive_vcm(subdev: str, focus_val: int) -> bool:
-    r = subprocess.run(
-        ["v4l2-ctl", "-d", subdev, "--set-ctrl", f"focus_absolute={focus_val}"],
-        capture_output=True,
-        text=True,
-        timeout=4,
-        check=False,
-    )
-    return r.returncode == 0
+    ok, _ = _ramp_vcm(subdev, focus_val)
+    return ok
 
 
 def set_focus(val: int) -> dict[str, object]:
@@ -374,14 +413,8 @@ def set_focus(val: int) -> dict[str, object]:
         FOCUS_FILE.write_text(f"{focus_val}\n", encoding="utf-8")
     except OSError:
         pass
-    r = subprocess.run(
-        ["v4l2-ctl", "-d", subdev, "--set-ctrl", f"focus_absolute={focus_val}"],
-        capture_output=True,
-        text=True,
-        timeout=4,
-        check=False,
-    )
-    return {"ok": r.returncode == 0, "focus": focus_val, "subdev": subdev, "error": r.stderr.strip()}
+    ok, err = _ramp_vcm(subdev, focus_val)
+    return {"ok": ok, "focus": focus_val, "subdev": subdev, "error": err}
 
 
 def _build_gst_cmd(cfg: dict[str, object]) -> list[str]:
@@ -557,6 +590,9 @@ class CameraDaemon:
                 pass
         subprocess.run(["pkill", "-x", "gst-launch-1.0"], capture_output=True, check=False)
         if vcm_fd is not None:
+            vcm_dev = find_vcm_subdev()
+            if vcm_dev and _VCM_CUR_FOCUS[0] > 0:
+                _ramp_vcm(vcm_dev, 0, max_step=160, step_delay_s=0.012)
             try:
                 os.close(vcm_fd)
             except OSError:
