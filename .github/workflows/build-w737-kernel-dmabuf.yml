@@ -1,0 +1,134 @@
+name: Build W737 ARM64 DMA-BUF Kernel (Debian 13 Linux 6.12)
+
+on:
+  push:
+    paths:
+      - '.github/workflows/build-w737-kernel-dmabuf.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-kernel:
+    name: Build Debian 13 Linux 6.12 + DMABUF_HEAPS ARM64 .deb
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache || true
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Linux 6.12 ARM64 kernel packages with CONFIG_DMABUF_HEAPS
+        run: |
+          mkdir -p out
+          docker run --rm \
+            -v "$PWD:/work" \
+            -w /work \
+            debian:trixie \
+            bash -euxo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                ca-certificates curl linux-source-6.12 build-essential bc bison flex \
+                libssl-dev libelf-dev cpio kmod rsync zstd xz-utils dpkg-dev debhelper \
+                python3 perl gawk
+
+              apt-get install -y --download-only linux-image-arm64
+              STOCK_DEB="$(find /var/cache/apt/archives -maxdepth 1 -name "linux-image-6.12.*-arm64_*.deb" | sort -V | tail -n 1)"
+              test -n "${STOCK_DEB}"
+
+              mkdir -p /tmp/stock-img /tmp/kbuild /work/out
+              dpkg-deb -x "${STOCK_DEB}" /tmp/stock-img
+              STOCK_CFG="$(find /tmp/stock-img/boot -maxdepth 1 -name "config-6.12.*" | head -n 1)"
+              test -f "${STOCK_CFG}"
+
+              tar -xf /usr/src/linux-source-6.12.tar.xz -C /tmp/kbuild
+              cd /tmp/kbuild/linux-source-6.12
+
+              cp "${STOCK_CFG}" .config
+              ./scripts/config \
+                --enable DMABUF_HEAPS \
+                --enable DMABUF_HEAPS_SYSTEM \
+                --enable DMABUF_HEAPS_CMA \
+                --enable PSI \
+                --disable PSI_DEFAULT_DISABLED \
+                --set-str SYSTEM_TRUSTED_KEYS "" \
+                --set-str SYSTEM_REVOCATION_KEYS "" \
+                --disable MODULE_SIG_ALL \
+                --disable MODULE_SIG \
+                --disable DEBUG_INFO \
+                --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
+                --disable DEBUG_INFO_DWARF4 \
+                --disable DEBUG_INFO_DWARF5 \
+                --disable DEBUG_INFO_BTF \
+                --enable DEBUG_INFO_NONE
+
+              make olddefconfig
+
+              grep -q "^CONFIG_DMABUF_HEAPS=y$" .config
+              grep -q "^CONFIG_DMABUF_HEAPS_SYSTEM=y$" .config
+              grep -q "^CONFIG_PSI=y$" .config
+              grep -qE "^CONFIG_ANDROID_BINDER_IPC=[ym]$" .config
+              grep -qE "^CONFIG_VIDEO_QCOM_VENUS=[ym]$" .config
+
+              make -j"$(nproc)" LOCALVERSION="-w737-dmabuf" KDEB_PKGVERSION="1" bindeb-pkg
+
+              IMG_DEB="$(find /tmp/kbuild -maxdepth 1 -name "linux-image-*-w737-dmabuf*_arm64.deb" ! -name "*-dbg_*" | sort -V | tail -n 1)"
+              HDR_DEB="$(find /tmp/kbuild -maxdepth 1 -name "linux-headers-*-w737-dmabuf*_arm64.deb" | sort -V | tail -n 1)"
+              test -s "${IMG_DEB}"
+              test -s "${HDR_DEB}"
+
+              cp -f "${IMG_DEB}" /work/out/w737-linux-image-dmabuf_arm64.deb
+              cp -f "${HDR_DEB}" /work/out/w737-linux-headers-dmabuf_arm64.deb
+
+              KREL="$(make -s kernelrelease LOCALVERSION="-w737-dmabuf")"
+              {
+                echo "KERNEL_RELEASE=${KREL}"
+                echo "STOCK_CONFIG=$(basename "${STOCK_CFG}")"
+                echo "IMAGE_DEB=$(basename "${IMG_DEB}")"
+                echo "HEADERS_DEB=$(basename "${HDR_DEB}")"
+              } > /work/out/w737-kernel-dmabuf.info
+
+              (cd /work/out && sha256sum w737-linux-image-dmabuf_arm64.deb w737-linux-headers-dmabuf_arm64.deb > w737-kernel-dmabuf.sha256)
+            '
+          sudo chown -R "$(id -u):$(id -g)" out
+
+      - name: Verify built packages & checksums
+        run: |
+          ls -lh out/
+          (cd out && sha256sum -c w737-kernel-dmabuf.sha256)
+          cat out/w737-kernel-dmabuf.info
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: w737-kernel-dmabuf
+          path: |
+            out/w737-linux-image-dmabuf_arm64.deb
+            out/w737-linux-headers-dmabuf_arm64.deb
+            out/w737-kernel-dmabuf.sha256
+            out/w737-kernel-dmabuf.info
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish kernel packages to release w737-kernel-dmabuf-latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view w737-kernel-dmabuf-latest >/dev/null 2>&1; then
+            gh release create w737-kernel-dmabuf-latest \
+              --title "W737 Debian 13 Linux 6.12 + DMA-BUF Kernel (ARM64)" \
+              --notes "Stock Debian 13 Linux 6.12 ARM64 kernel rebuilt with CONFIG_DMABUF_HEAPS=y, CONFIG_DMABUF_HEAPS_SYSTEM=y, CONFIG_DMABUF_HEAPS_CMA=y, and CONFIG_PSI=y for Galaxy Book2 SM-W737 Waydroid Android 16."
+          fi
+          gh release upload w737-kernel-dmabuf-latest \
+            out/w737-linux-image-dmabuf_arm64.deb \
+            out/w737-linux-headers-dmabuf_arm64.deb \
+            out/w737-kernel-dmabuf.sha256 \
+            out/w737-kernel-dmabuf.info \
+            --clobber
