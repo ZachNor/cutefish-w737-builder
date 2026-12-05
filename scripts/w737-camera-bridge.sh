@@ -315,14 +315,14 @@ def load_saved_focus() -> int:
     try:
         return max(0, min(1023, int(FOCUS_FILE.read_text(encoding="utf-8").strip())))
     except (OSError, ValueError):
-        return 400
+        return 280
 
 
 def load_auto_af() -> bool:
     try:
-        return AUTO_AF_FILE.read_text(encoding="utf-8").strip() != "0"
+        return AUTO_AF_FILE.read_text(encoding="utf-8").strip() == "1"
     except OSError:
-        return True
+        return False
 
 
 def save_auto_af(enabled: bool) -> None:
@@ -359,8 +359,8 @@ _VCM_CUR_FOCUS: list[int] = [0]
 def _ramp_vcm(
     subdev: str,
     target_val: int,
-    max_step: int = 160,
-    step_delay_s: float = 0.012,
+    max_step: int = 96,
+    step_delay_s: float = 0.032,
     *,
     run_fn: object | None = None,
     sleep_fn: object | None = None,
@@ -580,6 +580,16 @@ class CameraDaemon:
             self.frame_ready_evt.clear()
             self.frame_seq_cond.notify_all()
 
+        # Park VCM to 0 BEFORE stopping gst-launch-1.0, because s5k4h5yc owns the shared VCM power rail.
+        if vcm_fd is not None:
+            vcm_dev = find_vcm_subdev()
+            if vcm_dev and _VCM_CUR_FOCUS[0] > 0:
+                _ramp_vcm(vcm_dev, 0, max_step=96, step_delay_s=0.032)
+                time.sleep(0.025)
+            try:
+                os.close(vcm_fd)
+            except OSError:
+                pass
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
@@ -589,14 +599,6 @@ class CameraDaemon:
             except Exception:
                 pass
         subprocess.run(["pkill", "-x", "gst-launch-1.0"], capture_output=True, check=False)
-        if vcm_fd is not None:
-            vcm_dev = find_vcm_subdev()
-            if vcm_dev and _VCM_CUR_FOCUS[0] > 0:
-                _ramp_vcm(vcm_dev, 0, max_step=160, step_delay_s=0.012)
-            try:
-                os.close(vcm_fd)
-            except OSError:
-                pass
         if log_fh is not None:
             try:
                 log_fh.close()
@@ -613,15 +615,8 @@ class CameraDaemon:
         self.ensure_v4l_open(mode)
         self.write_v4l_frame(mode, self.dark_jpeg)
 
+        # Open dw9807 only after s5k4h5yc streams first frame (s5k4h5yc powers the shared VCM rail).
         vcm_fd: int | None = None
-        if mode == "back":
-            vcm_dev = find_vcm_subdev()
-            if vcm_dev:
-                try:
-                    vcm_fd = os.open(vcm_dev, os.O_RDWR)
-                except OSError:
-                    vcm_fd = None
-                set_focus(load_saved_focus())
 
         err_fh = LOG_FILE.open("w", encoding="utf-8")
         proc = subprocess.Popen(
@@ -700,8 +695,8 @@ class CameraDaemon:
                         self.frame_ready_evt.set()
                         just_became_ready = (mode == "back")
                 self.write_v4l_frame(mode, frame)
-                if just_became_ready and load_auto_af():
-                    threading.Thread(target=self._auto_af_on_open, args=(gen,), daemon=True).start()
+                if just_became_ready:
+                    threading.Thread(target=self._init_back_vcm_on_ready, args=(gen,), daemon=True).start()
 
         rc = proc.poll()
         if rc is None:
@@ -813,6 +808,30 @@ class CameraDaemon:
                     return self.latest_frame if (self.generation == gen and self.active_mode == "back") else b""
                 self.frame_seq_cond.wait(rem)
         return b""
+
+    def _init_back_vcm_on_ready(self, gen: int) -> None:
+        vcm_dev = find_vcm_subdev()
+        vcm_fd: int | None = None
+        if vcm_dev:
+            try:
+                vcm_fd = os.open(vcm_dev, os.O_RDWR)
+            except OSError:
+                vcm_fd = None
+        with self.lock:
+            if self.generation != gen or self.active_mode != "back":
+                if vcm_fd is not None:
+                    try:
+                        os.close(vcm_fd)
+                    except OSError:
+                        pass
+                return
+            if vcm_fd is not None:
+                self.vcm_fd = vcm_fd
+        if vcm_dev and vcm_fd is not None:
+            _VCM_CUR_FOCUS[0] = 0
+            _ramp_vcm(vcm_dev, load_saved_focus(), max_step=96, step_delay_s=0.032)
+        if load_auto_af():
+            self._auto_af_on_open(gen)
 
     def _auto_af_on_open(self, gen: int) -> None:
         if self.shutdown_evt.wait(0.15):

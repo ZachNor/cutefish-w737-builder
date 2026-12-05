@@ -31,6 +31,23 @@ monitor.alsa.rules = [
       }
     }
   }
+  {
+    matches = [
+      {
+        node.name = "~alsa_input.*"
+      }
+    ]
+    actions = {
+      update-props = {
+        session.suspend-timeout-seconds = 0
+        node.pause-on-idle = false
+        audio.rate = 48000
+        api.alsa.disable-tsched = true
+        api.alsa.period-size = 960
+        api.alsa.headroom = 1920
+      }
+    }
+  }
 ]
 WPNOPOP
 

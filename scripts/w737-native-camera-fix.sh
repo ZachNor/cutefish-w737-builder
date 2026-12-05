@@ -2,13 +2,17 @@
 set -euo pipefail
 
 RESTART_WAYDROID="false"
+APERTURE_ONLY="false"
 for arg in "$@"; do
   case "${arg}" in
     --restart|restart)
       RESTART_WAYDROID="true"
       ;;
+    --aperture-only|aperture-only)
+      APERTURE_ONLY="true"
+      ;;
     -h|--help)
-      echo "Usage: sudo bash $0 [--restart]"
+      echo "Usage: sudo bash $0 [--restart | --aperture-only]"
       exit 0
       ;;
     *)
@@ -21,6 +25,55 @@ done
 if [[ "${EUID}" -ne 0 ]]; then
   echo "Run as root: curl ... | sudo bash" >&2
   exit 1
+fi
+
+install_aperture_aux_overlay() {
+  if ! waydroid status 2>/dev/null | grep -qi "RUNNING"; then
+    return 0
+  fi
+  if ! waydroid shell -- pm path org.lineageos.aperture >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local apk_url="https://github.com/ZachNor/cutefish-w737-builder/releases/download/w737-control-latest/W737ApertureOverlay.apk"
+  local tmp_apk="/tmp/W737ApertureOverlay.apk"
+  rm -f "${tmp_apk}"
+  if ! curl -fL --retry 4 "${apk_url}" -o "${tmp_apk}" || [[ ! -s "${tmp_apk}" ]] || [[ "$(wc -c < "${tmp_apk}")" -le 1024 ]]; then
+    echo "WARNING: Could not download W737ApertureOverlay.apk from ${apk_url}" >&2
+    rm -f "${tmp_apk}"
+    return 1
+  fi
+
+  local apk_sz
+  apk_sz="$(wc -c < "${tmp_apk}" | tr -d '[:space:]')"
+  if waydroid shell -- pm install -r -S "${apk_sz}" < "${tmp_apk}"; then
+    rm -f "${tmp_apk}"
+    waydroid shell -- sh -c '
+      pm grant org.lineageos.aperture android.permission.CAMERA >/dev/null 2>&1 || true
+      pm grant org.lineageos.aperture android.permission.RECORD_AUDIO >/dev/null 2>&1 || true
+      am force-stop org.lineageos.aperture >/dev/null 2>&1 || true
+    ' >/dev/null 2>&1 || true
+    echo "Installed Aperture aux-camera RRO config (org.lineageos.aperture.auto_generated_rro_vendor__)"
+    return 0
+  else
+    rm -f "${tmp_apk}"
+    echo "WARNING: Failed installing W737ApertureOverlay.apk into Waydroid" >&2
+    return 1
+  fi
+}
+
+if [[ "${APERTURE_ONLY}" == "true" ]]; then
+  for _i in $(seq 1 30); do
+    if waydroid status 2>/dev/null | grep -qi "RUNNING"; then
+      if waydroid shell -- sh -c '[ "$(getprop sys.boot_completed | tr -d "\r\n")" = "1" ] && [ "$(cmd user is-user-unlocked 0 2>/dev/null | tr -d "\r\n")" = "true" ]' >/dev/null 2>&1; then
+        break
+      fi
+    fi
+    sleep 2
+  done
+  install_aperture_aux_overlay
+  waydroid shell -- pm path org.lineageos.aperture.auto_generated_rro_vendor__ || exit 1
+  exit 0
 fi
 
 BUILD_DIR="/tmp/w737_camfix_build"
@@ -1281,4 +1334,7 @@ if [[ "${RESTART_WAYDROID}" == "true" ]]; then
   else
     echo "WARNING: /vendor/lib/libw737_camfix.so not visible yet; check waydroid status" >&2
   fi
+  install_aperture_aux_overlay || true
+else
+  install_aperture_aux_overlay || true
 fi

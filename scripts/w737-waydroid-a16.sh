@@ -497,6 +497,23 @@ monitor.alsa.rules = [
       }
     }
   }
+  {
+    matches = [
+      {
+        node.name = "~alsa_input.*"
+      }
+    ]
+    actions = {
+      update-props = {
+        session.suspend-timeout-seconds = 0
+        node.pause-on-idle = false
+        audio.rate = 48000
+        api.alsa.disable-tsched = true
+        api.alsa.period-size = 960
+        api.alsa.headroom = 1920
+      }
+    }
+  }
 ]
 WPNOPOP
   if ! cmp -s /etc/wireplumber/wireplumber.conf.d/51-w737-no-pop.conf.tmp /etc/wireplumber/wireplumber.conf.d/51-w737-no-pop.conf; then
@@ -564,6 +581,10 @@ upgrade_camera_vcm_soft_landing() {
     return 0
   fi
 
+  if [[ "$(cat /var/lib/w737-camera-focus 2>/dev/null || true)" == "80" ]]; then
+    echo 280 > /var/lib/w737-camera-focus
+  fi
+
   local res
   res="$(python3 - "${cam_bin}" << 'UPGCAMVCM'
 from pathlib import Path
@@ -573,11 +594,36 @@ import sys
 p = Path(sys.argv[1])
 src = p.read_text(encoding="utf-8")
 
-if "_ramp_vcm" in src and "_VCM_CUR_FOCUS" in src:
+if "_init_back_vcm_on_ready" in src:
     print("ALREADY_OK")
     sys.exit(0)
 
-old_vcm = (
+old_prefs = (
+    'def load_saved_focus() -> int:\n'
+    '    try:\n'
+    '        return max(0, min(1023, int(FOCUS_FILE.read_text(encoding="utf-8").strip())))\n'
+    '    except (OSError, ValueError):\n'
+    '        return 400\n\n\n'
+    'def load_auto_af() -> bool:\n'
+    '    try:\n'
+    '        return AUTO_AF_FILE.read_text(encoding="utf-8").strip() != "0"\n'
+    '    except OSError:\n'
+    '        return True'
+)
+new_prefs = (
+    'def load_saved_focus() -> int:\n'
+    '    try:\n'
+    '        return max(0, min(1023, int(FOCUS_FILE.read_text(encoding="utf-8").strip())))\n'
+    '    except (OSError, ValueError):\n'
+    '        return 280\n\n\n'
+    'def load_auto_af() -> bool:\n'
+    '    try:\n'
+    '        return AUTO_AF_FILE.read_text(encoding="utf-8").strip() == "1"\n'
+    '    except OSError:\n'
+    '        return False'
+)
+
+old_vcm_legacy = (
     'def _drive_vcm(subdev: str, focus_val: int) -> bool:\n'
     '    r = subprocess.run(\n'
     '        ["v4l2-ctl", "-d", subdev, "--set-ctrl", f"focus_absolute={focus_val}"],\n'
@@ -607,7 +653,7 @@ old_vcm = (
     '    return {"ok": r.returncode == 0, "focus": focus_val, "subdev": subdev, "error": r.stderr.strip()}'
 )
 
-new_vcm = (
+old_vcm_v1 = (
     '_VCM_CUR_FOCUS: list[int] = [0]\n\n\n'
     'def _ramp_vcm(\n'
     '    subdev: str,\n'
@@ -664,7 +710,22 @@ new_vcm = (
     '    return {"ok": ok, "focus": focus_val, "subdev": subdev, "error": err}'
 )
 
-old_close = (
+new_vcm = old_vcm_v1.replace(
+    '    max_step: int = 160,\n    step_delay_s: float = 0.012,',
+    '    max_step: int = 96,\n    step_delay_s: float = 0.032,',
+    1,
+)
+
+old_stop_legacy = (
+    '        if proc is not None and proc.poll() is None:\n'
+    '            try:\n'
+    '                proc.terminate()\n'
+    '                proc.wait(timeout=1.5)\n'
+    '            except subprocess.TimeoutExpired:\n'
+    '                proc.kill()\n'
+    '            except Exception:\n'
+    '                pass\n'
+    '        subprocess.run(["pkill", "-x", "gst-launch-1.0"], capture_output=True, check=False)\n'
     '        if vcm_fd is not None:\n'
     '            try:\n'
     '                os.close(vcm_fd)\n'
@@ -672,7 +733,16 @@ old_close = (
     '                pass'
 )
 
-new_close = (
+old_stop_v1 = (
+    '        if proc is not None and proc.poll() is None:\n'
+    '            try:\n'
+    '                proc.terminate()\n'
+    '                proc.wait(timeout=1.5)\n'
+    '            except subprocess.TimeoutExpired:\n'
+    '                proc.kill()\n'
+    '            except Exception:\n'
+    '                pass\n'
+    '        subprocess.run(["pkill", "-x", "gst-launch-1.0"], capture_output=True, check=False)\n'
     '        if vcm_fd is not None:\n'
     '            vcm_dev = find_vcm_subdev()\n'
     '            if vcm_dev and _VCM_CUR_FOCUS[0] > 0:\n'
@@ -683,10 +753,108 @@ new_close = (
     '                pass'
 )
 
-if old_vcm not in src or old_close not in src:
-    raise SystemExit(f"ERROR: Expected VCM functions/_stop_pipeline block not found in {p}")
+new_stop = (
+    '        # Park VCM to 0 BEFORE stopping gst-launch-1.0, because s5k4h5yc owns the shared VCM power rail.\n'
+    '        if vcm_fd is not None:\n'
+    '            vcm_dev = find_vcm_subdev()\n'
+    '            if vcm_dev and _VCM_CUR_FOCUS[0] > 0:\n'
+    '                _ramp_vcm(vcm_dev, 0, max_step=96, step_delay_s=0.032)\n'
+    '                time.sleep(0.025)\n'
+    '            try:\n'
+    '                os.close(vcm_fd)\n'
+    '            except OSError:\n'
+    '                pass\n'
+    '        if proc is not None and proc.poll() is None:\n'
+    '            try:\n'
+    '                proc.terminate()\n'
+    '                proc.wait(timeout=1.5)\n'
+    '            except subprocess.TimeoutExpired:\n'
+    '                proc.kill()\n'
+    '            except Exception:\n'
+    '                pass\n'
+    '        subprocess.run(["pkill", "-x", "gst-launch-1.0"], capture_output=True, check=False)'
+)
 
-updated = src.replace(old_vcm, new_vcm, 1).replace(old_close, new_close, 1)
+old_start = (
+    '        vcm_fd: int | None = None\n'
+    '        if mode == "back":\n'
+    '            vcm_dev = find_vcm_subdev()\n'
+    '            if vcm_dev:\n'
+    '                try:\n'
+    '                    vcm_fd = os.open(vcm_dev, os.O_RDWR)\n'
+    '                except OSError:\n'
+    '                    vcm_fd = None\n'
+    '                set_focus(load_saved_focus())'
+)
+new_start = (
+    '        # Open dw9807 only after s5k4h5yc streams first frame (s5k4h5yc powers the shared VCM rail).\n'
+    '        vcm_fd: int | None = None'
+)
+
+old_ready_call = (
+    '                self.write_v4l_frame(mode, frame)\n'
+    '                if just_became_ready and load_auto_af():\n'
+    '                    threading.Thread(target=self._auto_af_on_open, args=(gen,), daemon=True).start()'
+)
+new_ready_call = (
+    '                self.write_v4l_frame(mode, frame)\n'
+    '                if just_became_ready:\n'
+    '                    threading.Thread(target=self._init_back_vcm_on_ready, args=(gen,), daemon=True).start()'
+)
+
+old_af_open = '    def _auto_af_on_open(self, gen: int) -> None:'
+new_af_open = (
+    '    def _init_back_vcm_on_ready(self, gen: int) -> None:\n'
+    '        vcm_dev = find_vcm_subdev()\n'
+    '        vcm_fd: int | None = None\n'
+    '        if vcm_dev:\n'
+    '            try:\n'
+    '                vcm_fd = os.open(vcm_dev, os.O_RDWR)\n'
+    '            except OSError:\n'
+    '                vcm_fd = None\n'
+    '        with self.lock:\n'
+    '            if self.generation != gen or self.active_mode != "back":\n'
+    '                if vcm_fd is not None:\n'
+    '                    try:\n'
+    '                        os.close(vcm_fd)\n'
+    '                    except OSError:\n'
+    '                        pass\n'
+    '                return\n'
+    '            if vcm_fd is not None:\n'
+    '                self.vcm_fd = vcm_fd\n'
+    '        if vcm_dev and vcm_fd is not None:\n'
+    '            _VCM_CUR_FOCUS[0] = 0\n'
+    '            _ramp_vcm(vcm_dev, load_saved_focus(), max_step=96, step_delay_s=0.032)\n'
+    '        if load_auto_af():\n'
+    '            self._auto_af_on_open(gen)\n\n'
+    '    def _auto_af_on_open(self, gen: int) -> None:'
+)
+
+updated = src
+if old_prefs in updated:
+    updated = updated.replace(old_prefs, new_prefs, 1)
+if old_vcm_legacy in updated:
+    updated = updated.replace(old_vcm_legacy, new_vcm, 1)
+elif old_vcm_v1 in updated:
+    updated = updated.replace(old_vcm_v1, new_vcm, 1)
+else:
+    raise SystemExit(f"ERROR: Expected VCM functions block not found in {p}")
+
+if old_stop_legacy in updated:
+    updated = updated.replace(old_stop_legacy, new_stop, 1)
+elif old_stop_v1 in updated:
+    updated = updated.replace(old_stop_v1, new_stop, 1)
+else:
+    raise SystemExit(f"ERROR: Expected _stop_pipeline block not found in {p}")
+
+if old_start not in updated or old_ready_call not in updated or old_af_open not in updated:
+    raise SystemExit(f"ERROR: Expected _start_pipeline/_reader_loop/_auto_af_on_open block not found in {p}")
+
+updated = (
+    updated.replace(old_start, new_start, 1)
+    .replace(old_ready_call, new_ready_call, 1)
+    .replace(old_af_open, new_af_open, 1)
+)
 p.write_text(updated, encoding="utf-8", newline="\n")
 py_compile.compile(str(p), doraise=True)
 print("PATCHED")

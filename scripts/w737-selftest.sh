@@ -465,11 +465,18 @@ if systemctl is-active --quiet w737-camera-autod.service; then
   if [[ "${BACK_JSON}" == *'"ok": true'* ]] && [[ -s /run/w737-camera-frame.jpg ]]; then
     B_SZ="$(stat -c '%s' /run/w737-camera-frame.jpg)"
     pass "Back camera stream captured (${B_SZ} bytes)"
+    PREV_FOCUS=""
+    [[ -f /var/lib/w737-camera-focus ]] && PREV_FOCUS="$(cat /var/lib/w737-camera-focus 2>/dev/null || true)"
     AF_JSON="$(/usr/local/sbin/w737-camera-ctl autofocus 2>/dev/null || true)"
     if [[ "${AF_JSON}" == *'"ok": true'* ]]; then
       pass "Back camera dw9807 Contrast AF succeeded: ${AF_JSON}"
     else
       warn "Back camera AF returned error: ${AF_JSON}"
+    fi
+    if [[ -n "${PREV_FOCUS}" && "${PREV_FOCUS}" != "80" ]]; then
+      echo "${PREV_FOCUS}" > /var/lib/w737-camera-focus
+    else
+      echo 280 > /var/lib/w737-camera-focus
     fi
   else
     fail "Back camera capture failed: ${BACK_JSON}"
@@ -502,6 +509,13 @@ if [[ "${WAYDROID_UP}" -eq 1 ]]; then
     pass "Native camera RGBA_8888 HAL & minigbm shims active (libw737_camfix.so + libminigbm_gralloc_w737_fix.so)"
   else
     warn "Native camera RGBA_8888 HAL overlays missing (Aperture viewfinder may crash; run w737-native-camera-fix.sh --restart)"
+  fi
+  if waydroid shell -- pm path org.lineageos.aperture >/dev/null 2>&1; then
+    if waydroid shell -- pm path org.lineageos.aperture.auto_generated_rro_vendor__ >/dev/null 2>&1; then
+      pass "Aperture aux-camera config overlay active (config_enableAuxCameras=true for ID 120/121)"
+    else
+      warn "Aperture aux-camera RRO missing (Aperture shows 'No camera found'; run w737-native-camera-fix.sh --aperture-only)"
+    fi
   fi
 
   log "--- Container camera/graphics HAL processes ---"

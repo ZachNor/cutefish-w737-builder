@@ -81,3 +81,27 @@ keytool -genkeypair \
 
 "${BUILD_TOOLS_DIR}/apksigner" verify --print-certs "${OUT_APK}"
 ls -lh "${OUT_APK}"
+
+OVERLAY_SRC="${APP_DIR}/aperture-overlay"
+OUT_OVERLAY_APK="${BUILD_DIR}/W737ApertureOverlay.apk"
+mkdir -p "${BUILD_DIR}/overlay"
+"${BUILD_TOOLS_DIR}/aapt2" compile \
+  --dir "${OVERLAY_SRC}/res" \
+  -o "${BUILD_DIR}/overlay/res.zip"
+"${BUILD_TOOLS_DIR}/aapt2" link \
+  -I "${ANDROID_JAR}" \
+  --manifest "${OVERLAY_SRC}/AndroidManifest.xml" \
+  -o "${BUILD_DIR}/overlay/unsigned.apk" \
+  "${BUILD_DIR}/overlay/res.zip" \
+  --min-sdk-version 31 \
+  --target-sdk-version 35
+"${BUILD_TOOLS_DIR}/zipalign" -f -p 4 "${BUILD_DIR}/overlay/unsigned.apk" "${BUILD_DIR}/overlay/aligned.apk"
+"${BUILD_TOOLS_DIR}/apksigner" sign \
+  --ks "${KEYSTORE}" \
+  --ks-pass pass:android \
+  --key-pass pass:android \
+  --ks-key-alias w737 \
+  --out "${OUT_OVERLAY_APK}" \
+  "${BUILD_DIR}/overlay/aligned.apk"
+"${BUILD_TOOLS_DIR}/apksigner" verify --print-certs "${OUT_OVERLAY_APK}"
+ls -lh "${OUT_OVERLAY_APK}"
