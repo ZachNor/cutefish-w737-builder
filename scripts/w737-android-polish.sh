@@ -54,10 +54,10 @@ WPNOPOP
 cat << 'PWAUDIO' > /etc/pipewire/pipewire.conf.d/51-w737-audio.conf
 context.properties = {
   default.clock.rate = 48000
-  default.clock.allowed-rates = [ 48000 ]
+  default.clock.allowed-rates = [ 44100 48000 ]
   default.clock.quantum = 960
   default.clock.min-quantum = 480
-  default.clock.max-quantum = 1920
+  default.clock.max-quantum = 8192
 }
 PWAUDIO
 

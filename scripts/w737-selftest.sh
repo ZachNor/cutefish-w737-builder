@@ -413,12 +413,19 @@ if [[ "${WAYDROID_UP}" -eq 1 ]]; then
     warn "Android show_ime_with_hard_keyboard=${IME_HARD_KB} (run w737-waydroid-a16.sh --optimize)"
   fi
   EXT_HID_FOUND=0
+  JOYSTICK_FOUND=0
+  JOYSTICK_EV=""
   for ev_sys in /sys/class/input/event*; do
     [[ -e "${ev_sys}" ]] || continue
     ev_real="$(readlink -f "${ev_sys}/device" 2>/dev/null || true)"
-    if [[ "${ev_real}" == */usb* || "${ev_real}" == */bluetooth* ]]; then
-      EXT_HID_FOUND=1
-      break
+    ev_bus="$(cat "${ev_sys}/device/id/bustype" 2>/dev/null || true)"
+    if [[ "${ev_bus}" == "0005" || "${ev_real}" == */usb* || "${ev_real}" == */bluetooth* ]]; then
+      if udevadm info -q property -p "${ev_sys}" 2>/dev/null | grep -q 'ID_INPUT_JOYSTICK=1'; then
+        JOYSTICK_FOUND=1
+        JOYSTICK_EV="/dev/input/${ev_sys##*/}"
+      else
+        EXT_HID_FOUND=1
+      fi
     fi
   done
   if [[ "${EXT_HID_FOUND}" -eq 1 ]]; then
@@ -428,6 +435,13 @@ if [[ "${WAYDROID_UP}" -eq 1 ]]; then
       pass "External USB/BT HID bridged via Wayland pipes (${WL_PIPES%% })"
     else
       warn "External USB/BT HID connected on host, but Wayland pipes/EventHub missing (pipes='${WL_PIPES:-none}'; run w737-waydroid-a16.sh --optimize --restart)"
+    fi
+  fi
+  if [[ "${JOYSTICK_FOUND}" -eq 1 ]]; then
+    if waydroid shell -- test -c "${JOYSTICK_EV}" 2>/dev/null && waydroid shell -- dumpsys input 2>/dev/null | grep -qE "Path:.*${JOYSTICK_EV}|gamepad|Joystick|Gamepad|Controller|Xbox|Wireless"; then
+      pass "External USB/BT Gamepad bridged into Waydroid EventHub (${JOYSTICK_EV})"
+    else
+      warn "Host Gamepad ${JOYSTICK_EV} present, but not bridged into Waydroid yet (run w737-bluetooth-fix.sh)"
     fi
   fi
 fi
@@ -554,6 +568,11 @@ if systemctl is-active --quiet bluetooth.service; then
   pass "Host BlueZ bluetooth.service active (Waydroid shows virtual bridge MAC; manage real BT in W737 Control)"
 else
   warn "Host bluetooth.service inactive"
+fi
+if [[ -f /etc/wireplumber/wireplumber.conf.d/51-w737-bluetooth.conf ]] && [[ -d /sys/module/uhid ]]; then
+  pass "Bluetooth A2DP-only profile lock + uhid kernel module active"
+else
+  warn "Bluetooth A2DP-only rule or uhid module missing (run w737-bluetooth-fix.sh)"
 fi
 if [[ "${WAYDROID_UP}" -eq 1 ]]; then
   if waydroid shell -- ping -c 1 -W 3 1.1.1.1 >/dev/null 2>&1; then

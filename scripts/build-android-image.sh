@@ -168,7 +168,7 @@ apt-get install -y --no-install-recommends \
   cage wlr-randr mesa-vulkan-drivers mesa-va-drivers libgl1-mesa-dri libegl-mesa0 libgbm1 mesa-utils \
   lxc iptables nftables dnsmasq-base \
   network-manager wpasupplicant bluez ntfs-3g exfatprogs systemd-timesyncd \
-  pipewire-audio pipewire-pulse alsa-ucm-conf alsa-utils wireplumber systemd-zram-generator \
+  pipewire-audio pipewire-pulse libspa-0.2-bluetooth alsa-ucm-conf alsa-utils wireplumber systemd-zram-generator \
   sudo locales usbutils pciutils i2c-tools brightnessctl curl ca-certificates nano htop openssh-server
 
 apt-get clean
@@ -226,6 +226,7 @@ ACTION=="add|bind", SUBSYSTEM=="platform", KERNEL=="1d84000.ufshc", TEST=="clkga
 UFS_UDEV
 
 echo "uinput" > /etc/modules-load.d/uinput.conf
+echo "uhid" > /etc/modules-load.d/w737-uhid.conf
 cat << 'UINRULE' > /etc/udev/rules.d/99-w737-uinput.rules
 KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660"
 UINRULE

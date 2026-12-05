@@ -526,10 +526,10 @@ WPNOPOP
   cat << 'PWAUDIO' > /etc/pipewire/pipewire.conf.d/51-w737-audio.conf.tmp
 context.properties = {
   default.clock.rate = 48000
-  default.clock.allowed-rates = [ 48000 ]
+  default.clock.allowed-rates = [ 44100 48000 ]
   default.clock.quantum = 960
   default.clock.min-quantum = 480
-  default.clock.max-quantum = 1920
+  default.clock.max-quantum = 8192
 }
 PWAUDIO
   if ! cmp -s /etc/pipewire/pipewire.conf.d/51-w737-audio.conf.tmp /etc/pipewire/pipewire.conf.d/51-w737-audio.conf; then
@@ -1264,12 +1264,15 @@ apply_live_a16_container_tuning() {
   ' 2>/dev/null || true
 
   local -a ext_ev_paths=()
-  local ev_sys dev_real
+  local ev_sys dev_real bt_bus
   for ev_sys in /sys/class/input/event*; do
     [[ -e "${ev_sys}" ]] || continue
     dev_real="$(readlink -f "${ev_sys}/device" 2>/dev/null || true)"
-    if [[ "${dev_real}" == */usb* || "${dev_real}" == */bluetooth* ]]; then
-      ext_ev_paths+=("${ev_sys}")
+    bt_bus="$(cat "${ev_sys}/device/id/bustype" 2>/dev/null || true)"
+    if [[ "${bt_bus}" == "0005" || "${dev_real}" == */usb* || "${dev_real}" == */bluetooth* ]]; then
+      if ! udevadm info -q property -p "${ev_sys}" 2>/dev/null | grep -q 'ID_INPUT_JOYSTICK=1'; then
+        ext_ev_paths+=("${ev_sys}")
+      fi
     fi
   done
   if (( ${#ext_ev_paths[@]} > 0 )) && waydroid shell -- sh -c '[ ! -p /dev/input/wl_keyboard_events ] && [ ! -p /dev/input/wl_pointer_events ]' 2>/dev/null; then
