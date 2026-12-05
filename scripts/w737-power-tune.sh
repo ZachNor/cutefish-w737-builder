@@ -37,37 +37,40 @@ if [[ "${MODE}" == "--uninstall" ]]; then
   exit 0
 fi
 
-echo "=== [1/5] Tuning ZRAM (zstd up to 4GiB) & VM memory pressure ==="
+echo "=== [1/5] Tuning ZRAM (fast lz4 up to 4GiB) & balanced VM memory pressure ==="
 mkdir -p /etc/systemd /etc/sysctl.d
 cat << 'ZRAMCONF' > /etc/systemd/zram-generator.conf
 [zram0]
 zram-size = min(ram, 4096)
-compression-algorithm = zstd
+compression-algorithm = lz4
 swap-priority = 100
 ZRAMCONF
 chmod 0644 /etc/systemd/zram-generator.conf
 
+# Remove stale 99-zram-4gb.conf (sorts after 99-w737-vm.conf) so it cannot override swappiness on reboot
+rm -f /etc/sysctl.d/99-zram-4gb.conf
+
 cat << 'VMCONF' > /etc/sysctl.d/99-w737-vm.conf
-vm.swappiness = 130
-vm.vfs_cache_pressure = 80
+vm.swappiness = 60
+vm.vfs_cache_pressure = 100
 vm.page-cluster = 0
 vm.dirty_background_ratio = 5
 vm.dirty_ratio = 15
 VMCONF
 chmod 0644 /etc/sysctl.d/99-w737-vm.conf
-sysctl -p /etc/sysctl.d/99-w737-vm.conf >/dev/null 2>&1 || true
+sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-w737-vm.conf >/dev/null 2>&1 || true
 
 # Apply ZRAM algorithm/size live only when swap usage fits comfortably in MemAvailable
 if [[ -b /dev/zram0 ]]; then
   CUR_ALGO="$(zramctl --noheadings -o ALGORITHM /dev/zram0 2>/dev/null | xargs || true)"
-  if [[ "${CUR_ALGO}" != "zstd" ]]; then
+  if [[ "${CUR_ALGO}" != "lz4" ]]; then
     MEM_AVAIL_KB="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
     SWAP_USED_KB="$(awk '/\/dev\/zram0/ {print $4}' /proc/swaps 2>/dev/null || echo 0)"
     if [[ "${MEM_AVAIL_KB}" -gt $((SWAP_USED_KB + 262144)) ]]; then
-      echo "Refreshing live zram0 to zstd (MemAvailable=${MEM_AVAIL_KB}kB > SwapUsed=${SWAP_USED_KB}kB + 256MB)..."
+      echo "Refreshing live zram0 to lz4 (MemAvailable=${MEM_AVAIL_KB}kB > SwapUsed=${SWAP_USED_KB}kB + 256MB)..."
       systemctl restart systemd-zram-setup@zram0.service 2>/dev/null || true
     else
-      echo "Updated /etc/systemd/zram-generator.conf to zstd (live swap busy; activates on next reboot)."
+      echo "Updated /etc/systemd/zram-generator.conf to lz4 (live swap busy; activates on next reboot)."
     fi
   fi
 fi

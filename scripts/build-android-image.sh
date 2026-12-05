@@ -232,13 +232,13 @@ UINRULE
 cat << 'ZRAM' > /etc/systemd/zram-generator.conf
 [zram0]
 zram-size = min(ram, 4096)
-compression-algorithm = zstd
+compression-algorithm = lz4
 swap-priority = 100
 ZRAM
 
 cat << 'SYSCTL' > /etc/sysctl.d/99-zram-4gb.conf
-vm.swappiness = 130
-vm.vfs_cache_pressure = 80
+vm.swappiness = 60
+vm.vfs_cache_pressure = 100
 vm.page-cluster = 0
 vm.dirty_background_ratio = 5
 vm.dirty_ratio = 15

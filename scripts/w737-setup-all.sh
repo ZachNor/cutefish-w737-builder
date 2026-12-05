@@ -84,7 +84,7 @@ if [[ "${MODE}" == "full" ]]; then
   run_step "w737-camera-bridge.sh" "Camera Daemon + Contrast Auto-Focus + Pixel Camera PWA"
   run_step "w737-free-orientation.sh" "Android 13 Free-Orientation Backport (FB / Messenger / TikTok)"
   run_step "w737-widevine-l3.sh" "Widevine L3 DRM (Android 13 ARM64 AIDL)"
-  run_step "w737-power-tune.sh" "ZRAM zstd + Power Optimization + Adaptive Auto-Brightness"
+  run_step "w737-power-tune.sh" "ZRAM lz4 + Power Optimization + Adaptive Auto-Brightness"
   run_step "w737-security-harden.sh" "5-Layer Host Security Hardening (Firewall + SSH + Control Token)"
   run_step "w737-control-upgrade.sh" "W737 Control Dashboard Upgrade (AF / Auto-Brightness / Orientation Manager / Telemetry)"
   if [[ "${INCLUDE_SPEN}" == "true" ]]; then
@@ -94,7 +94,7 @@ if [[ "${MODE}" == "full" ]]; then
     run_step "w737-boot-polish.sh" "2160x1440 HiDPI GRUB & Galaxy Tab Boot Logo"
   fi
 else
-  run_step "w737-power-tune.sh" "ZRAM zstd + Power Optimization + Adaptive Auto-Brightness"
+  run_step "w737-power-tune.sh" "ZRAM lz4 + Power Optimization + Adaptive Auto-Brightness"
   run_step "w737-camera-bridge.sh" "Camera Daemon + Contrast Auto-Focus + Pixel Camera PWA"
   run_step "w737-free-orientation.sh" "Android 13 Free-Orientation Backport (FB / Messenger / TikTok)"
   run_step "w737-widevine-l3.sh" "Widevine L3 DRM (Android 13 ARM64 AIDL)"
