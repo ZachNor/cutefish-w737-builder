@@ -179,6 +179,14 @@ if [[ "${WAYDROID_UP}" -eq 1 ]]; then
     warn "Container BrightnessSyncService not running (install W737Control.apk via w737-security-harden.sh)"
   fi
 fi
+REG_5B="$(awk -F: '$1=="5b" {gsub(/[[:space:]]/, "", $2); print $2; exit}' /sys/kernel/debug/regmap/3-002c/registers 2>/dev/null || true)"
+if [[ "${REG_5B}" == "00" ]]; then
+  pass "SN65DSI86 eDP output format: 24-bpp (8-bpc True Color, reg 0x5b=00)"
+elif [[ "${REG_5B}" == "01" ]]; then
+  warn "SN65DSI86 eDP output format: 18-bpp (6-bpc banding, reg 0x5b=01; run w737-display-24bpp.sh)"
+else
+  log "SN65DSI86 reg 0x5b: ${REG_5B:-unreadable}"
+fi
 
 section "5. AUDIO & HARDWARE BUTTONS"
 TABLET_UID="$(id -u tablet 2>/dev/null || echo 1000)"
