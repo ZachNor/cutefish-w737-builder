@@ -205,6 +205,7 @@ sed -i "s/^# *en_US.UTF-8/en_US.UTF-8/" /etc/locale.gen
 locale-gen
 echo "LANG=en_US.UTF-8" > /etc/default/locale
 ln -sf /usr/share/zoneinfo/Asia/Ho_Chi_Minh /etc/localtime
+printf '0.0 0 0.0\n0\nLOCAL\n' > /etc/adjtime
 
 if ! id -u tablet >/dev/null 2>&1; then
   useradd -m -s /bin/bash -G sudo,video,audio,render,input,plugdev,netdev tablet

@@ -12,8 +12,9 @@ if [[ "${MODE}" == "--status" ]]; then
   echo "=== ZRAM ==="
   zramctl 2>/dev/null || cat /proc/swaps 2>/dev/null || true
   cat /etc/systemd/zram-generator.conf 2>/dev/null || true
-  echo "=== Sysctl VM ==="
+  echo "=== Sysctl VM & RTC ==="
   sysctl vm.swappiness vm.vfs_cache_pressure vm.page-cluster 2>/dev/null || true
+  echo "RTC local mode: $(timedatectl show -p LocalRTC --value 2>/dev/null || tail -n 1 /etc/adjtime 2>/dev/null || echo unknown)"
   echo "=== Services ==="
   systemctl is-active w737-autobrightness.service iio-sensor-proxy.service 2>/dev/null || true
   if [[ -x /usr/local/sbin/w737-autobrightness-ctl ]]; then
@@ -99,6 +100,9 @@ ForwardToSyslog=no
 JRNCONF
 chmod 0644 /etc/systemd/journald.conf.d/99-w737-compact.conf
 systemctl restart systemd-journald 2>/dev/null || true
+
+# Keep hardware RTC in LOCAL time so dual-booting Windows 11 <-> Android never jumps +/-7h
+timedatectl set-local-rtc 1 --adjust-system-clock 2>/dev/null || printf '0.0 0 0.0\n0\nLOCAL\n' > /etc/adjtime
 
 echo "=== [4/5] Installing Adaptive Auto-Brightness daemon & CLI ==="
 mkdir -p /usr/local/sbin /var/lib
