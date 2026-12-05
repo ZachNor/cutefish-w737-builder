@@ -148,8 +148,14 @@ V4L2_FIELD_NONE = 1
 V4L2_COLORSPACE_JPEG = 7
 V4L2_CAP_TIMEPERFRAME = 0x1000
 
-OPEN_RE = re.compile(r"\bCamera\s+(120|121)\s*:\s*Opened\b|Opening camera\s+(120|121)\b", re.I)
-CLOSE_RE = re.compile(r"\bClosed Camera\s+(120|121)\b|\bdisconnect\b.*\bcamera\s+(120|121)\b", re.I)
+OPEN_RE = re.compile(
+    r"\bCamera\s+(120|121)\s*:\s*Opened\b|Opening camera\s+(120|121)\b|connect call\b.*?\bcamera ID\s+(120|121)\b",
+    re.I,
+)
+CLOSE_RE = re.compile(
+    r"\bClosed Camera\s+(120|121)\b|\bdisconnect\b.*\bcamera\s+(120|121)\b|\bCamera\s+(120|121)\s*:\s*Shutting down\b",
+    re.I,
+)
 
 
 def waydroid_running() -> bool:
@@ -712,8 +718,8 @@ class CameraDaemon:
                         timeout=6,
                         check=False,
                     )
-                    has_120 = bool(re.search(r"(?:Camera|Device)\s+120\b|/dev/video20", r.stdout))
-                    has_121 = bool(re.search(r"(?:Camera|Device)\s+121\b|/dev/video21", r.stdout))
+                    has_120 = bool(re.search(r"(?:Camera|Device)\s+120\b|/dev/video20|external/120\b", r.stdout))
+                    has_121 = bool(re.search(r"(?:Camera|Device)\s+121\b|/dev/video21|external/121\b", r.stdout))
                     if newly_bound or not (has_120 and has_121):
                         self.write_dark_all()
                         restart_android_camera_hal()
@@ -724,7 +730,7 @@ class CameraDaemon:
             log_proc: subprocess.Popen[str] | None = None
             try:
                 log_proc = subprocess.Popen(
-                    ["waydroid", "shell", "--", "logcat", "-v", "brief", "-T", "1", "Camera2ClientBase:I", "CameraService:I", "*:S"],
+                    ["waydroid", "shell", "--", "logcat", "-v", "brief", "-T", "1", "Camera2ClientBase:D", "CameraService:I", "*:S"],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     text=True,
@@ -736,13 +742,13 @@ class CameraDaemon:
                         break
                     m_open = OPEN_RE.search(line)
                     if m_open:
-                        cam_id = m_open.group(1) or m_open.group(2)
+                        cam_id = next((g for g in m_open.groups() if g), None)
                         if cam_id in CAM_ID_MAP:
                             self._on_android_open(CAM_ID_MAP[cam_id])
                         continue
                     m_close = CLOSE_RE.search(line)
                     if m_close:
-                        cam_id = m_close.group(1) or m_close.group(2)
+                        cam_id = next((g for g in m_close.groups() if g), None)
                         if cam_id in CAM_ID_MAP:
                             self._on_android_close(CAM_ID_MAP[cam_id])
             except Exception:
