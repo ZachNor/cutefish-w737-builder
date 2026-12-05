@@ -172,38 +172,43 @@ def waydroid_running() -> bool:
         return False
 
 
-def ensure_waydroid_video_nodes() -> bool:
-    """Ensure /dev/video20 and /dev/video21 exist in Waydroid container; return True if newly bound."""
-    if not waydroid_running():
+def waydroid_boot_completed() -> bool:
+    try:
+        r = subprocess.run(
+            ["waydroid", "shell", "--", "getprop", "sys.boot_completed"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        return r.returncode == 0 and r.stdout.strip() == "1"
+    except Exception:
         return False
-    newly_bound = False
+
+
+def ensure_waydroid_video_nodes() -> bool:
+    """Ensure host permissions and LXC config_nodes entries for /dev/video20 and /dev/video21."""
     for dev in DEV_MAP.values():
-        if not Path(dev).exists():
-            continue
+        if Path(dev).exists():
+            try:
+                os.chmod(dev, 0o666)
+            except OSError:
+                pass
+    nodes_path = Path("/var/lib/waydroid/lxc/waydroid/config_nodes")
+    if nodes_path.is_file():
         try:
-            r = subprocess.run(
-                ["lxc-attach", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "--clear-env", "--", "/system/bin/test", "-e", dev],
-                capture_output=True,
-                timeout=3,
-                check=False,
-            )
-            if r.returncode != 0:
-                subprocess.run(
-                    ["lxc-device", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "add", dev],
-                    capture_output=True,
-                    timeout=5,
-                    check=False,
-                )
-                newly_bound = True
-            subprocess.run(
-                ["lxc-attach", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "--clear-env", "--", "/system/bin/chmod", "0666", dev],
-                capture_output=True,
-                timeout=3,
-                check=False,
-            )
-        except Exception:
+            txt = nodes_path.read_text(encoding="utf-8")
+            added = False
+            for dev in DEV_MAP.values():
+                rel = dev.lstrip("/")
+                if not re.search(rf"(?m)^lxc\.mount\.entry\s*=\s*{re.escape(dev)}\s", txt):
+                    txt = txt.rstrip("\n") + f"\nlxc.mount.entry = {dev} {rel} none bind,create=file,optional 0 0\n"
+                    added = True
+            if added:
+                nodes_path.write_text(txt, encoding="utf-8", newline="\n")
+        except OSError:
             pass
-    return newly_bound
+    return False
 
 
 def restart_android_camera_hal() -> None:
@@ -698,12 +703,13 @@ class CameraDaemon:
     def logcat_loop(self) -> None:
         hal_checked_for_boot = False
         while not self.shutdown_evt.is_set():
-            if not waydroid_running():
-                hal_checked_for_boot = False
-                with self.lock:
-                    if self.android_mode is not None:
-                        self.android_mode = None
-                        self.reconcile_evt.set()
+            if not waydroid_running() or not waydroid_boot_completed():
+                if not waydroid_running():
+                    hal_checked_for_boot = False
+                    with self.lock:
+                        if self.android_mode is not None:
+                            self.android_mode = None
+                            self.reconcile_evt.set()
                 self.shutdown_evt.wait(2.0)
                 continue
 
