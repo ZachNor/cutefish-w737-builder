@@ -820,8 +820,51 @@ UPGSPENHID
   fi
 }
 
+KIOSK_UPDATED=0
+
 upgrade_waydroid_kiosk_launcher() {
-  cat << 'WDLAUNCH' > /usr/local/bin/w737-waydroid-launch
+  KIOSK_UPDATED=0
+  cat << 'KIOSK' > /usr/local/bin/w737-android-kiosk.tmp
+#!/usr/bin/env bash
+set -u
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export XDG_CURRENT_DESKTOP="cage"
+export WLR_LIBINPUT_NO_DEVICES=1
+
+for _ in $(seq 1 60); do
+  if [[ -f /run/w737-fw-just-synced ]]; then
+    sleep 2
+    continue
+  fi
+  if [[ -f /var/lib/w737-fw.done && -f /var/lib/waydroid/waydroid.cfg ]]; then
+    break
+  fi
+  sleep 1
+done
+
+sudo /usr/local/sbin/w737-waydroid-init || true
+systemctl --user start pipewire.socket pipewire-pulse.socket wireplumber.service >/dev/null 2>&1 || true
+
+while true; do
+  if [[ -f /run/w737-fw-just-synced ]]; then
+    sleep 5
+    continue
+  fi
+  sudo systemctl start waydroid-container.service >/dev/null 2>&1 || true
+  cage -s -- /usr/local/bin/w737-waydroid-launch >"${XDG_RUNTIME_DIR:-/tmp}/w737-cage.log" 2>&1 || true
+  sleep 3
+done
+KIOSK
+  chmod 0755 /usr/local/bin/w737-android-kiosk.tmp
+  if [[ ! -f /usr/local/bin/w737-android-kiosk ]] || ! cmp -s /usr/local/bin/w737-android-kiosk.tmp /usr/local/bin/w737-android-kiosk; then
+    mv -f /usr/local/bin/w737-android-kiosk.tmp /usr/local/bin/w737-android-kiosk
+    KIOSK_UPDATED=1
+  else
+    rm -f /usr/local/bin/w737-android-kiosk.tmp
+  fi
+
+  cat << 'WDLAUNCH' > /usr/local/bin/w737-waydroid-launch.tmp
 #!/usr/bin/env bash
 set -u
 
@@ -870,17 +913,27 @@ if kill -0 "${SESS_PID}" 2>/dev/null; then
   wait "${SESS_PID}" || true
 fi
 WDLAUNCH
-  chmod 0755 /usr/local/bin/w737-waydroid-launch
+  chmod 0755 /usr/local/bin/w737-waydroid-launch.tmp
+  if [[ ! -f /usr/local/bin/w737-waydroid-launch ]] || ! cmp -s /usr/local/bin/w737-waydroid-launch.tmp /usr/local/bin/w737-waydroid-launch; then
+    mv -f /usr/local/bin/w737-waydroid-launch.tmp /usr/local/bin/w737-waydroid-launch
+    KIOSK_UPDATED=1
+  else
+    rm -f /usr/local/bin/w737-waydroid-launch.tmp
+  fi
 
   if [[ -f /home/tablet/.bash_profile ]]; then
     if grep -q 'w737-android-kiosk >/dev/null 2>&1' /home/tablet/.bash_profile; then
       sed -i 's|w737-android-kiosk >/dev/null 2>&1|w737-android-kiosk >"${XDG_RUNTIME_DIR:-/tmp}/w737-kiosk.log" 2>\&1|g' /home/tablet/.bash_profile
+      KIOSK_UPDATED=1
+    elif grep -qE 'exec /usr/local/bin/w737-android-kiosk[[:space:]]*$' /home/tablet/.bash_profile; then
+      sed -i 's|exec /usr/local/bin/w737-android-kiosk[[:space:]]*$|exec /usr/local/bin/w737-android-kiosk >"${XDG_RUNTIME_DIR:-/tmp}/w737-kiosk.log" 2>\&1|g' /home/tablet/.bash_profile
+      KIOSK_UPDATED=1
     fi
     chown tablet:tablet /home/tablet/.bash_profile 2>/dev/null || true
   fi
 
   rm -f /tmp/waydroid-session.log /tmp/tools.log
-  echo "Upgraded /usr/local/bin/w737-waydroid-launch (waits on SESS_PID; eliminates splash black-screen loop)"
+  echo "Upgraded /usr/local/bin/w737-android-kiosk (WLR_LIBINPUT_NO_DEVICES=1) & w737-waydroid-launch (waits on SESS_PID)"
 }
 
 apply_host_touch_and_rt_tuning() {
@@ -1111,14 +1164,21 @@ if [[ "${MODE}" == "optimize" ]]; then
     else
       echo "Recovering Waydroid Cage session & display..."
     fi
-    if ! pgrep -f "/usr/local/bin/w737-android-kiosk" >/dev/null 2>&1; then
+    if [[ "${KIOSK_UPDATED:-0}" == "1" ]] || ! pgrep -f "/usr/local/bin/w737-android-kiosk" >/dev/null 2>&1 || ! pgrep -x cage >/dev/null 2>&1; then
+      chvt 1 >/dev/null 2>&1 || true
       systemctl restart getty@tty1.service >/dev/null 2>&1 || true
-    elif pgrep -x cage >/dev/null 2>&1; then
+    else
       pkill -x cage 2>/dev/null || true
     fi
-    for _ in $(seq 1 45); do
+    for _i in $(seq 1 45); do
       sleep 2
-      if [[ "$(waydroid shell -- getprop sys.boot_completed 2>/dev/null | tr -d '\r\n')" == "1" ]]; then
+      if waydroid status 2>/dev/null | grep -qE "Container:[[:space:]]+RUNNING"; then
+        if [[ "$(waydroid shell -- getprop sys.boot_completed 2>/dev/null | tr -d '\r\n')" == "1" ]]; then
+          break
+        fi
+      elif (( _i == 6 )) && ! pgrep -x cage >/dev/null 2>&1; then
+        echo "WARNING: cage did not stay running after 12s; recent w737-cage.log:" >&2
+        tail -n 25 /run/user/1000/w737-cage.log /tmp/w737-cage.log 2>/dev/null >&2 || true
         break
       fi
     done

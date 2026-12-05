@@ -83,6 +83,10 @@ SPENUDEV
 udevadm control --reload-rules >/dev/null 2>&1 || true
 udevadm trigger --subsystem-match=input --action=change >/dev/null 2>&1 || true
 
+if [[ -f /usr/local/bin/w737-android-kiosk ]] && ! grep -q 'WLR_LIBINPUT_NO_DEVICES=1' /usr/local/bin/w737-android-kiosk; then
+  sed -i '/export XDG_CURRENT_DESKTOP="cage"/a export WLR_LIBINPUT_NO_DEVICES=1' /usr/local/bin/w737-android-kiosk
+fi
+
 sed -i '/lxc\.cgroup2\?\.devices\.allow = c 13:\* rwm/d' /var/lib/waydroid/lxc/waydroid/config_nodes /var/lib/waydroid/lxc/waydroid/config 2>/dev/null || true
 
 cat << 'SPEN' > /usr/local/sbin/w737-spen-bridge

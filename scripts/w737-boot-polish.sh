@@ -473,6 +473,40 @@ if __name__ == "__main__":
 WLSPLASH
 chmod +x /usr/local/bin/w737-boot-splash-ui
 
+cat << 'KIOSK' > /usr/local/bin/w737-android-kiosk
+#!/usr/bin/env bash
+set -u
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export XDG_CURRENT_DESKTOP="cage"
+export WLR_LIBINPUT_NO_DEVICES=1
+
+for _ in $(seq 1 60); do
+  if [[ -f /run/w737-fw-just-synced ]]; then
+    sleep 2
+    continue
+  fi
+  if [[ -f /var/lib/w737-fw.done && -f /var/lib/waydroid/waydroid.cfg ]]; then
+    break
+  fi
+  sleep 1
+done
+
+sudo /usr/local/sbin/w737-waydroid-init || true
+systemctl --user start pipewire.socket pipewire-pulse.socket wireplumber.service >/dev/null 2>&1 || true
+
+while true; do
+  if [[ -f /run/w737-fw-just-synced ]]; then
+    sleep 5
+    continue
+  fi
+  sudo systemctl start waydroid-container.service >/dev/null 2>&1 || true
+  cage -s -- /usr/local/bin/w737-waydroid-launch >"${XDG_RUNTIME_DIR:-/tmp}/w737-cage.log" 2>&1 || true
+  sleep 3
+done
+KIOSK
+chmod +x /usr/local/bin/w737-android-kiosk
+
 cat << 'WDLAUNCH' > /usr/local/bin/w737-waydroid-launch
 #!/usr/bin/env bash
 set -u

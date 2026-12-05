@@ -188,6 +188,13 @@ if [[ -f /usr/local/bin/w737-waydroid-launch ]]; then
     fail "Waydroid Cage launcher waits on UI_PID (causes boot-loop black screen; run w737-waydroid-a16.sh --optimize)"
   fi
 fi
+if [[ -f /usr/local/bin/w737-android-kiosk ]]; then
+  if grep -q 'WLR_LIBINPUT_NO_DEVICES=1' /usr/local/bin/w737-android-kiosk; then
+    pass "Waydroid Cage kiosk sets WLR_LIBINPUT_NO_DEVICES=1 (boots without external USB HID)"
+  else
+    fail "Waydroid Cage kiosk missing WLR_LIBINPUT_NO_DEVICES=1 (black screen when USB hub unplugged; run w737-waydroid-a16.sh --optimize)"
+  fi
+fi
 
 HOST_DMA="$(ls -1 /dev/dma_heap 2>/dev/null | tr '\n' ' ' || true)"
 HOST_DRI="$(ls -1 /dev/dri 2>/dev/null | tr '\n' ' ' || true)"

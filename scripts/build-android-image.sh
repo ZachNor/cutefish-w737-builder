@@ -1438,6 +1438,7 @@ set -u
 
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export XDG_CURRENT_DESKTOP="cage"
+export WLR_LIBINPUT_NO_DEVICES=1
 
 for _ in $(seq 1 60); do
   if [[ -f /run/w737-fw-just-synced ]]; then
@@ -1459,7 +1460,7 @@ while true; do
     continue
   fi
   sudo systemctl start waydroid-container.service >/dev/null 2>&1 || true
-  cage -s -- /usr/local/bin/w737-waydroid-launch || true
+  cage -s -- /usr/local/bin/w737-waydroid-launch >"${XDG_RUNTIME_DIR:-/tmp}/w737-cage.log" 2>&1 || true
   sleep 3
 done
 KIOSK
@@ -1477,7 +1478,7 @@ if [ -f "$HOME/.bashrc" ]; then
   . "$HOME/.bashrc"
 fi
 if [ "$(tty 2>/dev/null || true)" = "/dev/tty1" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
-  exec /usr/local/bin/w737-android-kiosk
+  exec /usr/local/bin/w737-android-kiosk >"${XDG_RUNTIME_DIR:-/tmp}/w737-kiosk.log" 2>&1
 fi
 PROFILE
 chown tablet:tablet /home/tablet/.bash_profile
