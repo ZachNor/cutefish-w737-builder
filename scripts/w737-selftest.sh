@@ -498,6 +498,11 @@ if [[ "${WAYDROID_UP}" -eq 1 ]]; then
   else
     warn "Android camera IDs differ from 120/121 (check dumpsys media.camera output above; w737-camera-autod trigger may not match!)"
   fi
+  if waydroid shell -- sh -c '[ -s /vendor/lib/libw737_camfix.so ] && [ -s /vendor/lib64/libminigbm_gralloc_w737_fix.so ] && grep -q "libw737_camfix.so" /vendor/etc/init/android.hardware.camera.provider@2.7-external-service.rc' 2>/dev/null; then
+    pass "Native camera RGBA_8888 HAL & minigbm shims active (libw737_camfix.so + libminigbm_gralloc_w737_fix.so)"
+  else
+    warn "Native camera RGBA_8888 HAL overlays missing (Aperture viewfinder may crash; run w737-native-camera-fix.sh --restart)"
+  fi
 
   log "--- Container camera/graphics HAL processes ---"
   (waydroid shell -- ps -A 2>/dev/null | grep -iE 'camera|allocator|composer' || true) | tee -a "${REPORT_FILE}"
