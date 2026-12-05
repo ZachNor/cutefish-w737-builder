@@ -15,8 +15,11 @@ for arg in "$@"; do
     --rollback|rollback)
       MODE="rollback"
       ;;
+    --udev-only|udev-only)
+      MODE="udev-only"
+      ;;
     -h|--help)
-      echo "Usage: sudo bash $0 [install | --status | --rollback]"
+      echo "Usage: sudo bash $0 [install | --udev-only | --status | --rollback]"
       exit 0
       ;;
     *)
@@ -36,6 +39,32 @@ GRUB_EFI_CFG="/boot/efi/EFI/BOOT/grub.cfg"
 GRUB_MAIN_CFG="/boot/grub/grub.cfg"
 TI_MOD_DST="/var/lib/gb2-hw/ti-sn65dsi86.ko"
 NODES_FILE="/var/lib/waydroid/lxc/waydroid/config_nodes"
+
+configure_dmabuf_udev_and_lxc() {
+  cat << 'DMABUFUDEV' > /etc/udev/rules.d/99-w737-dmabuf.rules
+SUBSYSTEM=="dma_heap", KERNEL=="system", MODE="0666"
+SUBSYSTEM=="dma_heap", KERNEL=="reserved", RUN+="/bin/rm -f /dev/dma_heap/reserved"
+DMABUFUDEV
+  chmod 0644 /etc/udev/rules.d/99-w737-dmabuf.rules
+  udevadm control --reload-rules 2>/dev/null || true
+  chmod 0666 /dev/dma_heap/system 2>/dev/null || true
+  rm -f /dev/dma_heap/reserved 2>/dev/null || true
+
+  if [[ -f "${NODES_FILE}" ]]; then
+    if ! grep -qE "^lxc\.mount\.entry\s*=\s*/dev/dma_heap\s" "${NODES_FILE}"; then
+      echo "lxc.mount.entry = /dev/dma_heap dev/dma_heap none bind,create=dir,optional 0 0" >> "${NODES_FILE}"
+      echo "Added /dev/dma_heap bind entry to ${NODES_FILE}"
+    else
+      echo "/dev/dma_heap bind entry already present in ${NODES_FILE}"
+    fi
+  fi
+}
+
+if [[ "${MODE}" == "udev-only" ]]; then
+  configure_dmabuf_udev_and_lxc
+  echo "Applied DMA-BUF udev rule cleanly (/dev/dma_heap/system=0666, reserved removed)."
+  exit 0
+fi
 
 if [[ "${MODE}" == "status" ]]; then
   echo "=== W737 DMA-BUF Kernel Status ==="
@@ -259,20 +288,7 @@ GRUBFALLBACK
 fi
 
 echo "=== [7/7] Configuring /dev/dma_heap permissions & Waydroid LXC bind ==="
-cat << 'DMABUFUDEV' > /etc/udev/rules.d/99-w737-dmabuf.rules
-SUBSYSTEM=="dma_heap", MODE="0666"
-DMABUFUDEV
-chmod 0644 /etc/udev/rules.d/99-w737-dmabuf.rules
-udevadm control --reload-rules 2>/dev/null || true
-
-if [[ -f "${NODES_FILE}" ]]; then
-  if ! grep -qE "^lxc\.mount\.entry\s*=\s*/dev/dma_heap\s" "${NODES_FILE}"; then
-    echo "lxc.mount.entry = /dev/dma_heap dev/dma_heap none bind,create=dir,optional 0 0" >> "${NODES_FILE}"
-    echo "Added /dev/dma_heap bind entry to ${NODES_FILE}"
-  else
-    echo "/dev/dma_heap bind entry already present in ${NODES_FILE}"
-  fi
-fi
+configure_dmabuf_udev_and_lxc
 
 sync
 echo ""
