@@ -10,6 +10,9 @@ for arg in "$@"; do
     install|--install)
       MODE="install"
       ;;
+    --fix-video|fix-video)
+      MODE="fix-video"
+      ;;
     --rollback|rollback)
       MODE="rollback"
       ;;
@@ -20,7 +23,7 @@ for arg in "$@"; do
       PURGE="true"
       ;;
     -h|--help)
-      echo "Usage: sudo bash $0 [install | --status | --rollback [--purge]]"
+      echo "Usage: sudo bash $0 [install | --fix-video | --status | --rollback [--purge]]"
       exit 0
       ;;
     *)
@@ -65,6 +68,53 @@ if [[ "${MODE}" == "status" ]]; then
       service list 2>/dev/null | grep -iE "media\.c2|drm" || true
       dumpsys media.player 2>/dev/null | grep -iE "c2\.v4l2|venus" | head -n 30 || true
     '
+    echo "--- minigbm HW-video stride alignment ---"
+    waydroid shell -- cat /vendor/lib64/libminigbm_gralloc_gbm_mesa.so 2>/dev/null | python3 - << 'CHKMINIGBM' || true
+import struct, sys
+d = sys.stdin.buffer.read()
+if len(d) < 64 or d[:4] != b"\x7fELF" or d[4] != 2:
+    print("minigbm HW-video stride alignment: unknown")
+    sys.exit(0)
+e_shoff = struct.unpack_from("<Q", d, 40)[0]
+e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", d, 58)
+secs = [struct.unpack_from("<IIQQQQI", d, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+shstr_off = secs[e_shstrndx][4]
+def getstr(b, idx):
+    return d[b + idx:d.index(b"\0", b + idx)].decode("latin1")
+by_name = {getstr(shstr_off, s[0]): s for s in secs}
+if ".dynsym" not in by_name or ".text" not in by_name:
+    print("minigbm HW-video stride alignment: unknown")
+    sys.exit(0)
+dynsym, text = by_name[".dynsym"], by_name[".text"]
+dynstr_off = secs[dynsym[6]][4]
+sa = ss = 0
+for o in range(dynsym[4], dynsym[4] + dynsym[5], 24):
+    st_name, _, _, _, st_value, st_size = struct.unpack_from("<IBBHQQ", d, o)
+    if getstr(dynstr_off, st_name) == "_Z19gbm_mesa_bo_create2P2bojjjmb":
+        sa, ss = st_value, st_size
+        break
+if not sa or not ss:
+    print("minigbm HW-video stride alignment: unknown")
+    sys.exit(0)
+fo = text[4] + (sa - text[3])
+m_imm = {0x1f: 32, 0x3f: 64, 0x7f: 128}
+m_and = {(27, 26): 32, (26, 25): 64, (25, 24): 128}
+found = []
+for off in range(fo, fo + ss - 12, 4):
+    i0 = struct.unpack_from("<I", d, off)[0]
+    i2 = struct.unpack_from("<I", d, off + 8)[0]
+    i3 = struct.unpack_from("<I", d, off + 12)[0]
+    if (i0 & 0xffc00000) == 0x11000000 and ((i0 >> 10) & 0xfff) in m_imm and i2 == 0x52802028 and (i3 & 0xffc00000) == 0x12000000:
+        a = m_imm[(i0 >> 10) & 0xfff]
+        if m_and.get(((i3 >> 16) & 0x3f, (i3 >> 10) & 0x3f)) == a:
+            found.append(a)
+if len(found) == 1 and found[0] >= 64:
+    print(f"minigbm HW-video stride alignment: {found[0]} bytes (OK)")
+elif len(found) == 1:
+    print(f"minigbm HW-video stride alignment: {found[0]} bytes (UNPATCHED - run --fix-video)")
+else:
+    print(f"minigbm HW-video stride alignment: unknown (matches={len(found)})")
+CHKMINIGBM
   else
     echo "Waydroid is not RUNNING; start Waydroid to inspect runtime properties."
   fi
@@ -77,6 +127,184 @@ stop_waydroid() {
   lxc-stop -P /var/lib/waydroid/lxc -n waydroid -k >/dev/null 2>&1 || true
   sleep 1
 }
+
+patch_minigbm_video_stride() {
+  local overlay_dir="/var/lib/waydroid/overlay/vendor/lib64"
+  local overlay_so="${overlay_dir}/libminigbm_gralloc_gbm_mesa.so"
+  local rw_shadow="/var/lib/waydroid/overlay_rw/vendor/lib64/libminigbm_gralloc_gbm_mesa.so"
+  local vendor_img="${IMAGES_A16_DIR}/vendor.img"
+  local tmp_orig mnt_dir src_so
+
+  tmp_orig="$(mktemp /tmp/w737-minigbm.XXXXXX.so)"
+  mnt_dir=""
+  cleanup_minigbm_tmp() {
+    if [[ -n "${mnt_dir:-}" ]]; then
+      umount "${mnt_dir}" >/dev/null 2>&1 || true
+      rmdir "${mnt_dir}" >/dev/null 2>&1 || true
+      mnt_dir=""
+    fi
+    rm -f "${tmp_orig:-}" "${overlay_so}.tmp"
+  }
+  trap cleanup_minigbm_tmp RETURN
+
+  if [[ -f "${vendor_img}" ]]; then
+    mnt_dir="$(mktemp -d /tmp/w737-vndmnt.XXXXXX)"
+    mount -o ro,loop "${vendor_img}" "${mnt_dir}"
+    src_so="${mnt_dir}/lib64/libminigbm_gralloc_gbm_mesa.so"
+    if [[ ! -s "${src_so}" ]]; then
+      echo "ERROR: ${src_so} missing inside ${vendor_img}" >&2
+      return 1
+    fi
+    cp -f "${src_so}" "${tmp_orig}"
+    umount "${mnt_dir}"
+    rmdir "${mnt_dir}"
+    mnt_dir=""
+  elif waydroid status 2>/dev/null | grep -qi "RUNNING"; then
+    waydroid shell -- cat /vendor/lib64/libminigbm_gralloc_gbm_mesa.so > "${tmp_orig}"
+  else
+    echo "ERROR: Neither ${vendor_img} nor running Waydroid container found to read libminigbm_gralloc_gbm_mesa.so" >&2
+    return 1
+  fi
+
+  if [[ ! -s "${tmp_orig}" ]]; then
+    echo "ERROR: Extracted libminigbm_gralloc_gbm_mesa.so is empty" >&2
+    return 1
+  fi
+
+  mkdir -p "${overlay_dir}"
+  rm -f "${rw_shadow}"
+
+  python3 - "${tmp_orig}" "${overlay_so}" << 'PATCHMINIGBM'
+import os
+import struct
+import sys
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+with open(src_path, "rb") as f:
+    d = bytearray(f.read())
+
+if len(d) < 64 or d[:4] != b"\x7fELF" or d[4] != 2:
+    raise SystemExit("ERROR: Expected ELF64 binary for libminigbm_gralloc_gbm_mesa.so")
+
+e_shoff = struct.unpack_from("<Q", d, 40)[0]
+e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", d, 58)
+secs = []
+for i in range(e_shnum):
+    off = e_shoff + i * e_shentsize
+    sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link = struct.unpack_from("<IIQQQQI", d, off)
+    secs.append((sh_name, sh_type, sh_addr, sh_offset, sh_size, sh_link))
+
+shstr_off = secs[e_shstrndx][3]
+def getstr(base, idx):
+    end = d.index(b"\x00", base + idx)
+    return d[base + idx:end].decode("latin1")
+
+by_name = {getstr(shstr_off, s[0]): s for s in secs}
+if ".dynsym" not in by_name or ".text" not in by_name:
+    raise SystemExit("ERROR: Missing .dynsym or .text in libminigbm_gralloc_gbm_mesa.so")
+
+dynsym = by_name[".dynsym"]
+dynstr_off = secs[dynsym[5]][3]
+text = by_name[".text"]
+
+sym_addr = sym_size = 0
+for o in range(dynsym[3], dynsym[3] + dynsym[4], 24):
+    st_name, st_info, st_other, st_shndx, st_value, st_size = struct.unpack_from("<IBBHQQ", d, o)
+    if getstr(dynstr_off, st_name) == "_Z19gbm_mesa_bo_create2P2bojjjmb":
+        sym_addr, sym_size = st_value, st_size
+        break
+
+if not sym_addr or not sym_size:
+    raise SystemExit("ERROR: Symbol _Z19gbm_mesa_bo_create2P2bojjjmb not found")
+
+file_off = text[3] + (sym_addr - text[2])
+imm12_to_align = {0x1f: 32, 0x3f: 64, 0x7f: 128}
+and_pair_to_align = {(27, 26): 32, (26, 25): 64, (25, 24): 128}
+
+matches = []
+for off in range(file_off, file_off + sym_size - 12, 4):
+    insn0 = struct.unpack_from("<I", d, off)[0]
+    if (insn0 & 0xffc00000) != 0x11000000:
+        continue
+    imm12 = (insn0 >> 10) & 0xfff
+    if imm12 not in imm12_to_align:
+        continue
+    rd0 = insn0 & 31
+    rn0 = (insn0 >> 5) & 31
+
+    insn2 = struct.unpack_from("<I", d, off + 8)[0]
+    if insn2 != 0x52802028:  # mov w8, #0x101 (force_linear=true; use_scanout=true in video branch)
+        continue
+
+    insn3 = struct.unpack_from("<I", d, off + 12)[0]
+    if (insn3 & 0xffc00000) != 0x12000000:
+        continue
+    rd3 = insn3 & 31
+    rn3 = (insn3 >> 5) & 31
+    immr = (insn3 >> 16) & 0x3f
+    imms = (insn3 >> 10) & 0x3f
+    if rd3 != rn0 or rn3 != rd0:
+        continue
+    a0 = imm12_to_align[imm12]
+    a3 = and_pair_to_align.get((immr, imms))
+    if a3 != a0:
+        continue
+    matches.append((off, rd0, rn0, a0, insn0, insn3))
+
+if len(matches) != 1:
+    raise SystemExit(f"ERROR: Expected 1 HW-video align site in gbm_mesa_bo_create2, found {len(matches)}")
+
+off, rd0, rn0, cur_align, old_i0, old_i3 = matches[0]
+new_i0 = 0x11000000 | (0x7f << 10) | (rn0 << 5) | rd0
+new_i3 = 0x12000000 | (25 << 16) | (24 << 10) | (rd0 << 5) | rn0
+
+if cur_align == 128 and old_i0 == new_i0 and old_i3 == new_i3:
+    if not os.path.isfile(dst_path):
+        tmp_out = dst_path + ".tmp"
+        with open(tmp_out, "wb") as f:
+            f.write(d)
+        os.chmod(tmp_out, 0o644)
+        os.chown(tmp_out, 0, 0)
+        os.replace(tmp_out, dst_path)
+    print(f"libminigbm_gralloc_gbm_mesa.so already patched (align=128) at 0x{off:x}: 0x{new_i0:08x} / 0x{new_i3:08x}")
+else:
+    struct.pack_into("<I", d, off, new_i0)
+    struct.pack_into("<I", d, off + 12, new_i3)
+    tmp_out = dst_path + ".tmp"
+    with open(tmp_out, "wb") as f:
+        f.write(d)
+    os.chmod(tmp_out, 0o644)
+    os.chown(tmp_out, 0, 0)
+    os.replace(tmp_out, dst_path)
+    print(f"Patched HW-video width align {cur_align}->128 at 0x{off:x}: 0x{old_i0:08x}->0x{new_i0:08x}, 0x{old_i3:08x}->0x{new_i3:08x}")
+PATCHMINIGBM
+}
+
+if [[ "${MODE}" == "fix-video" ]]; then
+  echo "=== [1/2] Ensuring mount_overlays = True in ${CFG_FILE} ==="
+  if [[ -f "${CFG_FILE}" ]]; then
+    python3 - "${CFG_FILE}" << 'FIXCFG'
+from pathlib import Path
+import re
+import sys
+
+cfg_p = Path(sys.argv[1])
+cfg_txt = cfg_p.read_text(encoding="utf-8")
+if re.search(r"(?m)^\s*mount_overlays\s*=", cfg_txt):
+    cfg_txt = re.sub(r"(?m)^\s*mount_overlays\s*=.*$", "mount_overlays = True", cfg_txt, count=1)
+elif "[waydroid]" in cfg_txt:
+    cfg_txt = cfg_txt.replace("[waydroid]", "[waydroid]\nmount_overlays = True", 1)
+cfg_p.write_text(cfg_txt, encoding="utf-8", newline="\n")
+FIXCFG
+  fi
+
+  echo "=== [2/2] Patching minigbm_gbm_mesa HW-video stride alignment (32 -> 128) ==="
+  patch_minigbm_video_stride
+  echo ""
+  echo "Overlay ready at /var/lib/waydroid/overlay/vendor/lib64/libminigbm_gralloc_gbm_mesa.so."
+  echo "Restart Waydroid container (or reboot) for the overlay to take effect."
+  exit 0
+fi
 
 if [[ "${MODE}" == "rollback" ]]; then
   echo "=== [1/4] Checking Android 13 backup ==="
@@ -233,7 +461,8 @@ for k, v in desired.items():
 prop_p.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
 A16CFG
 
-echo "=== [6/6] Binding Qualcomm Venus (/dev/video12, /dev/video13) & camera nodes into LXC ==="
+echo "=== [6/6] Binding Qualcomm Venus & patching minigbm HW-video stride alignment ==="
+patch_minigbm_video_stride
 cat << 'VENUSUDEV' > /etc/udev/rules.d/99-w737-venus.rules
 KERNEL=="video12|video13", MODE="0666"
 VENUSUDEV

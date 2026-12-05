@@ -119,6 +119,13 @@ fi
 HOST_DMA="$(ls -1 /dev/dma_heap 2>/dev/null | tr '\n' ' ' || true)"
 HOST_DRI="$(ls -1 /dev/dri 2>/dev/null | tr '\n' ' ' || true)"
 log "Host /dev/dma_heap: ${HOST_DMA:-NONE} | Host /dev/dri: ${HOST_DRI:-NONE}"
+if [[ -e /dev/dma_heap/system ]]; then
+  if [[ ! -e /dev/dma_heap/reserved ]]; then
+    pass "Host /dev/dma_heap/system active and CMA reserved node hidden (libcamera-safe)"
+  else
+    warn "Host /dev/dma_heap/reserved present — may break libcamera; run w737-kernel-dmabuf.sh --udev-only"
+  fi
+fi
 if [[ "${WAYDROID_UP}" -eq 1 ]]; then
   CONT_DMA="$(waydroid shell -- ls -la /dev/dma_heap 2>/dev/null || echo 'MISSING')"
   CONT_DRI="$(waydroid shell -- ls -la /dev/dri 2>/dev/null || echo 'MISSING')"
@@ -152,6 +159,58 @@ if [[ "${WAYDROID_UP}" -eq 1 ]]; then
     pass "Qualcomm Venus c2.v4l2 hardware decoders registered"
   else
     warn "c2.v4l2 hardware decoders not fully registered"
+  fi
+  GRALLOC_IMPL="$(waydroid shell -- getprop ro.hardware.gralloc 2>/dev/null | tr -d '\r' || true)"
+  if [[ "${GRALLOC_IMPL}" == "minigbm_gbm_mesa" ]]; then
+    ALIGN_DETECTED="$(waydroid shell -- cat /vendor/lib64/libminigbm_gralloc_gbm_mesa.so 2>/dev/null | python3 - << 'SELFTEST_ALIGN' 2>/dev/null || echo 'unknown'
+import struct, sys
+d = sys.stdin.buffer.read()
+if len(d) < 64 or d[:4] != b"\x7fELF" or d[4] != 2:
+    print("unknown")
+    sys.exit(0)
+e_shoff = struct.unpack_from("<Q", d, 40)[0]
+e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", d, 58)
+secs = [struct.unpack_from("<IIQQQQI", d, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+shstr_off = secs[e_shstrndx][4]
+def getstr(b, idx):
+    return d[b + idx:d.index(b"\0", b + idx)].decode("latin1")
+by_name = {getstr(shstr_off, s[0]): s for s in secs}
+if ".dynsym" not in by_name or ".text" not in by_name:
+    print("unknown")
+    sys.exit(0)
+dynsym, text = by_name[".dynsym"], by_name[".text"]
+dynstr_off = secs[dynsym[6]][4]
+sa = ss = 0
+for o in range(dynsym[4], dynsym[4] + dynsym[5], 24):
+    st_name, _, _, _, st_value, st_size = struct.unpack_from("<IBBHQQ", d, o)
+    if getstr(dynstr_off, st_name) == "_Z19gbm_mesa_bo_create2P2bojjjmb":
+        sa, ss = st_value, st_size
+        break
+if not sa or not ss:
+    print("unknown")
+    sys.exit(0)
+fo = text[4] + (sa - text[3])
+m_imm = {0x1f: 32, 0x3f: 64, 0x7f: 128}
+m_and = {(27, 26): 32, (26, 25): 64, (25, 24): 128}
+found = []
+for off in range(fo, fo + ss - 12, 4):
+    i0 = struct.unpack_from("<I", d, off)[0]
+    i2 = struct.unpack_from("<I", d, off + 8)[0]
+    i3 = struct.unpack_from("<I", d, off + 12)[0]
+    if (i0 & 0xffc00000) == 0x11000000 and ((i0 >> 10) & 0xfff) in m_imm and i2 == 0x52802028 and (i3 & 0xffc00000) == 0x12000000:
+        a = m_imm[(i0 >> 10) & 0xfff]
+        if m_and.get(((i3 >> 16) & 0x3f, (i3 >> 10) & 0x3f)) == a:
+            found.append(a)
+print(found[0] if len(found) == 1 else "unknown")
+SELFTEST_ALIGN
+)"
+    if [[ "${ALIGN_DETECTED}" =~ ^[0-9]+$ && "${ALIGN_DETECTED}" -ge 64 ]]; then
+      pass "minigbm_gbm_mesa HW-video stride alignment=${ALIGN_DETECTED}B (Adreno 630 & Venus safe)"
+    elif [[ "${ALIGN_DETECTED}" == "32" ]]; then
+      warn "minigbm_gbm_mesa HW-video stride alignment=32B (YouTube 480p/2:1 crashes SurfaceFlinger; run w737-waydroid-a16.sh --fix-video)"
+    else
+      log "minigbm_gbm_mesa HW-video stride alignment: ${ALIGN_DETECTED:-unknown}"
+    fi
   fi
 fi
 
