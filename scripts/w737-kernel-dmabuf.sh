@@ -114,14 +114,27 @@ curl -fL --retry 3 "${RELEASE_BASE}/w737-linux-headers-dmabuf_arm64.deb" -o "${S
 
 IMG_PKG="$(dpkg-deb -f "${STAGING}/w737-linux-image-dmabuf_arm64.deb" Package)"
 HDR_PKG="$(dpkg-deb -f "${STAGING}/w737-linux-headers-dmabuf_arm64.deb" Package)"
-NEW_KVER="$(dpkg-deb -c "${STAGING}/w737-linux-image-dmabuf_arm64.deb" | awk '/boot\/vmlinuz-/{sub(/.*boot\/vmlinuz-/, ""); print; exit}')"
-if [[ -z "${NEW_KVER}" || ! "${NEW_KVER}" == *w737-dmabuf* ]]; then
-  echo "ERROR: Unexpected kernel release in downloaded package: '${NEW_KVER}'" >&2
+NEW_KVER="${IMG_PKG#linux-image-}"
+if [[ -z "${NEW_KVER}" || "${NEW_KVER}" == "${IMG_PKG}" || "${NEW_KVER}" != *w737-dmabuf* ]]; then
+  echo "ERROR: Unexpected kernel package/release: '${IMG_PKG}'" >&2
   exit 1
 fi
 echo "Verified package ${IMG_PKG} (kernel release: ${NEW_KVER})"
 
-echo "=== [3/7] Installing headers & kernel image (.deb) ==="
+echo "=== [3/7] Backing up stock boot files & installing headers/kernel (.deb) ==="
+if [[ ! -f "${EFI_BOOT_DIR}/vmlinuz.stock" ]]; then
+  cp -a "${EFI_BOOT_DIR}/vmlinuz" "${EFI_BOOT_DIR}/vmlinuz.stock"
+fi
+if [[ ! -f "${EFI_BOOT_DIR}/initrd.img.stock" ]]; then
+  cp -a "${EFI_BOOT_DIR}/initrd.img" "${EFI_BOOT_DIR}/initrd.img.stock"
+fi
+if [[ -f "${GRUB_EFI_CFG}" && ! -f "${GRUB_EFI_CFG}.stock" ]]; then
+  cp -a "${GRUB_EFI_CFG}" "${GRUB_EFI_CFG}.stock"
+fi
+if [[ -f "${TI_MOD_DST}" && ! -f "${TI_MOD_DST}.stock" ]]; then
+  cp -a "${TI_MOD_DST}" "${TI_MOD_DST}.stock"
+fi
+
 dpkg -i "${STAGING}/w737-linux-headers-dmabuf_arm64.deb" "${STAGING}/w737-linux-image-dmabuf_arm64.deb"
 
 echo "=== [4/7] Building & verifying all 5 W737 DKMS modules for ${NEW_KVER} ==="
@@ -136,8 +149,15 @@ done
 if [[ "${#MISSING_MODS[@]}" -gt 0 ]]; then
   echo "ERROR: Mandatory W737 DKMS modules failed for ${NEW_KVER}: ${MISSING_MODS[*]}" >&2
   dkms status || true
-  echo "Purging ${IMG_PKG} and ${HDR_PKG} cleanly so /boot/efi/w737-boot stays untouched..." >&2
+  echo "Purging ${IMG_PKG} and ${HDR_PKG} & restoring stock EFI boot files..." >&2
   dpkg --purge "${IMG_PKG}" "${HDR_PKG}" >/dev/null 2>&1 || true
+  if [[ -s "${EFI_BOOT_DIR}/vmlinuz.stock" ]]; then
+    cp -f "${EFI_BOOT_DIR}/vmlinuz.stock" "${EFI_BOOT_DIR}/vmlinuz"
+  fi
+  if [[ -s "${EFI_BOOT_DIR}/initrd.img.stock" ]]; then
+    cp -f "${EFI_BOOT_DIR}/initrd.img.stock" "${EFI_BOOT_DIR}/initrd.img"
+  fi
+  sync
   exit 1
 fi
 echo "All 5 W737 DKMS modules built cleanly for ${NEW_KVER}"
@@ -146,19 +166,7 @@ if ! find "/lib/modules/${NEW_KVER}" -name "v4l2loopback.ko*" 2>/dev/null | grep
   echo "WARNING: v4l2loopback module was not found for ${NEW_KVER}; camera bridge may need 'apt install --reinstall v4l2loopback-dkms'." >&2
 fi
 
-echo "=== [5/7] Backing up stock boot files & updating initramfs ==="
-if [[ ! -f "${EFI_BOOT_DIR}/vmlinuz.stock" ]]; then
-  cp -a "${EFI_BOOT_DIR}/vmlinuz" "${EFI_BOOT_DIR}/vmlinuz.stock"
-fi
-if [[ ! -f "${EFI_BOOT_DIR}/initrd.img.stock" ]]; then
-  cp -a "${EFI_BOOT_DIR}/initrd.img" "${EFI_BOOT_DIR}/initrd.img.stock"
-fi
-if [[ -f "${GRUB_EFI_CFG}" && ! -f "${GRUB_EFI_CFG}.stock" ]]; then
-  cp -a "${GRUB_EFI_CFG}" "${GRUB_EFI_CFG}.stock"
-fi
-if [[ -f "${TI_MOD_DST}" && ! -f "${TI_MOD_DST}.stock" ]]; then
-  cp -a "${TI_MOD_DST}" "${TI_MOD_DST}.stock"
-fi
+echo "=== [5/7] Refreshing ${TI_MOD_DST} & updating initramfs ==="
 
 TI_NEW_MOD="$(find "/lib/modules/${NEW_KVER}/updates/dkms" -name "ti-sn65dsi86.ko*" | head -n 1)"
 mkdir -p "$(dirname "${TI_MOD_DST}")"
@@ -194,8 +202,11 @@ if ! grep -qiE 'ti[-_]sn65dsi86' <<< "${INITRD_LIST}" || ! grep -qiE 'ufs[-_]qco
   exit 1
 fi
 
-echo "=== [6/7] Installing kernel into ${EFI_BOOT_DIR} & adding GRUB Fallback Entry #4 ==="
+echo "=== [6/7] Installing kernel into ${EFI_BOOT_DIR}, patching PE header & adding GRUB Fallback Entry #4 ==="
 cp -f "/boot/vmlinuz-${NEW_KVER}" "${EFI_BOOT_DIR}/vmlinuz"
+if [[ -x /usr/local/sbin/w737-patch-vmlinuz-pe ]]; then
+  /usr/local/sbin/w737-patch-vmlinuz-pe "${EFI_BOOT_DIR}/vmlinuz"
+fi
 cp -f "/boot/initrd.img-${NEW_KVER}" "${EFI_BOOT_DIR}/initrd.img"
 
 if [[ -f "${GRUB_EFI_CFG}" ]]; then
