@@ -181,6 +181,14 @@ else
   fail "Waydroid container is NOT running"
 fi
 
+if [[ -f /usr/local/bin/w737-waydroid-launch ]]; then
+  if grep -q 'wait "\${SESS_PID}"' /usr/local/bin/w737-waydroid-launch && ! grep -q 'wait "\${UI_PID}"' /usr/local/bin/w737-waydroid-launch; then
+    pass "Waydroid Cage launcher waits on SESS_PID (no splash black-screen loop)"
+  else
+    fail "Waydroid Cage launcher waits on UI_PID (causes boot-loop black screen; run w737-waydroid-a16.sh --optimize)"
+  fi
+fi
+
 HOST_DMA="$(ls -1 /dev/dma_heap 2>/dev/null | tr '\n' ' ' || true)"
 HOST_DRI="$(ls -1 /dev/dri 2>/dev/null | tr '\n' ' ' || true)"
 log "Host /dev/dma_heap: ${HOST_DMA:-NONE} | Host /dev/dri: ${HOST_DRI:-NONE}"

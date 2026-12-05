@@ -287,7 +287,7 @@ if [ -f "$HOME/.bashrc" ]; then
   . "$HOME/.bashrc"
 fi
 if [ "$(tty 2>/dev/null || true)" = "/dev/tty1" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
-  exec /usr/local/bin/w737-android-kiosk >/dev/null 2>&1
+  exec /usr/local/bin/w737-android-kiosk >"${XDG_RUNTIME_DIR:-/tmp}/w737-kiosk.log" 2>&1
 fi
 PROFILE
 chown tablet:tablet /home/tablet/.bash_profile
@@ -475,9 +475,13 @@ chmod +x /usr/local/bin/w737-boot-splash-ui
 
 cat << 'WDLAUNCH' > /usr/local/bin/w737-waydroid-launch
 #!/usr/bin/env bash
-set -euo pipefail
+set -u
 
-waydroid session stop >/dev/null 2>&1 || true
+RT_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+SESS_LOG="${RT_DIR}/waydroid-session.log"
+TOOLS_LOG="${RT_DIR}/waydroid-tools.log"
+
+waydroid -l "${TOOLS_LOG}" session stop >/dev/null 2>&1 || true
 
 SPLASH_PID=""
 if [[ -x /usr/local/bin/w737-boot-splash-ui ]]; then
@@ -487,27 +491,36 @@ fi
 cleanup_splash() {
   if [[ -n "${SPLASH_PID}" ]]; then
     kill "${SPLASH_PID}" >/dev/null 2>&1 || true
+    SPLASH_PID=""
   fi
 }
 trap cleanup_splash EXIT
 
-waydroid session start >/tmp/waydroid-session.log 2>&1 &
+PYTHONUNBUFFERED=1 waydroid -l "${TOOLS_LOG}" session start >"${SESS_LOG}" 2>&1 &
+SESS_PID=$!
 
-for _ in $(seq 1 45); do
-  if waydroid status 2>/dev/null | grep -q "RUNNING"; then
+for _ in $(seq 1 90); do
+  if ! kill -0 "${SESS_PID}" 2>/dev/null; then
+    break
+  fi
+  if [[ "$(waydroid -l "${TOOLS_LOG}" prop get sys.boot_completed 2>/dev/null | tr -d '\r\n')" == "1" ]]; then
     break
   fi
   sleep 1
 done
 
-waydroid show-full-ui &
-UI_PID=$!
-
-sleep 1.0
-cleanup_splash
-SPLASH_PID=""
-
-wait "${UI_PID}"
+if kill -0 "${SESS_PID}" 2>/dev/null; then
+  waydroid -l "${TOOLS_LOG}" show-full-ui >/dev/null 2>&1 || true
+  for _ in $(seq 1 16); do
+    if [[ "$(waydroid -l "${TOOLS_LOG}" prop get waydroid.open_windows 2>/dev/null | tr -d '\r\n')" =~ ^[1-9] ]]; then
+      break
+    fi
+    sleep 0.5
+  done
+  sleep 0.5
+  cleanup_splash
+  wait "${SESS_PID}" || true
+fi
 WDLAUNCH
 chmod +x /usr/local/bin/w737-waydroid-launch
 

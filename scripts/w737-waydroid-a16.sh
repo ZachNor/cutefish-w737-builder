@@ -820,6 +820,69 @@ UPGSPENHID
   fi
 }
 
+upgrade_waydroid_kiosk_launcher() {
+  cat << 'WDLAUNCH' > /usr/local/bin/w737-waydroid-launch
+#!/usr/bin/env bash
+set -u
+
+RT_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+SESS_LOG="${RT_DIR}/waydroid-session.log"
+TOOLS_LOG="${RT_DIR}/waydroid-tools.log"
+
+waydroid -l "${TOOLS_LOG}" session stop >/dev/null 2>&1 || true
+
+SPLASH_PID=""
+if [[ -x /usr/local/bin/w737-boot-splash-ui ]]; then
+  /usr/local/bin/w737-boot-splash-ui >/dev/null 2>&1 &
+  SPLASH_PID=$!
+fi
+cleanup_splash() {
+  if [[ -n "${SPLASH_PID}" ]]; then
+    kill "${SPLASH_PID}" >/dev/null 2>&1 || true
+    SPLASH_PID=""
+  fi
+}
+trap cleanup_splash EXIT
+
+PYTHONUNBUFFERED=1 waydroid -l "${TOOLS_LOG}" session start >"${SESS_LOG}" 2>&1 &
+SESS_PID=$!
+
+for _ in $(seq 1 90); do
+  if ! kill -0 "${SESS_PID}" 2>/dev/null; then
+    break
+  fi
+  if [[ "$(waydroid -l "${TOOLS_LOG}" prop get sys.boot_completed 2>/dev/null | tr -d '\r\n')" == "1" ]]; then
+    break
+  fi
+  sleep 1
+done
+
+if kill -0 "${SESS_PID}" 2>/dev/null; then
+  waydroid -l "${TOOLS_LOG}" show-full-ui >/dev/null 2>&1 || true
+  for _ in $(seq 1 16); do
+    if [[ "$(waydroid -l "${TOOLS_LOG}" prop get waydroid.open_windows 2>/dev/null | tr -d '\r\n')" =~ ^[1-9] ]]; then
+      break
+    fi
+    sleep 0.5
+  done
+  sleep 0.5
+  cleanup_splash
+  wait "${SESS_PID}" || true
+fi
+WDLAUNCH
+  chmod 0755 /usr/local/bin/w737-waydroid-launch
+
+  if [[ -f /home/tablet/.bash_profile ]]; then
+    if grep -q 'w737-android-kiosk >/dev/null 2>&1' /home/tablet/.bash_profile; then
+      sed -i 's|w737-android-kiosk >/dev/null 2>&1|w737-android-kiosk >"${XDG_RUNTIME_DIR:-/tmp}/w737-kiosk.log" 2>\&1|g' /home/tablet/.bash_profile
+    fi
+    chown tablet:tablet /home/tablet/.bash_profile 2>/dev/null || true
+  fi
+
+  rm -f /tmp/waydroid-session.log /tmp/tools.log
+  echo "Upgraded /usr/local/bin/w737-waydroid-launch (waits on SESS_PID; eliminates splash black-screen loop)"
+}
+
 apply_host_touch_and_rt_tuning() {
   cat << 'TOUCHUDEV' > /etc/udev/rules.d/99-w737-touch-latency.rules
 ACTION=="add|bind", SUBSYSTEM=="i2c", KERNEL=="11-0020|15-0009", ATTR{power/control}="on"
@@ -1028,9 +1091,10 @@ if [[ "${MODE}" == "optimize" ]]; then
   echo "=== [2/5] Ensuring gb2-venus default decoder FPS=60 ==="
   patch_venus_default_60fps
 
-  echo "=== [3/5] Applying host audio anti-pop, camera VCM soft-landing, USB HID, I2C touch & RT tuning ==="
+  echo "=== [3/5] Applying host audio anti-pop, camera VCM soft-landing, kiosk launcher, USB HID & RT tuning ==="
   apply_host_audio_no_pop_tuning
   upgrade_camera_vcm_soft_landing
+  upgrade_waydroid_kiosk_launcher
   upgrade_spen_bridge_usb_hid_support
   apply_host_touch_and_rt_tuning
 
@@ -1038,11 +1102,21 @@ if [[ "${MODE}" == "optimize" ]]; then
   upgrade_battery_sync_a16_compat
 
   echo "=== [5/5] Applying live Android 16 container tuning ==="
-  if [[ "${RESTART_WAYDROID}" == "true" ]]; then
-    echo "Restarting Waydroid container to activate all overlays cleanly..."
-    stop_waydroid
-    pkill -x cage 2>/dev/null || true
-    for _ in $(seq 1 35); do
+  systemctl start waydroid-container.service >/dev/null 2>&1 || true
+  if [[ "${RESTART_WAYDROID}" == "true" ]] || ! waydroid status 2>/dev/null | grep -qE "Session:[[:space:]]+RUNNING" || ! pgrep -x cage >/dev/null 2>&1; then
+    if [[ "${RESTART_WAYDROID}" == "true" ]]; then
+      echo "Restarting Waydroid container to activate all overlays cleanly..."
+      stop_waydroid
+      pkill -x cage 2>/dev/null || true
+    else
+      echo "Recovering Waydroid Cage session & display..."
+    fi
+    if ! pgrep -f "/usr/local/bin/w737-android-kiosk" >/dev/null 2>&1; then
+      systemctl restart getty@tty1.service >/dev/null 2>&1 || true
+    elif pgrep -x cage >/dev/null 2>&1; then
+      pkill -x cage 2>/dev/null || true
+    fi
+    for _ in $(seq 1 45); do
       sleep 2
       if [[ "$(waydroid shell -- getprop sys.boot_completed 2>/dev/null | tr -d '\r\n')" == "1" ]]; then
         break
@@ -1238,6 +1312,7 @@ install_a16_media_and_idc_overlays
 patch_venus_default_60fps
 apply_host_audio_no_pop_tuning
 upgrade_camera_vcm_soft_landing
+upgrade_waydroid_kiosk_launcher
 upgrade_spen_bridge_usb_hid_support
 apply_host_touch_and_rt_tuning
 upgrade_battery_sync_a16_compat
