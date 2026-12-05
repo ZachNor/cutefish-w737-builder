@@ -150,12 +150,12 @@ else
   echo "Existing Android 13 backup preserved at ${BACKUP_DIR}"
 fi
 
-STAGING="/tmp/w737_a16"
+STAGING="/var/tmp/w737_a16"
 cleanup() {
-  rm -rf "${STAGING}"
+  rm -rf "${STAGING}" /tmp/w737_a16
 }
 trap cleanup EXIT
-rm -rf "${STAGING}"
+rm -rf "${STAGING}" /tmp/w737_a16
 mkdir -p "${STAGING}/unpack"
 
 echo "=== [3/6] Downloading dragon-waydroid LineageOS 23.2 (Android 16 ARM64 + Venus v4l2_codec2) ==="
@@ -163,7 +163,7 @@ curl -fL --retry 3 "${A16_URL}" -o "${STAGING}/a16.zip"
 
 echo "=== [4/6] Extracting system.img & vendor.img into ${IMAGES_A16_DIR} ==="
 if command -v unzip >/dev/null 2>&1; then
-  unzip -q -o "${STAGING}/a16.zip" -d "${STAGING}/unpack"
+  unzip -q -o "${STAGING}/a16.zip" -d "${STAGING}/unpack" </dev/null
 else
   python3 -m zipfile -e "${STAGING}/a16.zip" "${STAGING}/unpack"
 fi
@@ -177,8 +177,10 @@ if [[ -z "${SYS_IMG}" || -z "${VND_IMG}" || ! -s "${SYS_IMG}" || ! -s "${VND_IMG
 fi
 
 mkdir -p "${IMAGES_A16_DIR}"
-install -D -m 0644 "${SYS_IMG}" "${IMAGES_A16_DIR}/system.img"
-install -D -m 0644 "${VND_IMG}" "${IMAGES_A16_DIR}/vendor.img"
+mv -f "${SYS_IMG}" "${IMAGES_A16_DIR}/system.img"
+chmod 0644 "${IMAGES_A16_DIR}/system.img"
+mv -f "${VND_IMG}" "${IMAGES_A16_DIR}/vendor.img"
+chmod 0644 "${IMAGES_A16_DIR}/vendor.img"
 rm -rf "${STAGING}/unpack"
 
 echo "=== [5/6] Initializing Waydroid with Android 16 images ==="
