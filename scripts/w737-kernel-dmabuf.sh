@@ -135,7 +135,22 @@ if [[ -f "${TI_MOD_DST}" && ! -f "${TI_MOD_DST}.stock" ]]; then
   cp -a "${TI_MOD_DST}" "${TI_MOD_DST}.stock"
 fi
 
-dpkg -i "${STAGING}/w737-linux-headers-dmabuf_arm64.deb" "${STAGING}/w737-linux-image-dmabuf_arm64.deb"
+dpkg -i "${STAGING}/w737-linux-headers-dmabuf_arm64.deb" "${STAGING}/w737-linux-image-dmabuf_arm64.deb" || true
+
+MAGIC="$(od -An -tx1 -N2 "/boot/vmlinuz-${NEW_KVER}" 2>/dev/null | tr -d ' \n')"
+if [[ "${MAGIC}" == "1f8b" ]]; then
+  echo "Decompressing gzip Image.gz (/boot/vmlinuz-${NEW_KVER}) -> raw ARM64 MZ/PE EFI stub..."
+  gzip -dc "/boot/vmlinuz-${NEW_KVER}" > "/boot/vmlinuz-${NEW_KVER}.raw"
+  RAW_MAGIC="$(od -An -tx1 -N2 "/boot/vmlinuz-${NEW_KVER}.raw" 2>/dev/null | tr -d ' \n')"
+  if [[ "${RAW_MAGIC}" != "4d5a" ]]; then
+    rm -f "/boot/vmlinuz-${NEW_KVER}.raw"
+    echo "ERROR: Decompressed /boot/vmlinuz-${NEW_KVER} is not an MZ/PE binary (magic=${RAW_MAGIC})" >&2
+    exit 1
+  fi
+  chmod 0644 "/boot/vmlinuz-${NEW_KVER}.raw"
+  mv -f "/boot/vmlinuz-${NEW_KVER}.raw" "/boot/vmlinuz-${NEW_KVER}"
+fi
+dpkg --configure -a
 
 echo "=== [4/7] Building & verifying all 5 W737 DKMS modules for ${NEW_KVER} ==="
 dkms autoinstall -k "${NEW_KVER}" || true
