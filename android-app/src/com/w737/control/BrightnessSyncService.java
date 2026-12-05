@@ -23,6 +23,8 @@ public class BrightnessSyncService extends Service {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private ContentObserver observer;
     private int lastSentPct = -1;
+    private boolean isForeground = false;
+    private Notification syncNotif;
 
     private final Runnable syncRunnable = () -> {
         int raw = Settings.System.getInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 128);
@@ -57,13 +59,13 @@ public class BrightnessSyncService extends Service {
             nm.createNotificationChannel(ch);
         }
 
-        Notification notif = new Notification.Builder(this, CHANNEL_ID)
+        syncNotif = new Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_w737)
             .setContentTitle("W737 Control")
             .setContentText("Đồng bộ độ sáng Super AMOLED")
             .setOngoing(true)
             .build();
-        startForeground(1, notif);
+        tryStartForeground();
 
         Uri uri = Settings.System.getUriFor(Settings.System.SCREEN_BRIGHTNESS);
         observer = new ContentObserver(mainHandler) {
@@ -76,8 +78,20 @@ public class BrightnessSyncService extends Service {
         getContentResolver().registerContentObserver(uri, false, observer);
     }
 
+    private void tryStartForeground() {
+        if (isForeground || syncNotif == null) {
+            return;
+        }
+        try {
+            startForeground(1, syncNotif);
+            isForeground = true;
+        } catch (Throwable ignored) {
+        }
+    }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        tryStartForeground();
         return START_STICKY;
     }
 

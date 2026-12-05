@@ -51,6 +51,10 @@ cat "${TOKEN_FILE}" | waydroid shell -- sh -c "
   chown -R ${APP_UG} /data/data/com.w737.control/files &&
   chmod 0700 /data/data/com.w737.control/files &&
   chmod 0600 /data/data/com.w737.control/files/host_token &&
+  dumpsys deviceidle whitelist +com.w737.control >/dev/null 2>&1 || true &&
+  cmd appops set com.w737.control START_FOREGROUND allow >/dev/null 2>&1 || true &&
+  cmd appops set com.w737.control RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true &&
+  cmd appops set com.w737.control RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true &&
   am start-foreground-service -n com.w737.control/.BrightnessSyncService >/dev/null 2>&1 || true
 "
 echo "Installed token-authenticated W737Control.apk and synced ${TOKEN_FILE}"

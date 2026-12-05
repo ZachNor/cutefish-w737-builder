@@ -3,6 +3,7 @@ set -euo pipefail
 
 MODE="install"
 PURGE="false"
+RESTART_WAYDROID="false"
 A16_URL="https://github.com/dragon-waydroid/dragon-waydroid-builds/releases/download/20260412/lineage-23.2-20260412-UNOFFICIAL-waydroid_arm64.zip"
 
 for arg in "$@"; do
@@ -10,8 +11,14 @@ for arg in "$@"; do
     install|--install)
       MODE="install"
       ;;
+    --optimize|optimize)
+      MODE="optimize"
+      ;;
     --fix-video|fix-video)
       MODE="fix-video"
+      ;;
+    --purge-a13-backup|purge-a13-backup)
+      MODE="purge-a13-backup"
       ;;
     --rollback|rollback)
       MODE="rollback"
@@ -22,8 +29,11 @@ for arg in "$@"; do
     --purge)
       PURGE="true"
       ;;
+    --restart)
+      RESTART_WAYDROID="true"
+      ;;
     -h|--help)
-      echo "Usage: sudo bash $0 [install | --fix-video | --status | --rollback [--purge]]"
+      echo "Usage: sudo bash $0 [install | --optimize [--restart] | --fix-video | --status | --purge-a13-backup | --rollback [--purge]]"
       exit 0
       ;;
     *)
@@ -284,8 +294,7 @@ else:
 PATCHMINIGBM
 }
 
-if [[ "${MODE}" == "fix-video" ]]; then
-  echo "=== [1/2] Ensuring mount_overlays = True in ${CFG_FILE} ==="
+ensure_mount_overlays_cfg() {
   if [[ -f "${CFG_FILE}" ]]; then
     python3 - "${CFG_FILE}" << 'FIXCFG'
 from pathlib import Path
@@ -301,12 +310,327 @@ elif "[waydroid]" in cfg_txt:
 cfg_p.write_text(cfg_txt, encoding="utf-8", newline="\n")
 FIXCFG
   fi
+}
 
-  echo "=== [2/2] Patching minigbm_gbm_mesa HW-video stride alignment (32 -> 128) ==="
+install_a16_media_and_idc_overlays() {
+  ensure_mount_overlays_cfg
+
+  local overlay_etc="/var/lib/waydroid/overlay/vendor/etc"
+  local out_xml="${overlay_etc}/media_codecs_v4l2_c2_video.xml"
+  local rw_xml="/var/lib/waydroid/overlay_rw/vendor/etc/media_codecs_v4l2_c2_video.xml"
+  local vendor_img="${IMAGES_A16_DIR}/vendor.img"
+  local tmp_xml mnt_dir src_xml
+
+  tmp_xml="$(mktemp /tmp/w737-c2xml.XXXXXX.xml)"
+  mnt_dir=""
+  cleanup_c2xml_tmp() {
+    if [[ -n "${mnt_dir:-}" ]]; then
+      umount "${mnt_dir}" >/dev/null 2>&1 || true
+      rmdir "${mnt_dir}" >/dev/null 2>&1 || true
+      mnt_dir=""
+    fi
+    rm -f "${tmp_xml:-}" "${out_xml}.tmp"
+  }
+  trap cleanup_c2xml_tmp RETURN
+
+  if [[ -f "${vendor_img}" ]]; then
+    mnt_dir="$(mktemp -d /tmp/w737-vndxml.XXXXXX)"
+    mount -o ro,loop "${vendor_img}" "${mnt_dir}"
+    src_xml="${mnt_dir}/etc/media_codecs_v4l2_c2_video.xml"
+    if [[ -s "${src_xml}" ]]; then
+      cp -f "${src_xml}" "${tmp_xml}"
+    fi
+    umount "${mnt_dir}"
+    rmdir "${mnt_dir}"
+    mnt_dir=""
+  elif waydroid status 2>/dev/null | grep -qi "RUNNING"; then
+    waydroid shell -- cat /vendor/etc/media_codecs_v4l2_c2_video.xml > "${tmp_xml}" 2>/dev/null || true
+  fi
+
+  if [[ -s "${tmp_xml}" ]]; then
+    mkdir -p "${overlay_etc}"
+    rm -f "${rw_xml}"
+    grep -v "adaptive-playback" "${tmp_xml}" > "${out_xml}.tmp"
+    chmod 0644 "${out_xml}.tmp"
+    chown root:root "${out_xml}.tmp"
+    mv -f "${out_xml}.tmp" "${out_xml}"
+    echo "Updated ${out_xml} (adaptive-playback removed to prevent 480p YouTube fallback)"
+  else
+    echo "WARNING: Could not read media_codecs_v4l2_c2_video.xml; skipping Codec2 XML overlay" >&2
+  fi
+
+  local overlay_idc="/var/lib/waydroid/overlay/vendor/usr/idc"
+  local rw_idc="/var/lib/waydroid/overlay_rw/vendor/usr/idc"
+  mkdir -p "${overlay_idc}"
+  for idc_name in W737_Touch_Proxy.idc W737_S_Pen_Stylus.idc; do
+    rm -f "${rw_idc}/${idc_name}"
+    cat << 'W737IDC' > "${overlay_idc}/${idc_name}"
+touch.deviceType = touchScreen
+touch.orientationAware = 1
+W737IDC
+    chmod 0644 "${overlay_idc}/${idc_name}"
+    chown root:root "${overlay_idc}/${idc_name}"
+  done
+  echo "Installed internal touchScreen .idc configs in ${overlay_idc}"
+}
+
+patch_venus_default_60fps() {
+  local vdec="/usr/src/gb2-venus-1.0/venus/vdec.c"
+  if [[ ! -f "${vdec}" ]]; then
+    echo "Skipping gb2-venus 60fps patch (${vdec} not found)"
+    return 0
+  fi
+  if [[ ! -f "${vdec}.orig-30fps" ]]; then
+    cp -a "${vdec}" "${vdec}.orig-30fps"
+  fi
+
+  local res
+  res="$(python3 - "${vdec}" << 'PATCHVENUS60'
+from pathlib import Path
+import re
+import sys
+
+p = Path(sys.argv[1])
+t = p.read_text(encoding="utf-8")
+if re.search(r"inst->fps\s*=\s*60;\r?\n[ \t]+inst->timeperframe\.numerator\s*=\s*1;\r?\n[ \t]+inst->timeperframe\.denominator\s*=\s*60;", t):
+    print("ALREADY_60")
+else:
+    t2, n = re.subn(
+        r"([ \t]+)inst->fps\s*=\s*30;(\r?\n)\1inst->timeperframe\.numerator\s*=\s*1;\2\1inst->timeperframe\.denominator\s*=\s*30;",
+        r"\1inst->fps = 60;\n\1inst->timeperframe.numerator = 1;\n\1inst->timeperframe.denominator = 60;",
+        t,
+        count=1,
+    )
+    if n != 1:
+        raise SystemExit(f"ERROR: Expected default 30fps block not found in {p}")
+    p.write_text(t2, encoding="utf-8", newline="\n")
+    print("PATCHED_60")
+PATCHVENUS60
+)"
+  if [[ "${res}" == "ALREADY_60" ]]; then
+    echo "gb2-venus vdec.c already set to 60fps default"
+    return 0
+  fi
+
+  local kver
+  kver="$(uname -r)"
+  echo "Rebuilding gb2-venus/1.0 DKMS for ${kver} (default decoder FPS 30 -> 60)..."
+  dkms remove -m gb2-venus -v 1.0 -k "${kver}" >/dev/null 2>&1 || true
+  dkms build -m gb2-venus -v 1.0 -k "${kver}"
+  dkms install -m gb2-venus -v 1.0 -k "${kver}" --force
+  if ! waydroid status 2>/dev/null | grep -qi "RUNNING"; then
+    modprobe -r venus_dec venus_enc venus_core 2>/dev/null || true
+    modprobe venus_core || true
+    modprobe venus_dec || true
+    modprobe venus_enc || true
+    chmod 0666 /dev/video12 /dev/video13 2>/dev/null || true
+  fi
+}
+
+apply_host_touch_and_rt_tuning() {
+  cat << 'TOUCHUDEV' > /etc/udev/rules.d/99-w737-touch-latency.rules
+ACTION=="add|bind", SUBSYSTEM=="i2c", KERNEL=="11-0020|15-0009", ATTR{power/control}="on"
+ACTION=="add|bind", SUBSYSTEM=="platform", DRIVER=="geni_se_qup", ATTR{power/control}="on"
+ACTION=="add|bind", SUBSYSTEM=="platform", DRIVER=="gi2c", ATTR{power/control}="on"
+TOUCHUDEV
+  chmod 0644 /etc/udev/rules.d/99-w737-touch-latency.rules
+  udevadm control --reload-rules 2>/dev/null || true
+
+  local dev cur _
+  for dev in /sys/bus/i2c/devices/11-0020 /sys/bus/i2c/devices/15-0009; do
+    [[ -e "${dev}" ]] || continue
+    cur="$(readlink -f "${dev}")"
+    for _ in 1 2 3 4; do
+      if [[ -w "${cur}/power/control" ]]; then
+        echo on > "${cur}/power/control" 2>/dev/null || true
+      fi
+      cur="$(dirname "${cur}")"
+    done
+  done
+
+  if [[ -f /etc/systemd/system/w737-spen-bridge.service ]]; then
+    mkdir -p /etc/systemd/system/w737-spen-bridge.service.d
+    cat << 'SPENDROPIN' > /etc/systemd/system/w737-spen-bridge.service.d/rt-priority.conf
+[Service]
+Nice=-15
+OOMScoreAdjust=-900
+MemorySwapMax=0
+SPENDROPIN
+    chmod 0644 /etc/systemd/system/w737-spen-bridge.service.d/rt-priority.conf
+    systemctl daemon-reload 2>/dev/null || true
+  fi
+
+  local spen_pid cage_pid
+  spen_pid="$(pgrep -f "/usr/local/sbin/w737-spen-bridge" | head -n 1 || true)"
+  if [[ -n "${spen_pid}" ]]; then
+    chrt -f -p 10 "${spen_pid}" >/dev/null 2>&1 || true
+    renice -n -15 -p "${spen_pid}" >/dev/null 2>&1 || true
+  fi
+  cage_pid="$(pgrep -x cage | head -n 1 || true)"
+  if [[ -n "${cage_pid}" ]]; then
+    renice -n -15 -p "${cage_pid}" >/dev/null 2>&1 || true
+  fi
+  echo "Applied host zero-latency I2C touch & RT scheduling tuning"
+}
+
+upgrade_battery_sync_a16_compat() {
+  local bs_bin="/usr/local/sbin/w737-battery-sync"
+  if [[ ! -f "${bs_bin}" ]]; then
+    echo "Skipping w737-battery-sync A16 compat upgrade (${bs_bin} not found)"
+    return 0
+  fi
+
+  python3 - "${bs_bin}" << 'UPGBATSYNC'
+from pathlib import Path
+import py_compile
+import re
+import sys
+
+p = Path(sys.argv[1])
+src = p.read_text(encoding="utf-8")
+
+new_state = 'COMPAT_STATE = Path("/var/lib/waydroid/.w737-compat-applied-v3")'
+src, n_state = re.subn(r'COMPAT_STATE\s*=\s*Path\("[^"]+"\)', new_state, src, count=1)
+assert n_state == 1, f"COMPAT_STATE not found in {p}"
+
+new_flags = '''COMPAT_FLAGS = (
+    "FORCE_RESIZE_APP",
+    "OVERRIDE_MIN_ASPECT_RATIO",
+    "OVERRIDE_ENABLE_COMPAT_IGNORE_REQUESTED_ORIENTATION",
+    "OVERRIDE_ENABLE_COMPAT_IGNORE_ORIENTATION_REQUEST_WHEN_LOOP_DETECTED",
+    "174042936",
+    "254631730",
+    "273509367",
+    "265464455",
+    "265451093",
+)'''
+src, n_flags = re.subn(r"COMPAT_FLAGS\s*=\s*\([^)]*\)", new_flags, src, count=1, flags=re.S)
+assert n_flags == 1, f"COMPAT_FLAGS not found in {p}"
+
+if "am compat reset --no-kill 255940284" not in src:
+    old_cmds = (
+        '        cmds = [\n'
+        '            f"am compat enable {flag} {pkg}"\n'
+        '            for pkg in chunk\n'
+        '            for flag in COMPAT_FLAGS\n'
+        '        ]'
+    )
+    new_cmds = (
+        '        cmds = [\n'
+        '            f"am compat enable --no-kill {flag} {pkg}"\n'
+        '            for pkg in chunk\n'
+        '            for flag in COMPAT_FLAGS\n'
+        '        ] + [\n'
+        '            f"am compat reset --no-kill 255940284 {pkg}"\n'
+        '            for pkg in chunk\n'
+        '        ]'
+    )
+    if old_cmds in src:
+        src = src.replace(old_cmds, new_cmds, 1)
+
+p.write_text(src, encoding="utf-8", newline="\n")
+py_compile.compile(str(p), doraise=True)
+print(f"Upgraded {p} with Android 16 tablet orientation compat flags")
+UPGBATSYNC
+  rm -f /var/lib/waydroid/.w737-compat-applied /var/lib/waydroid/.w737-compat-applied-v2
+  systemctl restart w737-battery-sync.service >/dev/null 2>&1 || true
+}
+
+apply_live_a16_container_tuning() {
+  if ! waydroid status 2>/dev/null | grep -qi "RUNNING"; then
+    return 0
+  fi
+
+  waydroid shell -- sh -c '
+    if pm path com.w737.control >/dev/null 2>&1; then
+      dumpsys deviceidle whitelist +com.w737.control >/dev/null 2>&1 || true
+      cmd appops set com.w737.control START_FOREGROUND allow >/dev/null 2>&1 || true
+      cmd appops set com.w737.control RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true
+      cmd appops set com.w737.control RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
+      am start-foreground-service -n com.w737.control/.BrightnessSyncService >/dev/null 2>&1 || true
+    fi
+    for k in window_animation_scale transition_animation_scale animator_duration_scale; do
+      settings put global "$k" 0.5 >/dev/null 2>&1 || true
+    done
+    settings put global force_resizable_activities 1 >/dev/null 2>&1 || true
+    settings put global enable_non_resizable_multi_window 1 >/dev/null 2>&1 || true
+    wm set-ignore-orientation-request true >/dev/null 2>&1 || true
+    device_config put activity_manager max_cached_processes 8 >/dev/null 2>&1 || true
+    settings put global activity_manager_constants max_cached_processes=8 >/dev/null 2>&1 || true
+  ' 2>/dev/null || true
+
+  if [[ -x /usr/local/sbin/w737-battery-sync ]]; then
+    /usr/local/sbin/w737-battery-sync --once-compat >/dev/null 2>&1 || true
+  fi
+  echo "Applied live Android 16 container tuning (0.5x anim, 8 cached apps, W737 Control whitelist, compat)"
+}
+
+if [[ "${MODE}" == "fix-video" ]]; then
+  echo "=== [1/3] Ensuring mount_overlays = True in ${CFG_FILE} ==="
+  ensure_mount_overlays_cfg
+
+  echo "=== [2/3] Patching minigbm_gbm_mesa HW-video stride alignment (32 -> 128) ==="
   patch_minigbm_video_stride
+
+  echo "=== [3/3] Removing adaptive-playback from c2.v4l2 XML & setting gb2-venus 60fps default ==="
+  install_a16_media_and_idc_overlays
+  patch_venus_default_60fps
   echo ""
-  echo "Overlay ready at /var/lib/waydroid/overlay/vendor/lib64/libminigbm_gralloc_gbm_mesa.so."
-  echo "Restart Waydroid container (or reboot) for the overlay to take effect."
+  echo "Video overlays & Venus 60fps tuning ready. Restart Waydroid (or reboot) to apply cleanly."
+  exit 0
+fi
+
+if [[ "${MODE}" == "optimize" ]]; then
+  echo "=== [1/5] Patching minigbm_gbm_mesa HW-video stride + Codec2 XML + .idc overlays ==="
+  patch_minigbm_video_stride
+  install_a16_media_and_idc_overlays
+
+  echo "=== [2/5] Ensuring gb2-venus default decoder FPS=60 ==="
+  patch_venus_default_60fps
+
+  echo "=== [3/5] Applying host I2C zero-latency touch & RT scheduling ==="
+  apply_host_touch_and_rt_tuning
+
+  echo "=== [4/5] Upgrading w737-battery-sync Android 16 orientation compat ==="
+  upgrade_battery_sync_a16_compat
+
+  echo "=== [5/5] Applying live Android 16 container tuning ==="
+  if [[ "${RESTART_WAYDROID}" == "true" ]]; then
+    echo "Restarting Waydroid container to activate all overlays cleanly..."
+    stop_waydroid
+    pkill -x cage 2>/dev/null || true
+    for _ in $(seq 1 35); do
+      sleep 2
+      if [[ "$(waydroid shell -- getprop sys.boot_completed 2>/dev/null | tr -d '\r\n')" == "1" ]]; then
+        break
+      fi
+    done
+    apply_host_touch_and_rt_tuning
+  fi
+  apply_live_a16_container_tuning
+  echo "Android 16 W737 optimization complete!"
+  exit 0
+fi
+
+if [[ "${MODE}" == "purge-a13-backup" ]]; then
+  echo "=== [1/2] Verifying active Android 16 images before deleting Android 13 backup ==="
+  if [[ ! -s "${IMAGES_A16_DIR}/system.img" || ! -s "${IMAGES_A16_DIR}/vendor.img" ]]; then
+    echo "ERROR: Active Android 16 images missing under ${IMAGES_A16_DIR}. Refusing to delete Android 13 backup!" >&2
+    exit 1
+  fi
+  echo "Root disk usage BEFORE cleanup:"
+  df -h /
+  for p in "${BACKUP_DIR}" "${DATA_A13_BAK}" "${IMAGES_A16_BAK}"; do
+    if [[ -e "${p}" ]]; then
+      echo "Found backup: $(du -sh "${p}" 2>/dev/null | awk '{print $1 "\t" $2}')"
+    fi
+  done
+
+  echo "=== [2/2] Removing old Android 13 backups ==="
+  rm -rf "${BACKUP_DIR}" "${DATA_A13_BAK}" "${IMAGES_A16_BAK}"
+  sync
+  echo "Root disk usage AFTER cleanup:"
+  df -h /
   exit 0
 fi
 
@@ -465,8 +789,12 @@ for k, v in desired.items():
 prop_p.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
 A16CFG
 
-echo "=== [6/6] Binding Qualcomm Venus & patching minigbm HW-video stride alignment ==="
+echo "=== [6/6] Binding Qualcomm Venus & applying A16 video/touch/compat optimizations ==="
 patch_minigbm_video_stride
+install_a16_media_and_idc_overlays
+patch_venus_default_60fps
+apply_host_touch_and_rt_tuning
+upgrade_battery_sync_a16_compat
 cat << 'VENUSUDEV' > /etc/udev/rules.d/99-w737-venus.rules
 KERNEL=="video12|video13", MODE="0666"
 VENUSUDEV

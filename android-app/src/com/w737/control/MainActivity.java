@@ -29,7 +29,15 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         HostApi.init(getApplicationContext());
-        startForegroundService(new Intent(this, BrightnessSyncService.class));
+        Intent syncSvc = new Intent(this, BrightnessSyncService.class);
+        try {
+            startForegroundService(syncSvc);
+        } catch (Throwable t) {
+            try {
+                startService(syncSvc);
+            } catch (Throwable ignored) {
+            }
+        }
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.parseColor("#121318"));

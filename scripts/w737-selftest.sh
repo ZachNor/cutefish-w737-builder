@@ -105,6 +105,22 @@ fi
 section "1. KERNEL, PSI, RTC DUAL-BOOT, ZRAM & POWER"
 KVER="$(uname -r)"
 log "Kernel: ${KVER}"
+VMLINUZ_MAGIC="$(dd if=/boot/efi/w737-boot/vmlinuz bs=2 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n' || true)"
+if [[ "${VMLINUZ_MAGIC}" == "4d5a" && -s /boot/efi/w737-boot/vmlinuz.stock ]]; then
+  pass "UEFI kernel valid PE/MZ (4d5a) with .stock fallback preserved"
+elif [[ "${VMLINUZ_MAGIC}" == "4d5a" ]]; then
+  pass "UEFI kernel valid PE/MZ (4d5a)"
+elif [[ -f /boot/efi/w737-boot/vmlinuz ]]; then
+  warn "UEFI kernel header unexpected (${VMLINUZ_MAGIC:-unknown})"
+fi
+if [[ -r /sys/devices/platform/soc@0/1d84000.ufshc/clkgate_enable ]]; then
+  UFS_CLK="$(cat /sys/devices/platform/soc@0/1d84000.ufshc/clkgate_enable 2>/dev/null || echo '?')"
+  if [[ "${UFS_CLK}" == "0" ]]; then
+    pass "UFS clkgate_enable=0 safety lock active"
+  else
+    warn "UFS clkgate_enable=${UFS_CLK} (expected 0 for stability)"
+  fi
+fi
 if [[ -r /proc/pressure/memory ]]; then
   pass "Kernel PSI active (/proc/pressure/memory present)"
 else
@@ -220,6 +236,19 @@ if [[ "${WAYDROID_UP}" -eq 1 ]]; then
       log "minigbm_gbm_mesa HW-video stride alignment: ${ALIGN_DETECTED:-unknown}"
     fi
   fi
+  ADAPT_CNT="$(waydroid shell -- grep -c 'adaptive-playback' /vendor/etc/media_codecs_v4l2_c2_video.xml 2>/dev/null | tr -d '\r[:space:]' || true)"
+  if [[ "${ADAPT_CNT}" == "0" ]]; then
+    pass "c2.v4l2 adaptive-playback disabled (prevents YouTube 480p action.sfr fallback)"
+  else
+    warn "c2.v4l2 adaptive-playback still present in XML (count=${ADAPT_CNT:-?}; run w737-waydroid-a16.sh --optimize --restart)"
+  fi
+fi
+if [[ -f /usr/src/gb2-venus-1.0/venus/vdec.c ]]; then
+  if grep -qE 'inst->fps\s*=\s*60;' /usr/src/gb2-venus-1.0/venus/vdec.c; then
+    pass "gb2-venus default decoder FPS=60 active (1440p60 OPP scaling)"
+  else
+    warn "gb2-venus default decoder FPS still 30 in vdec.c (run w737-waydroid-a16.sh --optimize)"
+  fi
 fi
 
 section "4. DISPLAY BACKLIGHT & AUTO-BRIGHTNESS"
@@ -290,6 +319,29 @@ if qrtr-lookup 2>/dev/null | awk '$1=="400"{found=1} END{exit !found}'; then
 else
   warn "Qualcomm SLPI QRTR 400 not found"
 fi
+TOUCH_PC="$(cat /sys/bus/i2c/devices/11-0020/power/control 2>/dev/null || echo '?')"
+SPEN_PC="$(cat /sys/bus/i2c/devices/15-0009/power/control 2>/dev/null || echo '?')"
+if [[ "${TOUCH_PC}" == "on" && "${SPEN_PC}" == "on" ]]; then
+  pass "Touch (11-0020) & S-Pen (15-0009) I2C runtime autosuspend disabled (zero wakeup lag)"
+else
+  warn "Touch/S-Pen I2C power/control=${TOUCH_PC}/${SPEN_PC} (expected on/on; run w737-waydroid-a16.sh --optimize)"
+fi
+SPEN_PID="$(pgrep -f '/usr/local/sbin/w737-spen-bridge' | head -n 1 || true)"
+if [[ -n "${SPEN_PID}" ]]; then
+  SPEN_SCHED="$(ps -o cls=,ni= -p "${SPEN_PID}" 2>/dev/null | xargs || true)"
+  SPEN_CLS="${SPEN_SCHED%% *}"
+  SPEN_NI="${SPEN_SCHED##* }"
+  if [[ "${SPEN_CLS}" == "FF" ]] || [[ "${SPEN_NI}" =~ ^-[0-9]+$ && "${SPEN_NI}" -le -10 ]]; then
+    pass "w737-spen-bridge high-priority scheduling active (${SPEN_SCHED})"
+  else
+    warn "w737-spen-bridge priority suboptimal (${SPEN_SCHED}; run w737-waydroid-a16.sh --optimize)"
+  fi
+fi
+if [[ -s /var/lib/waydroid/overlay/vendor/usr/idc/W737_Touch_Proxy.idc ]]; then
+  pass "Internal touchScreen .idc overlay staged (W737_Touch_Proxy.idc)"
+else
+  warn "W737_Touch_Proxy.idc overlay missing (run w737-waydroid-a16.sh --optimize --restart)"
+fi
 INPUT_SUMMARY="$(grep -E '^N: Name=' /proc/bus/input/devices 2>/dev/null | tr '\n' '; ' || true)"
 log "Input devices: ${INPUT_SUMMARY}"
 if [[ "${WAYDROID_UP}" -eq 1 ]]; then
@@ -298,12 +350,39 @@ if [[ "${WAYDROID_UP}" -eq 1 ]]; then
   WM_SIZE="$(waydroid shell -- wm size 2>/dev/null | tr -d '\r' | tr '\n' '; ' || echo '?')"
   WM_DENS="$(waydroid shell -- wm density 2>/dev/null | tr -d '\r' | tr '\n' '; ' || echo '?')"
   WM_IGN="$(waydroid shell -- wm get-ignore-orientation-request 2>/dev/null | tr -d '\r' || echo '?')"
+  ANIM_WIN="$(waydroid shell -- settings get global window_animation_scale 2>/dev/null | tr -d '\r' || echo '?')"
+  MAX_CACHED="$(waydroid shell -- settings get global activity_manager_constants 2>/dev/null | tr -d '\r' || echo '?')"
   log "Container display: accel_rot=${ACCEL_ROT} user_rot=${USER_ROT} | ${WM_SIZE}${WM_DENS}ignore_orient=${WM_IGN}"
+  if [[ "${WM_IGN}" == *true* ]]; then
+    pass "Android ignoreOrientationRequest enabled (tablet landscape friendly)"
+  else
+    warn "Android ignoreOrientationRequest not true (${WM_IGN})"
+  fi
+  if [[ "${ANIM_WIN}" == "0.5" || "${ANIM_WIN}" == "0.85" ]]; then
+    pass "Container animation scale tuned (${ANIM_WIN}x)"
+  else
+    warn "Container window_animation_scale=${ANIM_WIN} (run w737-waydroid-a16.sh --optimize)"
+  fi
+  if [[ "${MAX_CACHED}" == *max_cached_processes=8* ]]; then
+    pass "ActivityManager max_cached_processes=8 tuned for 3.5 GiB RAM"
+  else
+    warn "ActivityManager max_cached_processes not tuned (${MAX_CACHED})"
+  fi
+  if systemctl is-active --quiet w737-battery-sync.service && grep -q "265464455" /usr/local/sbin/w737-battery-sync 2>/dev/null; then
+    pass "w737-battery-sync active with A16 tablet orientation compat flags"
+  else
+    warn "w737-battery-sync missing A16 compat flags (run w737-waydroid-a16.sh --optimize)"
+  fi
 fi
 
 section "7. DUAL CAMERA & CONTRAST AUTO-FOCUS (HANDS-FREE)"
 if systemctl is-active --quiet w737-camera-autod.service; then
   pass "w737-camera-autod.service active"
+  if [[ -f /usr/local/sbin/w737-camera-autod ]] && ! grep -q "lxc-device" /usr/local/sbin/w737-camera-autod; then
+    pass "w737-camera-autod LXC 6 cgroup2 boot-safe (no lxc-device race)"
+  else
+    warn "w737-camera-autod still references lxc-device (update w737-camera-bridge.sh)"
+  fi
   FRONT_JSON="$(/usr/local/sbin/w737-camera-ctl start front 2>/dev/null || true)"
   if [[ "${FRONT_JSON}" == *'"ok": true'* ]] && [[ -s /run/w737-camera-frame.jpg ]]; then
     F_SZ="$(stat -c '%s' /run/w737-camera-frame.jpg)"
@@ -377,7 +456,12 @@ if [[ "${WAYDROID_UP}" -eq 1 ]]; then
   (waydroid shell -- logcat -d 2>/dev/null | grep -iE 'CameraService|Camera2Client|ExtCam|CamDev|camera\.provider|camera\.device|cr_VideoCapture|minigbm|gralloc|W737CamFix|W737MinigbmFix' | grep -v 'DMABUFHEAPS' | tail -n 45 || true) | tee -a "${REPORT_FILE}"
 fi
 
-section "8. WI-FI, BLUETOOTH & INTERNET"
+section "8. WI-FI, BLUETOOTH, USB-C HOTPLUG & INTERNET"
+if [[ -d /sys/class/typec/port0 && -d /sys/class/typec/port1 ]]; then
+  pass "Dual USB-C Type-C ports registered (port0 & port1)"
+else
+  warn "Dual USB-C Type-C sysfs ports missing (/sys/class/typec/port0|1)"
+fi
 WLAN_STATE="$(nmcli -t -f DEVICE,STATE,CONNECTION dev 2>/dev/null | grep '^wlan0:' || echo 'unknown')"
 log "Host Wi-Fi: ${WLAN_STATE}"
 if curl -fsSI --max-time 5 https://deb.debian.org >/dev/null 2>&1; then
@@ -464,6 +548,14 @@ if [[ "${WAYDROID_UP}" -eq 1 ]]; then
     fail "Container host_token missing or mismatched with /etc/w737-control.token"
   fi
 
+  APPOPS_FGS="$(waydroid shell -- cmd appops get com.w737.control START_FOREGROUND 2>/dev/null | tr -d '\r' || true)"
+  WL_CTRL="$(waydroid shell -- dumpsys deviceidle whitelist 2>/dev/null | grep -E 'com\.w737\.control' || true)"
+  if [[ "${APPOPS_FGS}" == *allow* || -n "${WL_CTRL}" ]]; then
+    pass "Container com.w737.control exempted for background foreground-service start"
+  else
+    warn "Container com.w737.control lacks START_FOREGROUND/doze whitelist (run w737-waydroid-a16.sh --optimize)"
+  fi
+
   if [[ "${LXC_PID}" =~ ^[0-9]+$ ]] && command -v nsenter >/dev/null 2>&1; then
     if nsenter -t "${LXC_PID}" -n python3 - << 'SELFTEST_CONT_HTTP'
 import json
@@ -507,10 +599,24 @@ SELFTEST_CONT_HTTP
   fi
 fi
 
-section "10. DRM (CLEARKEY / WIDEVINE) ON ANDROID 16"
+section "10. DRM, STORAGE & ANDROID 13 BACKUP STATUS"
 if [[ "${WAYDROID_UP}" -eq 1 ]]; then
   DRM_SVCS="$(waydroid shell -- service list 2>/dev/null | grep -i drm || echo 'none')"
   log "DRM HAL services: $(echo "${DRM_SVCS}" | tr '\n' '; ')"
+fi
+ROOT_DF="$(df -h / | awk 'NR==2{print "size="$2" used="$3" avail="$4" use%="$5}')"
+log "Root disk (/): ${ROOT_DF}"
+A13_BAK_LIST=""
+for p in /var/lib/waydroid-backup-a13 /home/tablet/.local/share/waydroid/data.bak-a13 /etc/waydroid-extra/images.bak-a16; do
+  if [[ -e "${p}" ]]; then
+    SZ="$(du -sh "${p}" 2>/dev/null | awk '{print $1}' || echo '?')"
+    A13_BAK_LIST+="${p}(${SZ}) "
+  fi
+done
+if [[ -n "${A13_BAK_LIST}" ]]; then
+  log "Android 13 backups present: ${A13_BAK_LIST}(run w737-waydroid-a16.sh --purge-a13-backup to reclaim)"
+else
+  log "Android 13 backups: already purged"
 fi
 
 section "11. DIAGNOSTICS (DMA-BUF / SPEECH / CODEC2 / DMESG)"
