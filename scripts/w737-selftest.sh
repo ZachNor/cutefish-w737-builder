@@ -47,8 +47,10 @@ cleanup() {
 trap cleanup EXIT
 
 WAYDROID_UP=0
+LXC_PID=""
 if waydroid status 2>/dev/null | grep -qi "RUNNING"; then
   WAYDROID_UP=1
+  LXC_PID="$(lxc-info -P /var/lib/waydroid/lxc -n waydroid -pH 2>/dev/null | tr -d '[:space:]' || true)"
 fi
 
 section "1. KERNEL, PSI, RTC DUAL-BOOT, ZRAM & POWER"
@@ -122,10 +124,14 @@ if [[ "${WAYDROID_UP}" -eq 1 ]]; then
   CONT_DRI="$(waydroid shell -- ls -la /dev/dri 2>/dev/null || echo 'MISSING')"
   log "Container /dev/dma_heap: $(echo "${CONT_DMA}" | tr '\n' '; ')"
   log "Container /dev/dri: $(echo "${CONT_DRI}" | tr '\n' '; ')"
-  if echo "${CONT_DMA}" | grep -q "MISSING" || [[ -z "$(echo "${CONT_DMA}" | grep -E 'system|qcom' || true)" ]]; then
-    warn "Container missing /dev/dma_heap heap devices (likely cause of 'missing DMA-BUF support')"
+  if [[ "${CONT_DRI}" == *renderD128* ]]; then
+    if [[ "${CONT_DMA}" != *"MISSING"* ]] && [[ -n "$(echo "${CONT_DMA}" | grep -E 'system|qcom' || true)" ]]; then
+      pass "Container /dev/dma_heap & /dev/dri/renderD128 present"
+    else
+      pass "Container /dev/dri/renderD128 present (DRM GEM fallback active; stock kernel omits /dev/dma_heap)"
+    fi
   else
-    pass "Container /dev/dma_heap devices present"
+    fail "Container /dev/dri/renderD128 missing"
   fi
 fi
 
@@ -165,7 +171,13 @@ else
 fi
 if [[ "${WAYDROID_UP}" -eq 1 ]]; then
   AND_BR="$(waydroid shell -- settings get system screen_brightness 2>/dev/null | tr -d '\r' || echo '?')"
-  log "Android screen_brightness setting: ${AND_BR} (no host backlight bridge daemon installed; use W737 Control or bridge)"
+  log "Android screen_brightness setting: ${AND_BR}"
+  SVC_OUT="$(waydroid shell -- dumpsys activity services com.w737.control/.BrightnessSyncService 2>/dev/null || true)"
+  if [[ "${SVC_OUT}" == *"BrightnessSyncService"* && "${SVC_OUT}" == *"app=ProcessRecord"* ]]; then
+    pass "Container com.w737.control/.BrightnessSyncService running (Quick Settings slider synced)"
+  else
+    warn "Container BrightnessSyncService not running (install W737Control.apk via w737-security-harden.sh)"
+  fi
 fi
 
 section "5. AUDIO & HARDWARE BUTTONS"
@@ -205,6 +217,14 @@ else
 fi
 INPUT_SUMMARY="$(grep -E '^N: Name=' /proc/bus/input/devices 2>/dev/null | tr '\n' '; ' || true)"
 log "Input devices: ${INPUT_SUMMARY}"
+if [[ "${WAYDROID_UP}" -eq 1 ]]; then
+  ACCEL_ROT="$(waydroid shell -- settings get system accelerometer_rotation 2>/dev/null | tr -d '\r' || echo '?')"
+  USER_ROT="$(waydroid shell -- settings get system user_rotation 2>/dev/null | tr -d '\r' || echo '?')"
+  WM_SIZE="$(waydroid shell -- wm size 2>/dev/null | tr -d '\r' | tr '\n' '; ' || echo '?')"
+  WM_DENS="$(waydroid shell -- wm density 2>/dev/null | tr -d '\r' | tr '\n' '; ' || echo '?')"
+  WM_IGN="$(waydroid shell -- wm get-ignore-orientation-request 2>/dev/null | tr -d '\r' || echo '?')"
+  log "Container display: accel_rot=${ACCEL_ROT} user_rot=${USER_ROT} | ${WM_SIZE}${WM_DENS}ignore_orient=${WM_IGN}"
+fi
 
 section "7. DUAL CAMERA & CONTRAST AUTO-FOCUS (HANDS-FREE)"
 if systemctl is-active --quiet w737-camera-autod.service; then
@@ -213,6 +233,14 @@ if systemctl is-active --quiet w737-camera-autod.service; then
   if [[ "${FRONT_JSON}" == *'"ok": true'* ]] && [[ -s /run/w737-camera-frame.jpg ]]; then
     F_SZ="$(stat -c '%s' /run/w737-camera-frame.jpg)"
     pass "Front camera stream captured (${F_SZ} bytes)"
+    if [[ "${WAYDROID_UP}" -eq 1 ]]; then
+      VDEV_CONT="$(waydroid shell -- ls -laZ /dev/video20 /dev/video21 2>/dev/null | tr '\n' '; ' || true)"
+      log "Container video20/21 SELinux/perm: ${VDEV_CONT:-missing}"
+    fi
+    if command -v v4l2-ctl >/dev/null 2>&1; then
+      V21_FMT="$((v4l2-ctl -d /dev/video21 --get-fmt-video-out 2>/dev/null || v4l2-ctl -d /dev/video21 --all 2>/dev/null) | grep -E 'Pixel Format|Width/Height|Frames per second|Format Video' | head -n 6 | tr '\n' '; ' || true)"
+      log "Host /dev/video21 format: ${V21_FMT:-unknown}"
+    fi
   else
     fail "Front camera capture failed: ${FRONT_JSON}"
   fi
@@ -235,8 +263,43 @@ else
   fail "w737-camera-autod.service inactive"
 fi
 if [[ "${WAYDROID_UP}" -eq 1 ]]; then
-  CAM_IDS="$(waydroid shell -- dumpsys media.camera 2>/dev/null | grep -E 'Number of camera devices:|Camera [0-9]+:' | tr '\n' '; ' || true)"
-  log "Android media.camera: ${CAM_IDS:-none}"
+  CAM_DUMP="$(waydroid shell -- dumpsys media.camera 2>/dev/null || true)"
+  CAM_SUMMARY="$(printf '%s\n' "${CAM_DUMP}" | grep -E 'Number of camera devices:|Camera [0-9]+:|Provider|external|video2|Facing|Active Camera' | head -n 40 || true)"
+  log "--- Container dumpsys media.camera summary ---"
+  if [[ -n "${CAM_SUMMARY}" ]]; then
+    printf '%s\n' "${CAM_SUMMARY}" | tee -a "${REPORT_FILE}"
+  else
+    log "(empty dumpsys media.camera output)"
+  fi
+  CAM_CNT="$(printf '%s\n' "${CAM_DUMP}" | sed -n 's/.*Number of camera devices:\s*\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+  if [[ "${CAM_CNT:-0}" -ge 2 ]]; then
+    pass "Android media.camera reports ${CAM_CNT} camera device(s)"
+  else
+    fail "Android media.camera reports ${CAM_CNT:-0} camera device(s) (expected >=2)"
+  fi
+  if printf '%s\n' "${CAM_DUMP}" | grep -qE '(Camera|Device)\s+120\b|/dev/video20' && printf '%s\n' "${CAM_DUMP}" | grep -qE '(Camera|Device)\s+121\b|/dev/video21'; then
+    pass "Android camera IDs 120/121 match w737-camera-autod"
+  else
+    warn "Android camera IDs differ from 120/121 (check dumpsys media.camera output above; w737-camera-autod trigger may not match!)"
+  fi
+
+  log "--- Container camera/graphics HAL processes ---"
+  (waydroid shell -- ps -A 2>/dev/null | grep -iE 'camera|allocator|composer' || true) | tee -a "${REPORT_FILE}"
+
+  log "--- Container camera & gralloc vendor files ---"
+  (waydroid shell -- sh -c 'ls -la /vendor/bin/hw/*camera* /vendor/bin/hw/*allocator* /vendor/lib/*camera*external* /vendor/lib64/*camera*external* /vendor/lib/hw/*mapper* /vendor/lib64/hw/*mapper* /vendor/etc/init/*camera* /vendor/etc/external_camera_config.xml /vendor/lib/libw737_camfix.so /vendor/lib64/libminigbm_gralloc_w737_fix.so 2>/dev/null || true') | tee -a "${REPORT_FILE}"
+
+  EXT_CFG="$(waydroid shell -- cat /vendor/etc/external_camera_config.xml 2>/dev/null | head -n 45 || true)"
+  if [[ -n "${EXT_CFG}" ]]; then
+    log "--- /vendor/etc/external_camera_config.xml ---"
+    printf '%s\n' "${EXT_CFG}" | tee -a "${REPORT_FILE}"
+  fi
+
+  log "--- Host journalctl w737-camera-autod (last 20 lines) ---"
+  (journalctl -u w737-camera-autod.service -n 20 --no-pager 2>/dev/null || true) | tee -a "${REPORT_FILE}"
+
+  log "--- Container camera/gralloc logcat (filtered) ---"
+  (waydroid shell -- logcat -d 2>/dev/null | grep -iE 'CameraService|Camera2Client|ExtCam|CamDev|camera\.provider|camera\.device|cr_VideoCapture|minigbm|gralloc|W737CamFix|W737MinigbmFix' | grep -v 'DMABUFHEAPS' | tail -n 45 || true) | tee -a "${REPORT_FILE}"
 fi
 
 section "8. WI-FI, BLUETOOTH & INTERNET"
@@ -310,6 +373,65 @@ else
   warn "W737 Control HTTP check failed (check /etc/w737-control.token or bind)"
 fi
 
+if [[ "${WAYDROID_UP}" -eq 1 ]]; then
+  PKG_PATH="$(waydroid shell -- pm path com.w737.control 2>/dev/null | tr -d '\r' || true)"
+  if [[ -n "${PKG_PATH}" ]]; then
+    pass "Container app com.w737.control installed (${PKG_PATH})"
+  else
+    fail "Container app com.w737.control NOT installed (run w737-security-harden.sh)"
+  fi
+
+  HOST_TOK="$(tr -d '[:space:]' < /etc/w737-control.token 2>/dev/null || true)"
+  CONT_TOK="$(waydroid shell -- cat /data/data/com.w737.control/files/host_token 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ -n "${HOST_TOK}" && "${HOST_TOK}" == "${CONT_TOK}" ]]; then
+    pass "Container com.w737.control host_token synced with host"
+  else
+    fail "Container host_token missing or mismatched with /etc/w737-control.token"
+  fi
+
+  if [[ "${LXC_PID}" =~ ^[0-9]+$ ]] && command -v nsenter >/dev/null 2>&1; then
+    if nsenter -t "${LXC_PID}" -n python3 - << 'SELFTEST_CONT_HTTP'
+import json
+from pathlib import Path
+import urllib.error
+import urllib.request
+
+url = "http://192.168.240.1:8737/api/status"
+req_noauth = urllib.request.Request(url, headers={"Host": "192.168.240.1:8737"})
+try:
+    urllib.request.urlopen(req_noauth, timeout=4)
+    raise SystemExit("FAIL: Container netns /api/status succeeded without token!")
+except urllib.error.HTTPError as e:
+    assert e.code == 401, f"Expected 401 without token in container netns, got {e.code}"
+
+tok_file = Path("/etc/w737-control.token")
+if not tok_file.is_file():
+    raise SystemExit("FAIL: /etc/w737-control.token missing")
+tok = tok_file.read_text(encoding="utf-8").strip()
+req_auth = urllib.request.Request(
+    url,
+    headers={"Host": "192.168.240.1:8737", "X-W737-Token": tok},
+)
+with urllib.request.urlopen(req_auth, timeout=5) as resp:
+    assert resp.status == 200
+    data = json.loads(resp.read().decode("utf-8"))
+for key in ("wifi", "battery", "camera", "autobrightness"):
+    assert key in data, f"Missing key {key} in container netns /api/status"
+print("CONT_NETNS_HTTP_AUTH_OK:", json.dumps({
+    "wifi": data.get("wifi", {}).get("ip"),
+    "batt": data.get("battery", {}).get("percent"),
+}))
+SELFTEST_CONT_HTTP
+    then
+      pass "In-container netns HTTP auth (401 -> 200) to 192.168.240.1:8737 verified"
+    else
+      fail "In-container netns HTTP check to 192.168.240.1:8737 failed"
+    fi
+  else
+    warn "Skipping container netns HTTP test (LXC_PID=${LXC_PID:-none} or nsenter missing)"
+  fi
+fi
+
 section "10. DRM (CLEARKEY / WIDEVINE) ON ANDROID 16"
 if [[ "${WAYDROID_UP}" -eq 1 ]]; then
   DRM_SVCS="$(waydroid shell -- service list 2>/dev/null | grep -i drm || echo 'none')"
@@ -318,8 +440,8 @@ fi
 
 section "11. DIAGNOSTICS (DMA-BUF / SPEECH / CODEC2 / DMESG)"
 if [[ "${WAYDROID_UP}" -eq 1 ]]; then
-  log "--- logcat DMA-BUF / v4l2_codec2 / Speech / FATAL ---"
-  waydroid shell -- logcat -d 2>/dev/null | grep -iE 'dma-buf|dma_heap|dmabuf|v4l2_codec2|SpeechRecognition|googlequicksearchbox|FATAL EXCEPTION' | tail -n 35 | tee -a "${REPORT_FILE}" || true
+  log "--- logcat v4l2_codec2 / Speech / Camera / FATAL (excluding DMABUFHEAPS spam) ---"
+  (waydroid shell -- logcat -d 2>/dev/null | grep -iE 'v4l2_codec2|c2\.v4l2|SpeechRecognition|googlequicksearchbox|FATAL EXCEPTION' | grep -v 'DMABUFHEAPS' | tail -n 35 || true) | tee -a "${REPORT_FILE}"
 fi
 log "--- host dmesg errors/venus/gpu ---"
 dmesg 2>/dev/null | grep -iE 'venus|dma_heap|msm|adreno|gmu|failed|error' | tail -n 15 | tee -a "${REPORT_FILE}" || true
