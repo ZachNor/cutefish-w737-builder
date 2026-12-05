@@ -372,6 +372,50 @@ W737IDC
     chown root:root "${overlay_idc}/${idc_name}"
   done
   echo "Installed internal touchScreen .idc configs in ${overlay_idc}"
+
+  local part img_path asound_mnt src_asound tmp_asound out_asound rw_asound
+  for part in system vendor; do
+    tmp_asound="$(mktemp /tmp/w737-asound.XXXXXX.conf)"
+    asound_mnt=""
+    img_path="${IMAGES_A16_DIR}/${part}.img"
+    if [[ -f "${img_path}" ]]; then
+      asound_mnt="$(mktemp -d /tmp/w737-asoundmnt.XXXXXX)"
+      if mount -o ro,loop "${img_path}" "${asound_mnt}" 2>/dev/null; then
+        for cand in "${asound_mnt}/${part}/etc/asound.conf" "${asound_mnt}/etc/asound.conf"; do
+          if [[ -s "${cand}" ]]; then
+            cp -f "${cand}" "${tmp_asound}"
+            break
+          fi
+        done
+        umount "${asound_mnt}" >/dev/null 2>&1 || true
+      fi
+      rmdir "${asound_mnt}" >/dev/null 2>&1 || true
+      asound_mnt=""
+    elif waydroid status 2>/dev/null | grep -qi "RUNNING"; then
+      waydroid shell -- cat "/${part}/etc/asound.conf" > "${tmp_asound}" 2>/dev/null || true
+    fi
+
+    if [[ -s "${tmp_asound}" ]] && grep -qE '^[[:space:]]*type[[:space:]]+pulse\b' "${tmp_asound}" && ! grep -q "handle_underrun" "${tmp_asound}"; then
+      out_asound="/var/lib/waydroid/overlay/${part}/etc/asound.conf"
+      rw_asound="/var/lib/waydroid/overlay_rw/${part}/etc/asound.conf"
+      mkdir -p "$(dirname "${out_asound}")"
+      rm -f "${rw_asound}"
+      python3 - "${tmp_asound}" "${out_asound}.tmp" << 'PATCHASOUND'
+from pathlib import Path
+import re
+import sys
+
+src = Path(sys.argv[1]).read_text(encoding="utf-8")
+dst = re.sub(r"(?m)^([ \t]*)type[ \t]+pulse\b([^\n]*)$", r"\1type pulse\2\n\1handle_underrun 0", src)
+Path(sys.argv[2]).write_text(dst, encoding="utf-8", newline="\n")
+PATCHASOUND
+      chmod 0644 "${out_asound}.tmp"
+      chown root:root "${out_asound}.tmp"
+      mv -f "${out_asound}.tmp" "${out_asound}"
+      echo "Updated ${out_asound} (added handle_underrun 0 to prevent ALSA PulseAudio XRUN pops)"
+    fi
+    rm -f "${tmp_asound}"
+  done
 }
 
 patch_venus_default_60fps() {
@@ -424,6 +468,188 @@ PATCHVENUS60
     modprobe venus_dec || true
     modprobe venus_enc || true
     chmod 0666 /dev/video12 /dev/video13 2>/dev/null || true
+  fi
+}
+
+apply_host_audio_no_pop_tuning() {
+  mkdir -p /etc/wireplumber/wireplumber.conf.d /etc/pipewire/pipewire.conf.d /etc/pipewire/pipewire-pulse.conf.d /etc/tmpfiles.d
+
+  cat << 'WPNOPOP' > /etc/wireplumber/wireplumber.conf.d/51-w737-no-pop.conf
+monitor.alsa.rules = [
+  {
+    matches = [
+      {
+        node.name = "~alsa_output.*"
+      }
+    ]
+    actions = {
+      update-props = {
+        session.suspend-timeout-seconds = 0
+        node.pause-on-idle = false
+        audio.rate = 48000
+        api.alsa.period-size = 960
+        api.alsa.headroom = 1920
+        dither.method = "wannamaker3"
+        dither.noise = 2
+      }
+    }
+  }
+]
+WPNOPOP
+
+  cat << 'PWAUDIO' > /etc/pipewire/pipewire.conf.d/51-w737-audio.conf
+context.properties = {
+  default.clock.rate = 48000
+  default.clock.allowed-rates = [ 48000 ]
+  default.clock.quantum = 960
+  default.clock.min-quantum = 480
+  default.clock.max-quantum = 1920
+}
+PWAUDIO
+
+  cat << 'PWPULSE' > /etc/pipewire/pipewire-pulse.conf.d/51-w737-pulse.conf
+pulse.properties = {
+  pulse.min.req = 256/48000
+  pulse.default.req = 480/48000
+  pulse.min.quantum = 480/48000
+  pulse.idle.timeout = 0
+}
+PWPULSE
+
+  local pm
+  for pm in /sys/devices/platform/sound/*/pmdown_time; do
+    [[ -w "${pm}" ]] && echo -1 > "${pm}" 2>/dev/null || true
+  done
+  cat << 'PMDOWNTF' > /etc/tmpfiles.d/w737-audio-pmdown.conf
+w /sys/devices/platform/sound/*/pmdown_time - - - - -1
+PMDOWNTF
+
+  if id -u tablet >/dev/null 2>&1; then
+    local tablet_uid
+    tablet_uid="$(id -u tablet)"
+    if [[ -d "/run/user/${tablet_uid}" ]]; then
+      su -s /bin/sh tablet -c "XDG_RUNTIME_DIR=/run/user/${tablet_uid} systemctl --user restart pipewire pipewire-pulse wireplumber" >/dev/null 2>&1 || true
+    fi
+  fi
+  echo "Applied PipeWire/WirePlumber/ASoC anti-pop audio tuning (960/48000 + wannamaker3 dither + pmdown=-1)"
+}
+
+upgrade_spen_bridge_usb_hid_support() {
+  mkdir -p /etc/udev/rules.d
+  cat << 'SPENUDEV' > /etc/udev/rules.d/99-w737-spen.rules
+ATTRS{name}=="W737 S Pen Stylus", ENV{LIBINPUT_IGNORE_DEVICE}="1", MODE="0666"
+ATTRS{name}=="W737 Touch Proxy", ENV{LIBINPUT_IGNORE_DEVICE}="1", MODE="0666"
+ATTRS{name}=="gb2-volup", ENV{LIBINPUT_IGNORE_DEVICE}="1", MODE="0666"
+ATTRS{name}=="pm8941_resin", ENV{LIBINPUT_IGNORE_DEVICE}="1", MODE="0666"
+ATTRS{name}=="Book2 Headset Jack", ENV{LIBINPUT_IGNORE_DEVICE}="1", MODE="0666"
+ATTRS{name}=="pm8941_pwrkey", ENV{LIBINPUT_IGNORE_DEVICE}="1"
+ATTRS{name}=="w737-tablet-switch", ENV{LIBINPUT_IGNORE_DEVICE}="1"
+ATTRS{name}=="w9013*", ENV{LIBINPUT_IGNORE_DEVICE}="1"
+ATTRS{name}=="hid-over-i2c 06CB:5810*", ENV{LIBINPUT_IGNORE_DEVICE}="1"
+SPENUDEV
+  chmod 0644 /etc/udev/rules.d/99-w737-spen.rules
+  udevadm control --reload-rules >/dev/null 2>&1 || true
+  udevadm trigger --subsystem-match=input --action=change >/dev/null 2>&1 || true
+
+  local spen_bin="/usr/local/sbin/w737-spen-bridge"
+  if [[ ! -f "${spen_bin}" ]]; then
+    echo "Skipping w737-spen-bridge USB HID upgrade (${spen_bin} not found)"
+    return 0
+  fi
+
+  local res
+  res="$(python3 - "${spen_bin}" << 'UPGSPENHID'
+from pathlib import Path
+import py_compile
+import sys
+
+p = Path(sys.argv[1])
+src = p.read_text(encoding="utf-8")
+
+marker_dir = '(dir_st.st_uid, dir_st.st_gid) != (1000, 1000)'
+marker_cmd = 'chown 1000:1000 /dev/input && chmod 0775 /dev/input'
+if marker_dir in src and marker_cmd in src:
+    print("ALREADY_OK")
+    sys.exit(0)
+
+old_verify = (
+    '        if attached == current_map:\n'
+    '            all_ok = True\n'
+    '            for _, ev_p, mj, mn in nodes:\n'
+    '                try:\n'
+    '                    c_st = os.stat(f"/proc/{container_pid}/root{ev_p}")\n'
+    '                    if not stat.S_ISCHR(c_st.st_mode) or (os.major(c_st.st_rdev), os.minor(c_st.st_rdev)) != (mj, mn):\n'
+    '                        all_ok = False\n'
+    '                        break\n'
+    '                except OSError:\n'
+    '                    all_ok = False\n'
+    '                    break\n'
+    '            if all_ok:\n'
+    '                stop_evt.wait(30.0)\n'
+    '                continue\n'
+    '            attached.clear()\n'
+    '            container_pid = None\n\n'
+    '        setup_cmds = []\n'
+    '        for _, ev_p, mj, mn in nodes:\n'
+    '            setup_cmds.append(\n'
+    '                f"CUR=$(stat -c \'%t:%T\' {ev_p} 2>/dev/null || true); "\n'
+    '                f"EXP=$(printf \'%x:%x\' {mj} {mn}); "\n'
+    '                f"if [ ! -c {ev_p} ] || [ \\"$CUR\\" != \\"$EXP\\" ]; then "\n'
+    '                f"rm -f {ev_p}; mkdir -p /dev/input; mknod -m 0666 {ev_p} c {mj} {mn}; "\n'
+    '                f"else chmod 0666 {ev_p}; fi"\n'
+    '            )'
+)
+
+new_verify = (
+    '        if attached == current_map:\n'
+    '            all_ok = True\n'
+    '            try:\n'
+    '                dir_st = os.stat(f"/proc/{container_pid}/root/dev/input")\n'
+    '                if (dir_st.st_uid, dir_st.st_gid) != (1000, 1000) or (dir_st.st_mode & 0o777) != 0o775:\n'
+    '                    all_ok = False\n'
+    '            except OSError:\n'
+    '                all_ok = False\n'
+    '            for _, ev_p, mj, mn in nodes:\n'
+    '                if not all_ok:\n'
+    '                    break\n'
+    '                try:\n'
+    '                    c_st = os.stat(f"/proc/{container_pid}/root{ev_p}")\n'
+    '                    if not stat.S_ISCHR(c_st.st_mode) or (os.major(c_st.st_rdev), os.minor(c_st.st_rdev)) != (mj, mn):\n'
+    '                        all_ok = False\n'
+    '                        break\n'
+    '                except OSError:\n'
+    '                    all_ok = False\n'
+    '                    break\n'
+    '            if all_ok:\n'
+    '                stop_evt.wait(30.0)\n'
+    '                continue\n'
+    '            attached.clear()\n'
+    '            container_pid = None\n\n'
+    '        setup_cmds = ["mkdir -p /dev/input && chown 1000:1000 /dev/input && chmod 0775 /dev/input"]\n'
+    '        for _, ev_p, mj, mn in nodes:\n'
+    '            setup_cmds.append(\n'
+    '                f"CUR=$(stat -c \'%t:%T\' {ev_p} 2>/dev/null || true); "\n'
+    '                f"EXP=$(printf \'%x:%x\' {mj} {mn}); "\n'
+    '                f"if [ ! -c {ev_p} ] || [ \\"$CUR\\" != \\"$EXP\\" ]; then "\n'
+    '                f"rm -f {ev_p}; mknod -m 0666 {ev_p} c {mj} {mn}; "\n'
+    '                f"else chmod 0666 {ev_p}; fi"\n'
+    '            )'
+)
+
+if old_verify not in src:
+    raise SystemExit(f"ERROR: Expected _waydroid_input_watcher block not found in {p}")
+
+updated = src.replace(old_verify, new_verify, 1)
+p.write_text(updated, encoding="utf-8", newline="\n")
+py_compile.compile(str(p), doraise=True)
+print("PATCHED")
+UPGSPENHID
+)"
+  if [[ "${res}" == "PATCHED" ]]; then
+    systemctl restart w737-spen-bridge.service >/dev/null 2>&1 || true
+    echo "Upgraded ${spen_bin} to keep /dev/input 1000:1000 0775 (enables Wayland USB HID keyboard/mouse)"
+  else
+    echo "${spen_bin} already preserves /dev/input 1000:1000 0775 for Wayland USB HID"
   fi
 }
 
@@ -528,6 +754,23 @@ if "am compat reset --no-kill 255940284" not in src:
     if old_cmds in src:
         src = src.replace(old_cmds, new_cmds, 1)
 
+if "show_ime_with_hard_keyboard 1" not in src:
+    old_ime_anchor = '"settings put global enable_non_resizable_multi_window 1"'
+    new_ime_anchor = (
+        '"settings put global enable_non_resizable_multi_window 1; "\n'
+        '                    "settings put secure show_ime_with_hard_keyboard 1"'
+    )
+    if old_ime_anchor in src:
+        src = src.replace(old_ime_anchor, new_ime_anchor, 1)
+    else:
+        old_ime_anchor2 = '"settings put global enable_non_resizable_multi_window 1; "'
+        new_ime_anchor2 = (
+            '"settings put global enable_non_resizable_multi_window 1; "\n'
+            '                    "settings put secure show_ime_with_hard_keyboard 1; "'
+        )
+        if old_ime_anchor2 in src:
+            src = src.replace(old_ime_anchor2, new_ime_anchor2, 1)
+
 p.write_text(src, encoding="utf-8", newline="\n")
 py_compile.compile(str(p), doraise=True)
 print(f"Upgraded {p} with Android 16 tablet orientation compat flags")
@@ -542,6 +785,7 @@ apply_live_a16_container_tuning() {
   fi
 
   waydroid shell -- sh -c '
+    mkdir -p /dev/input && chown 1000:1000 /dev/input && chmod 0775 /dev/input >/dev/null 2>&1 || true
     if pm path com.w737.control >/dev/null 2>&1; then
       dumpsys deviceidle whitelist +com.w737.control >/dev/null 2>&1 || true
       cmd appops set com.w737.control START_FOREGROUND allow >/dev/null 2>&1 || true
@@ -554,10 +798,31 @@ apply_live_a16_container_tuning() {
     done
     settings put global force_resizable_activities 1 >/dev/null 2>&1 || true
     settings put global enable_non_resizable_multi_window 1 >/dev/null 2>&1 || true
+    settings put secure show_ime_with_hard_keyboard 1 >/dev/null 2>&1 || true
     wm set-ignore-orientation-request true >/dev/null 2>&1 || true
     device_config put activity_manager max_cached_processes 8 >/dev/null 2>&1 || true
     settings put global activity_manager_constants max_cached_processes=8 >/dev/null 2>&1 || true
   ' 2>/dev/null || true
+
+  local -a ext_ev_paths=()
+  local ev_sys dev_real
+  for ev_sys in /sys/class/input/event*; do
+    [[ -e "${ev_sys}" ]] || continue
+    dev_real="$(readlink -f "${ev_sys}/device" 2>/dev/null || true)"
+    if [[ "${dev_real}" == */usb* || "${dev_real}" == */bluetooth* ]]; then
+      ext_ev_paths+=("${ev_sys}")
+    fi
+  done
+  if (( ${#ext_ev_paths[@]} > 0 )) && waydroid shell -- sh -c '[ ! -p /dev/input/wl_keyboard_events ] && [ ! -p /dev/input/wl_pointer_events ]' 2>/dev/null; then
+    for ev_sys in "${ext_ev_paths[@]}"; do
+      udevadm trigger --action=remove "${ev_sys}" >/dev/null 2>&1 || true
+    done
+    sleep 0.3
+    for ev_sys in "${ext_ev_paths[@]}"; do
+      udevadm trigger --action=add "${ev_sys}" >/dev/null 2>&1 || true
+    done
+    sleep 0.5
+  fi
 
   if [[ -x /usr/local/sbin/w737-battery-sync ]]; then
     /usr/local/sbin/w737-battery-sync --once-compat >/dev/null 2>&1 || true
@@ -588,7 +853,9 @@ if [[ "${MODE}" == "optimize" ]]; then
   echo "=== [2/5] Ensuring gb2-venus default decoder FPS=60 ==="
   patch_venus_default_60fps
 
-  echo "=== [3/5] Applying host I2C zero-latency touch & RT scheduling ==="
+  echo "=== [3/5] Applying host audio anti-pop, USB HID passthrough, I2C touch & RT tuning ==="
+  apply_host_audio_no_pop_tuning
+  upgrade_spen_bridge_usb_hid_support
   apply_host_touch_and_rt_tuning
 
   echo "=== [4/5] Upgrading w737-battery-sync Android 16 orientation compat ==="
@@ -793,6 +1060,8 @@ echo "=== [6/6] Binding Qualcomm Venus & applying A16 video/touch/compat optimiz
 patch_minigbm_video_stride
 install_a16_media_and_idc_overlays
 patch_venus_default_60fps
+apply_host_audio_no_pop_tuning
+upgrade_spen_bridge_usb_hid_support
 apply_host_touch_and_rt_tuning
 upgrade_battery_sync_a16_compat
 cat << 'VENUSUDEV' > /etc/udev/rules.d/99-w737-venus.rules

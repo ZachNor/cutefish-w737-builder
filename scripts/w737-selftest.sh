@@ -289,6 +289,14 @@ TABLET_UID="$(id -u tablet 2>/dev/null || echo 1000)"
 SINK_OUT="$(su -s /bin/sh tablet -c "XDG_RUNTIME_DIR=/run/user/${TABLET_UID} wpctl get-volume @DEFAULT_AUDIO_SINK@" 2>/dev/null || true)"
 if [[ -n "${SINK_OUT}" ]]; then
   pass "Host PipeWire audio active (${SINK_OUT})"
+  SINK_INSP="$(su -s /bin/sh tablet -c "XDG_RUNTIME_DIR=/run/user/${TABLET_UID} wpctl inspect @DEFAULT_AUDIO_SINK@" 2>/dev/null || true)"
+  if grep -q 'pulse\.min\.req = 256/48000' /etc/pipewire/pipewire-pulse.conf.d/51-w737-pulse.conf 2>/dev/null \
+    && [[ "${SINK_INSP}" == *'session.suspend-timeout-seconds = "0"'* ]] \
+    && [[ "${SINK_INSP}" == *'dither.noise = "2"'* ]]; then
+    pass "PipeWire anti-pop tuning active (suspend=0, wannamaker3 dither=2, min.req=256/48000)"
+  else
+    warn "PipeWire anti-pop tuning incomplete (run w737-waydroid-a16.sh --optimize)"
+  fi
 else
   warn "Host wpctl audio sink unavailable"
 fi
@@ -372,6 +380,38 @@ if [[ "${WAYDROID_UP}" -eq 1 ]]; then
     pass "w737-battery-sync active with A16 tablet orientation compat flags"
   else
     warn "w737-battery-sync missing A16 compat flags (run w737-waydroid-a16.sh --optimize)"
+  fi
+  DEV_INPUT_STAT="$(waydroid shell -- stat -c '%u:%g:%a' /dev/input 2>/dev/null | tr -d '\r' || echo '?')"
+  if [[ "${DEV_INPUT_STAT}" == "1000:1000:775" || "${DEV_INPUT_STAT}" == "1000:1000:777" ]]; then
+    pass "Container /dev/input owner/perms (${DEV_INPUT_STAT}) ready for Wayland USB HID pipes"
+  elif [[ "${DEV_INPUT_STAT}" == "0:0:755" ]]; then
+    fail "Container /dev/input owned by root (${DEV_INPUT_STAT}); blocks composer wl_keyboard/wl_pointer FIFOs"
+  else
+    warn "Container /dev/input owner/perms unexpected (${DEV_INPUT_STAT})"
+  fi
+  IME_HARD_KB="$(waydroid shell -- settings get secure show_ime_with_hard_keyboard 2>/dev/null | tr -d '\r' || echo '?')"
+  if [[ "${IME_HARD_KB}" == "1" ]]; then
+    pass "Android show_ime_with_hard_keyboard=1 enabled (OSK works with 2.4G dongle/hub)"
+  else
+    warn "Android show_ime_with_hard_keyboard=${IME_HARD_KB} (run w737-waydroid-a16.sh --optimize)"
+  fi
+  EXT_HID_FOUND=0
+  for ev_sys in /sys/class/input/event*; do
+    [[ -e "${ev_sys}" ]] || continue
+    ev_real="$(readlink -f "${ev_sys}/device" 2>/dev/null || true)"
+    if [[ "${ev_real}" == */usb* || "${ev_real}" == */bluetooth* ]]; then
+      EXT_HID_FOUND=1
+      break
+    fi
+  done
+  if [[ "${EXT_HID_FOUND}" -eq 1 ]]; then
+    WL_PIPES="$(waydroid shell -- sh -c 'for p in /dev/input/wl_keyboard_events /dev/input/wl_pointer_events; do [ -p "$p" ] && printf "%s " "${p##*/}"; done' 2>/dev/null || true)"
+    INPUT_DUMP="$(waydroid shell -- dumpsys input 2>/dev/null || true)"
+    if [[ -n "${WL_PIPES}" ]] && printf '%s\n' "${INPUT_DUMP}" | grep -qE 'wayland_keyboard|wayland_pointer|wl_keyboard_events|wl_pointer_events'; then
+      pass "External USB/BT HID bridged via Wayland pipes (${WL_PIPES%% })"
+    else
+      warn "External USB/BT HID connected on host, but Wayland pipes/EventHub missing (pipes='${WL_PIPES:-none}'; run w737-waydroid-a16.sh --optimize --restart)"
+    fi
   fi
 fi
 

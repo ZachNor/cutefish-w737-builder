@@ -170,6 +170,7 @@ new_cmd_block = (
     '                    "settings put secure accessibility_display_magnification_navbar_enabled 0; "\n'
     '                    "settings put secure stylus_handwriting_enabled 1; "\n'
     '                    "settings put secure stylus_pointer_icon_enabled 1; "\n'
+    '                    "settings put secure show_ime_with_hard_keyboard 1; "\n'
     '                    "settings put system screen_off_timeout 1800000; "\n'
     '                    "settings put global stay_on_while_plugged_in 3; "\n'
     '                    "device_config put activity_manager max_phantom_processes 64; "\n'
@@ -186,7 +187,7 @@ new_cmd_block = (
 
 pattern = re.compile(
     r'([ \t]*"wm set-ignore-orientation-request true; "\n'
-    r'.*?"(?:settings put global enable_non_resizable_multi_window 1|cmd appops set \$pkg RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1; done)",)',
+    r'.*?"(?:settings put global enable_non_resizable_multi_window 1|settings put secure show_ime_with_hard_keyboard 1|cmd appops set \$pkg RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1; done)",)',
     flags=re.S,
 )
 m = pattern.search(src)
@@ -494,8 +495,13 @@ ATTRS{name}=="W737 Touch Proxy", ENV{LIBINPUT_IGNORE_DEVICE}="1", MODE="0666"
 ATTRS{name}=="gb2-volup", ENV{LIBINPUT_IGNORE_DEVICE}="1", MODE="0666"
 ATTRS{name}=="pm8941_resin", ENV{LIBINPUT_IGNORE_DEVICE}="1", MODE="0666"
 ATTRS{name}=="Book2 Headset Jack", ENV{LIBINPUT_IGNORE_DEVICE}="1", MODE="0666"
+ATTRS{name}=="pm8941_pwrkey", ENV{LIBINPUT_IGNORE_DEVICE}="1"
+ATTRS{name}=="w737-tablet-switch", ENV{LIBINPUT_IGNORE_DEVICE}="1"
+ATTRS{name}=="w9013*", ENV{LIBINPUT_IGNORE_DEVICE}="1"
+ATTRS{name}=="hid-over-i2c 06CB:5810*", ENV{LIBINPUT_IGNORE_DEVICE}="1"
 SPENUDEV
 udevadm control --reload-rules >/dev/null 2>&1 || true
+udevadm trigger --subsystem-match=input --action=change >/dev/null 2>&1 || true
 
 sed -i '/lxc\.cgroup2\?\.devices\.allow = c 13:\* rwm/d' /var/lib/waydroid/lxc/waydroid/config_nodes /var/lib/waydroid/lxc/waydroid/config 2>/dev/null || true
 
@@ -1149,7 +1155,15 @@ def _waydroid_input_watcher(router: PalmRejectRouter, stop_evt: threading.Event)
         current_map = {ev_p: (mj, mn) for _, ev_p, mj, mn in nodes}
         if attached == current_map:
             all_ok = True
+            try:
+                dir_st = os.stat(f"/proc/{container_pid}/root/dev/input")
+                if (dir_st.st_uid, dir_st.st_gid) != (1000, 1000) or (dir_st.st_mode & 0o777) != 0o775:
+                    all_ok = False
+            except OSError:
+                all_ok = False
             for _, ev_p, mj, mn in nodes:
+                if not all_ok:
+                    break
                 try:
                     c_st = os.stat(f"/proc/{container_pid}/root{ev_p}")
                     if not stat.S_ISCHR(c_st.st_mode) or (os.major(c_st.st_rdev), os.minor(c_st.st_rdev)) != (mj, mn):
@@ -1164,13 +1178,13 @@ def _waydroid_input_watcher(router: PalmRejectRouter, stop_evt: threading.Event)
             attached.clear()
             container_pid = None
 
-        setup_cmds = []
+        setup_cmds = ["mkdir -p /dev/input && chown 1000:1000 /dev/input && chmod 0775 /dev/input"]
         for _, ev_p, mj, mn in nodes:
             setup_cmds.append(
                 f"CUR=$(stat -c '%t:%T' {ev_p} 2>/dev/null || true); "
                 f"EXP=$(printf '%x:%x' {mj} {mn}); "
                 f"if [ ! -c {ev_p} ] || [ \"$CUR\" != \"$EXP\" ]; then "
-                f"rm -f {ev_p}; mkdir -p /dev/input; mknod -m 0666 {ev_p} c {mj} {mn}; "
+                f"rm -f {ev_p}; mknod -m 0666 {ev_p} c {mj} {mn}; "
                 f"else chmod 0666 {ev_p}; fi"
             )
         try:
