@@ -37,7 +37,7 @@ mkdir -p "${BUILD_DIR}/gen" "${BUILD_DIR}/classes" "${BUILD_DIR}/dex"
   "${BUILD_DIR}/res.zip" \
   --java "${BUILD_DIR}/gen" \
   --min-sdk-version 31 \
-  --target-sdk-version 33 \
+  --target-sdk-version 34 \
   --auto-add-overlay
 
 mapfile -t JAVA_FILES < <(find "${APP_DIR}/src" "${BUILD_DIR}/gen" -name "*.java" | sort)

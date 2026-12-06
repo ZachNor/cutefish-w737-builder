@@ -3,16 +3,22 @@ package com.w737.control;
 import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Color;
+import android.graphics.PorterDuff;
+import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.TextUtils;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.CompoundButton;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -31,14 +37,16 @@ public class QuickPanelActivity extends Activity {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
 
+    private BluetoothSettingsActivity.ThemeColors theme;
     private String currentMode = MODE_WIFI;
+    private LinearLayout tabsRow;
+    private LinearLayout btFooterRow;
     private Button wifiTabBtn;
     private Button btTabBtn;
     private TextView sheetTitle;
     private TextView statusNote;
+    private ProgressBar scanSpinner;
     private Switch masterSwitch;
-    private Button scanBtn;
-    private Button allBtSettingsBtn;
     private LinearLayout listContainer;
 
     private JSONObject lastWifiStatus = new JSONObject();
@@ -52,7 +60,7 @@ public class QuickPanelActivity extends Activity {
         }
         busyAction = true;
         if (MODE_WIFI.equals(currentMode)) {
-            setStatusText(isChecked ? "Đang bật Wi-Fi..." : "Đang tắt Wi-Fi...");
+            setStatusText(isChecked ? "Turning on Wi-Fi..." : "Turning off Wi-Fi...");
             executor.execute(() -> {
                 try {
                     JSONObject b = new JSONObject();
@@ -63,14 +71,14 @@ public class QuickPanelActivity extends Activity {
                 refreshState(isChecked);
             });
         } else {
-            setStatusText(isChecked ? "Đang bật Bluetooth..." : "Đang tắt Bluetooth...");
+            setStatusText(isChecked ? "Turning on Bluetooth..." : "Turning off Bluetooth...");
             executor.execute(() -> {
                 try {
                     HostApi.btPower(isChecked);
                 } catch (Exception ignored) {
                 }
                 BluetoothSettingsProvider.notifySettingsChanged(getApplicationContext());
-                refreshState(false);
+                refreshState(isChecked);
             });
         }
     };
@@ -79,12 +87,9 @@ public class QuickPanelActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         HostApi.init(getApplicationContext());
+        theme = BluetoothSettingsActivity.createThemeColors(this);
         String reqMode = getIntent() != null ? getIntent().getStringExtra(EXTRA_MODE) : null;
-        if (MODE_BT.equals(reqMode)) {
-            currentMode = MODE_BT;
-        } else {
-            currentMode = MODE_WIFI;
-        }
+        currentMode = MODE_BT.equals(reqMode) ? MODE_BT : MODE_WIFI;
 
         FrameLayout backdrop = new FrameLayout(this);
         backdrop.setBackgroundColor(Color.TRANSPARENT);
@@ -93,72 +98,64 @@ public class QuickPanelActivity extends Activity {
         LinearLayout sheet = new LinearLayout(this);
         sheet.setOrientation(LinearLayout.VERTICAL);
         sheet.setClickable(true);
-        sheet.setBackground(NativeUiHelper.roundBg(NativeUiHelper.C_CARD, 26, NativeUiHelper.C_BORDER, this));
-        int pad = NativeUiHelper.dp(this, 18);
-        sheet.setPadding(pad, NativeUiHelper.dp(this, 12), pad, pad);
-
-        View handle = new View(this);
-        handle.setBackground(NativeUiHelper.roundBg(NativeUiHelper.C_BORDER, 4, 0, this));
-        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
-            NativeUiHelper.dp(this, 42),
-            NativeUiHelper.dp(this, 4)
-        );
-        hlp.gravity = Gravity.CENTER_HORIZONTAL;
-        hlp.bottomMargin = NativeUiHelper.dp(this, 12);
-        sheet.addView(handle, hlp);
+        sheet.setBackground(BluetoothSettingsActivity.roundBg(this, theme.bg, 28));
+        int pad = BluetoothSettingsActivity.dp(this, 20);
+        sheet.setPadding(pad, BluetoothSettingsActivity.dp(this, 18), pad, BluetoothSettingsActivity.dp(this, 16));
 
         LinearLayout topRow = new LinearLayout(this);
         topRow.setOrientation(LinearLayout.HORIZONTAL);
         topRow.setGravity(Gravity.CENTER_VERTICAL);
-        sheetTitle = NativeUiHelper.makeText(this, "Internet & Wi-Fi", 18f, NativeUiHelper.C_TEXT, true);
+        sheetTitle = makeText("Bluetooth", 20f, theme.textPrimary, true);
         sheetTitle.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         topRow.addView(sheetTitle);
 
-        masterSwitch = new Switch(this);
-        topRow.addView(masterSwitch);
-        sheet.addView(topRow, NativeUiHelper.rowMargin(this, 10));
+        scanSpinner = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
+        scanSpinner.setVisibility(View.GONE);
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(
+            BluetoothSettingsActivity.dp(this, 18),
+            BluetoothSettingsActivity.dp(this, 18)
+        );
+        spLp.rightMargin = BluetoothSettingsActivity.dp(this, 10);
+        topRow.addView(scanSpinner, spLp);
 
-        LinearLayout tabsRow = new LinearLayout(this);
+        masterSwitch = new Switch(this);
+        BluetoothSettingsActivity.styleSwitch(masterSwitch, theme, false);
+        topRow.addView(masterSwitch);
+        LinearLayout.LayoutParams topLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        topLp.bottomMargin = BluetoothSettingsActivity.dp(this, 6);
+        sheet.addView(topRow, topLp);
+
+        statusNote = makeText("Loading...", 13f, theme.textSecondary, false);
+        LinearLayout.LayoutParams noteLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        noteLp.bottomMargin = BluetoothSettingsActivity.dp(this, 12);
+        sheet.addView(statusNote, noteLp);
+
+        tabsRow = new LinearLayout(this);
         tabsRow.setOrientation(LinearLayout.HORIZONTAL);
         tabsRow.setGravity(Gravity.CENTER_VERTICAL);
         wifiTabBtn = NativeUiHelper.makeButton(this, "Wi-Fi", NativeUiHelper.C_ACCENT, NativeUiHelper.C_ACCENT_FG, v -> switchMode(MODE_WIFI));
         btTabBtn = NativeUiHelper.makeButton(this, "Bluetooth", NativeUiHelper.C_CARD2, NativeUiHelper.C_TEXT, v -> switchMode(MODE_BT));
-        scanBtn = NativeUiHelper.makeButton(this, "Quét", NativeUiHelper.C_CARD2, NativeUiHelper.C_ACCENT, v -> triggerScan());
-        Button fullBtn = NativeUiHelper.makeButton(this, "Đầy đủ", NativeUiHelper.C_CARD2, NativeUiHelper.C_MUTED, v -> {
-            startActivity(new Intent(this, MainActivity.class));
-            finish();
-        });
-
+        Button scanBtn = NativeUiHelper.makeButton(this, "Scan", NativeUiHelper.C_CARD2, NativeUiHelper.C_ACCENT, v -> triggerScan());
         LinearLayout.LayoutParams tabLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        tabLp.rightMargin = NativeUiHelper.dp(this, 6);
+        tabLp.rightMargin = BluetoothSettingsActivity.dp(this, 6);
         wifiTabBtn.setLayoutParams(tabLp);
         btTabBtn.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        sLp.leftMargin = NativeUiHelper.dp(this, 6);
+        sLp.leftMargin = BluetoothSettingsActivity.dp(this, 6);
         scanBtn.setLayoutParams(sLp);
-        fullBtn.setLayoutParams(sLp);
         tabsRow.addView(wifiTabBtn);
         tabsRow.addView(btTabBtn);
         tabsRow.addView(scanBtn);
-        tabsRow.addView(fullBtn);
         sheet.addView(tabsRow, NativeUiHelper.rowMargin(this, 10));
 
-        statusNote = NativeUiHelper.makeText(this, "Đang tải trạng thái host...", 12f, NativeUiHelper.C_MUTED, false);
-        sheet.addView(statusNote, NativeUiHelper.rowMargin(this, 10));
-
-        allBtSettingsBtn = NativeUiHelper.makeButton(
-            this,
-            "All Bluetooth settings",
-            NativeUiHelper.C_CARD2,
-            NativeUiHelper.C_ACCENT,
-            v -> {
-                startActivity(new Intent(this, BluetoothSettingsActivity.class));
-                finish();
-            }
-        );
-        sheet.addView(allBtSettingsBtn, NativeUiHelper.rowMargin(this, 10));
-
         ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
         listContainer = new LinearLayout(this);
         listContainer.setOrientation(LinearLayout.VERTICAL);
         sv.addView(listContainer, new ViewGroup.LayoutParams(
@@ -167,21 +164,57 @@ public class QuickPanelActivity extends Activity {
         ));
         LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            NativeUiHelper.dp(this, 320)
+            BluetoothSettingsActivity.dp(this, 290)
         );
         sheet.addView(sv, svLp);
 
+        btFooterRow = new LinearLayout(this);
+        btFooterRow.setOrientation(LinearLayout.HORIZONTAL);
+        btFooterRow.setGravity(Gravity.CENTER_VERTICAL);
+        btFooterRow.setPadding(0, BluetoothSettingsActivity.dp(this, 10), 0, 0);
+
+        Button seeMoreBtn = new Button(this);
+        seeMoreBtn.setText("See more");
+        seeMoreBtn.setAllCaps(false);
+        seeMoreBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        seeMoreBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        seeMoreBtn.setTextColor(theme.accent);
+        seeMoreBtn.setBackgroundColor(Color.TRANSPARENT);
+        seeMoreBtn.setOnClickListener(v -> {
+            startActivity(new Intent(this, BluetoothSettingsActivity.class));
+            finish();
+        });
+        btFooterRow.addView(seeMoreBtn);
+
+        View spacer = new View(this);
+        spacer.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1f));
+        btFooterRow.addView(spacer);
+
+        Button doneBtn = new Button(this);
+        doneBtn.setText("Done");
+        doneBtn.setAllCaps(false);
+        doneBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        doneBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        doneBtn.setTextColor(theme.onAccent);
+        doneBtn.setBackground(BluetoothSettingsActivity.roundBg(this, theme.accent, 20));
+        doneBtn.setPadding(BluetoothSettingsActivity.dp(this, 20), BluetoothSettingsActivity.dp(this, 8),
+            BluetoothSettingsActivity.dp(this, 20), BluetoothSettingsActivity.dp(this, 8));
+        doneBtn.setMinHeight(BluetoothSettingsActivity.dp(this, 38));
+        doneBtn.setMinimumHeight(BluetoothSettingsActivity.dp(this, 38));
+        doneBtn.setOnClickListener(v -> finish());
+        btFooterRow.addView(doneBtn);
+        sheet.addView(btFooterRow);
+
         FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(
-            Math.min(getResources().getDisplayMetrics().widthPixels - NativeUiHelper.dp(this, 24), NativeUiHelper.dp(this, 560)),
+            Math.min(getResources().getDisplayMetrics().widthPixels - BluetoothSettingsActivity.dp(this, 32), BluetoothSettingsActivity.dp(this, 460)),
             ViewGroup.LayoutParams.WRAP_CONTENT
         );
-        slp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-        slp.bottomMargin = NativeUiHelper.dp(this, 18);
+        slp.gravity = Gravity.CENTER;
         backdrop.addView(sheet, slp);
         setContentView(backdrop);
 
         updateTabVisuals();
-        refreshState(true);
+        refreshState(MODE_WIFI.equals(currentMode));
     }
 
     @Override
@@ -192,7 +225,7 @@ public class QuickPanelActivity extends Activity {
         if (MODE_BT.equals(reqMode) || MODE_WIFI.equals(reqMode)) {
             currentMode = reqMode;
             updateTabVisuals();
-            refreshState(true);
+            refreshState(MODE_WIFI.equals(currentMode));
         }
     }
 
@@ -205,18 +238,21 @@ public class QuickPanelActivity extends Activity {
 
     private void updateTabVisuals() {
         boolean isWifi = MODE_WIFI.equals(currentMode);
-        sheetTitle.setText(isWifi ? "Internet & Wi-Fi Native" : "Bluetooth Native (WCN3990)");
+        sheetTitle.setText(isWifi ? "Internet" : "Bluetooth");
+        tabsRow.setVisibility(isWifi ? View.VISIBLE : View.GONE);
+        btFooterRow.setVisibility(isWifi ? View.GONE : View.VISIBLE);
         wifiTabBtn.setBackground(NativeUiHelper.roundBg(isWifi ? NativeUiHelper.C_ACCENT : NativeUiHelper.C_CARD2, 14, 0, this));
         wifiTabBtn.setTextColor(isWifi ? NativeUiHelper.C_ACCENT_FG : NativeUiHelper.C_TEXT);
         btTabBtn.setBackground(NativeUiHelper.roundBg(!isWifi ? NativeUiHelper.C_ACCENT : NativeUiHelper.C_CARD2, 14, 0, this));
         btTabBtn.setTextColor(!isWifi ? NativeUiHelper.C_ACCENT_FG : NativeUiHelper.C_TEXT);
-        if (allBtSettingsBtn != null) {
-            allBtSettingsBtn.setVisibility(isWifi ? View.GONE : View.VISIBLE);
-        }
     }
 
     private void setStatusText(String msg) {
         mainHandler.post(() -> statusNote.setText(msg));
+    }
+
+    private void setBusySpinner(boolean show) {
+        mainHandler.post(() -> scanSpinner.setVisibility(show ? View.VISIBLE : View.GONE));
     }
 
     private void triggerScan() {
@@ -224,8 +260,9 @@ public class QuickPanelActivity extends Activity {
             return;
         }
         busyAction = true;
+        setBusySpinner(true);
         if (MODE_WIFI.equals(currentMode)) {
-            setStatusText("Đang quét mạng Wi-Fi...");
+            setStatusText("Scanning Wi-Fi networks...");
             executor.execute(() -> {
                 try {
                     JSONObject res = HostApi.getJson("/api/wifi/scan");
@@ -238,10 +275,10 @@ public class QuickPanelActivity extends Activity {
                 refreshState(false);
             });
         } else {
-            setStatusText("Đang quét thiết bị Bluetooth (6s)...");
+            setStatusText("Searching for nearby devices...");
             executor.execute(() -> {
                 try {
-                    JSONObject res = HostApi.postJson("/api/bt/scan", new JSONObject());
+                    JSONObject res = HostApi.btScan();
                     if (res.has("devices")) {
                         lastBtState = res;
                     }
@@ -252,7 +289,8 @@ public class QuickPanelActivity extends Activity {
         }
     }
 
-    private void refreshState(boolean scanWifiToo) {
+    private void refreshState(boolean scanNow) {
+        setBusySpinner(true);
         executor.execute(() -> {
             try {
                 JSONObject st = HostApi.getJson("/api/status");
@@ -264,7 +302,7 @@ public class QuickPanelActivity extends Activity {
                 if (b != null) {
                     lastBtState = b;
                 }
-                if (scanWifiToo && MODE_WIFI.equals(currentMode)) {
+                if (scanNow && MODE_WIFI.equals(currentMode)) {
                     try {
                         JSONObject wr = HostApi.getJson("/api/wifi/scan");
                         JSONArray arr = wr.optJSONArray("networks");
@@ -273,33 +311,43 @@ public class QuickPanelActivity extends Activity {
                         }
                     } catch (Exception ignored) {
                     }
+                } else if (scanNow && MODE_BT.equals(currentMode)) {
+                    try {
+                        JSONObject br = HostApi.btScan();
+                        if (br.has("devices")) {
+                            lastBtState = br;
+                        }
+                    } catch (Exception ignored) {
+                    }
                 }
                 mainHandler.post(() -> {
                     busyAction = false;
+                    scanSpinner.setVisibility(View.GONE);
                     renderCurrentList();
                 });
             } catch (Exception e) {
                 mainHandler.post(() -> {
                     busyAction = false;
-                    statusNote.setText("Lỗi kết nối w737-hw-daemon: " + e.getMessage());
+                    scanSpinner.setVisibility(View.GONE);
+                    statusNote.setText("Error: " + e.getMessage());
                 });
             }
         });
     }
 
     private void renderCurrentList() {
-        String transport = HostApi.hasUnixSocket() ? "Unix Socket Direct" : "HTTP Fallback";
         if (MODE_WIFI.equals(currentMode)) {
             boolean enabled = lastWifiStatus.optBoolean("enabled", true);
             String ssid = lastWifiStatus.optString("ssid", "").trim();
             String ip = lastWifiStatus.optString("ip", "").trim();
-            int freq = lastWifiStatus.optInt("freq_mhz", 0);
-            String band = freq >= 4900 ? "5 GHz" : (freq >= 2400 ? "2.4 GHz" : "");
-            NativeUiHelper.setSwitchCheckedSilent(masterSwitch, enabled, switchListener);
+            masterSwitch.setOnCheckedChangeListener(null);
+            masterSwitch.setChecked(enabled);
+            masterSwitch.setOnCheckedChangeListener(switchListener);
+            BluetoothSettingsActivity.styleSwitch(masterSwitch, theme, false);
             if (!ssid.isEmpty()) {
-                statusNote.setText(transport + " • Đã kết nối " + ssid + (band.isEmpty() ? "" : " (" + band + ")") + (ip.isEmpty() ? "" : " • " + ip));
+                statusNote.setText("Connected to " + ssid + (ip.isEmpty() ? "" : " \u2022 " + ip));
             } else {
-                statusNote.setText(transport + " • " + (enabled ? "Chưa kết nối mạng Wi-Fi" : "Wi-Fi đang tắt"));
+                statusNote.setText(enabled ? "Not connected" : "Wi-Fi is off");
             }
             NativeUiHelper.populateWifiList(
                 this,
@@ -310,7 +358,7 @@ public class QuickPanelActivity extends Activity {
                     @Override
                     public void onConnectWifi(String targetSsid, String password) {
                         busyAction = true;
-                        setStatusText("Đang kết nối " + targetSsid + "...");
+                        setStatusText("Connecting to " + targetSsid + "...");
                         executor.execute(() -> {
                             try {
                                 JSONObject req = new JSONObject();
@@ -328,7 +376,7 @@ public class QuickPanelActivity extends Activity {
                     @Override
                     public void onDisconnectWifi() {
                         busyAction = true;
-                        setStatusText("Đang ngắt Wi-Fi...");
+                        setStatusText("Disconnecting...");
                         executor.execute(() -> {
                             try {
                                 HostApi.postJson("/api/wifi/disconnect", new JSONObject());
@@ -339,62 +387,139 @@ public class QuickPanelActivity extends Activity {
                     }
                 }
             );
-        } else {
-            boolean powered = lastBtState.optBoolean("powered", false);
-            NativeUiHelper.setSwitchCheckedSilent(masterSwitch, powered, switchListener);
-            statusNote.setText(transport + " • A2DP Audio & AVRCP Smart Dial Sync đang hoạt động");
-            NativeUiHelper.populateBtList(
-                this,
-                listContainer,
-                lastBtState,
-                new NativeUiHelper.BtActionListener() {
-                    @Override
-                    public void onConnectBt(String mac) {
-                        busyAction = true;
-                        setStatusText("Đang ghép đôi & kết nối " + mac + "...");
-                        executor.execute(() -> {
-                            try {
-                                JSONObject res = HostApi.btAction("connect", mac);
-                                if (!res.optBoolean("ok", false)) {
-                                    setStatusText("Kết nối " + mac + " thất bại: " + res.optString("error", ""));
-                                }
-                            } catch (Exception ignored) {
-                            }
-                            BluetoothSettingsProvider.notifySettingsChanged(getApplicationContext());
-                            refreshState(false);
-                        });
-                    }
-
-                    @Override
-                    public void onDisconnectBt(String mac) {
-                        busyAction = true;
-                        setStatusText("Đang ngắt " + mac + "...");
-                        executor.execute(() -> {
-                            try {
-                                HostApi.btAction("disconnect", mac);
-                            } catch (Exception ignored) {
-                            }
-                            BluetoothSettingsProvider.notifySettingsChanged(getApplicationContext());
-                            refreshState(false);
-                        });
-                    }
-
-                    @Override
-                    public void onRemoveBt(String mac) {
-                        busyAction = true;
-                        setStatusText("Đang quên thiết bị " + mac + "...");
-                        executor.execute(() -> {
-                            try {
-                                HostApi.btAction("remove", mac);
-                            } catch (Exception ignored) {
-                            }
-                            BluetoothSettingsProvider.notifySettingsChanged(getApplicationContext());
-                            refreshState(false);
-                        });
-                    }
-                }
-            );
+            return;
         }
+
+        boolean powered = lastBtState.optBoolean("powered", false);
+        masterSwitch.setOnCheckedChangeListener(null);
+        masterSwitch.setChecked(powered);
+        masterSwitch.setOnCheckedChangeListener(switchListener);
+        BluetoothSettingsActivity.styleSwitch(masterSwitch, theme, false);
+        listContainer.removeAllViews();
+
+        if (!powered) {
+            statusNote.setText("Bluetooth is off");
+            return;
+        }
+
+        statusNote.setText("Tap a device to connect or disconnect");
+        JSONArray devs = lastBtState.optJSONArray("devices");
+        if (devs != null) {
+            for (int i = 0; i < devs.length(); i++) {
+                JSONObject d = devs.optJSONObject(i);
+                if (d == null) {
+                    continue;
+                }
+                listContainer.addView(buildBtDialogRow(d));
+            }
+        }
+        listContainer.addView(buildPairRow());
+    }
+
+    private LinearLayout buildBtDialogRow(JSONObject d) {
+        String name = d.optString("name", "").trim();
+        String mac = d.optString("mac", "").trim();
+        String icon = d.optString("icon", "").trim();
+        int battery = d.optInt("battery", -1);
+        boolean connected = d.optBoolean("connected", false);
+        boolean paired = d.optBoolean("paired", false) || d.optBoolean("bonded", false);
+        if (name.isEmpty()) {
+            name = mac;
+        }
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(BluetoothSettingsActivity.roundBg(
+            this,
+            connected ? theme.accentContainer : theme.surface,
+            24
+        ));
+        row.setPadding(BluetoothSettingsActivity.dp(this, 16), BluetoothSettingsActivity.dp(this, 12),
+            BluetoothSettingsActivity.dp(this, 16), BluetoothSettingsActivity.dp(this, 12));
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        rlp.bottomMargin = BluetoothSettingsActivity.dp(this, 8);
+        row.setLayoutParams(rlp);
+
+        ImageView iv = new ImageView(this);
+        iv.setImageResource(BluetoothSettingsActivity.chooseBtIconRes(icon, name));
+        iv.setColorFilter(connected ? theme.onAccentContainer : theme.textPrimary, PorterDuff.Mode.SRC_IN);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+            BluetoothSettingsActivity.dp(this, 22),
+            BluetoothSettingsActivity.dp(this, 22)
+        );
+        ilp.rightMargin = BluetoothSettingsActivity.dp(this, 14);
+        row.addView(iv, ilp);
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView tvName = makeText(name, 15f, connected ? theme.onAccentContainer : theme.textPrimary, true);
+        tvName.setSingleLine(true);
+        tvName.setEllipsize(TextUtils.TruncateAt.END);
+        col.addView(tvName);
+
+        String sub = connected
+            ? (battery >= 0 ? ("Active \u2022 " + battery + "% battery") : "Active")
+            : (paired ? "Saved" : mac);
+        col.addView(makeText(sub, 12f, connected ? theme.onAccentContainer : theme.textSecondary, false));
+        row.addView(col);
+
+        final String action = connected ? "disconnect" : "connect";
+        final String label = connected ? "Disconnecting..." : "Connecting...";
+        row.setOnClickListener(v -> {
+            if (busyAction) {
+                return;
+            }
+            busyAction = true;
+            setStatusText(label);
+            setBusySpinner(true);
+            executor.execute(() -> {
+                try {
+                    HostApi.btAction(action, mac);
+                } catch (Exception ignored) {
+                }
+                BluetoothSettingsProvider.notifySettingsChanged(getApplicationContext());
+                refreshState(false);
+            });
+        });
+
+        return row;
+    }
+
+    private LinearLayout buildPairRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(BluetoothSettingsActivity.roundBg(this, theme.surface, 24));
+        row.setPadding(BluetoothSettingsActivity.dp(this, 16), BluetoothSettingsActivity.dp(this, 12),
+            BluetoothSettingsActivity.dp(this, 16), BluetoothSettingsActivity.dp(this, 12));
+        ImageView iv = new ImageView(this);
+        iv.setImageResource(R.drawable.ic_bt_add);
+        iv.setColorFilter(theme.textPrimary, PorterDuff.Mode.SRC_IN);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+            BluetoothSettingsActivity.dp(this, 22),
+            BluetoothSettingsActivity.dp(this, 22)
+        );
+        ilp.rightMargin = BluetoothSettingsActivity.dp(this, 14);
+        row.addView(iv, ilp);
+        row.addView(makeText("Pair new device", 15f, theme.textPrimary, true));
+        row.setOnClickListener(v -> triggerScan());
+        return row;
+    }
+
+    private TextView makeText(String text, float sp, int color, boolean bold) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        tv.setTextColor(color);
+        if (bold) {
+            tv.setTypeface(Typeface.DEFAULT_BOLD);
+        }
+        return tv;
     }
 
     @Override

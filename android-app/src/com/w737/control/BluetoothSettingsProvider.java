@@ -126,13 +126,14 @@ public class BluetoothSettingsProvider extends ContentProvider {
                         if (n.isEmpty()) {
                             n = d.optString("mac", "").trim();
                         }
+                        int bat = d.optInt("battery", -1);
                         if (!n.isEmpty()) {
-                            names.add(n);
+                            names.add(bat >= 0 ? (n + " (" + bat + "%)") : n);
                         }
                     }
                 }
             }
-            out.putString(EXTRA_SUMMARY, names.isEmpty() ? "On" : ("On \u00b7 " + String.join(", ", names)));
+            out.putString(EXTRA_SUMMARY, names.isEmpty() ? "On" : ("Connected to " + String.join(", ", names)));
             return out;
         }
 

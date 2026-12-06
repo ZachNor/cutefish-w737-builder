@@ -192,6 +192,30 @@ sync_control_app_runtime() {
   ' _ "${EXCLUDE_PKGS}" "${ENABLE_PKGS}" >/dev/null 2>&1 || true
 }
 
+restart_waydroid_and_wait() {
+  waydroid shell -- pm uninstall com.w737.control >/dev/null 2>&1 || true
+  waydroid session stop >/dev/null 2>&1 || true
+  systemctl stop waydroid-container.service >/dev/null 2>&1 || true
+  pkill -x cage 2>/dev/null || true
+  rm -rf \
+    /home/tablet/.local/share/waydroid/data/app/*/com.w737.control* \
+    /home/tablet/.local/share/waydroid/data/app/com.w737.control* \
+    /home/tablet/.local/share/waydroid/data/system/package_cache/* 2>/dev/null || true
+  rm -f /run/w737-hw/wifi-setup.pause /var/lib/w737-wifi-seeded
+  sleep 2
+  systemctl start waydroid-container.service
+  chvt 1 >/dev/null 2>&1 || true
+  systemctl restart getty@tty1.service >/dev/null 2>&1 || true
+  for _i in $(seq 1 45); do
+    sleep 2
+    if waydroid status 2>/dev/null | grep -qE "Container:[[:space:]]+RUNNING"; then
+      if [[ "$(waydroid shell -- sh -c '[ "$(getprop sys.boot_completed | tr -d "\r\n")" = "1" ] && [ "$(cmd user is-user-unlocked 0 2>/dev/null | tr -d "\r\n")" = "true" ] && echo ok' 2>/dev/null || true)" == "ok" ]]; then
+        break
+      fi
+    fi
+  done
+}
+
 install_native_control_apk() {
   if ! waydroid status 2>/dev/null | grep -qi "RUNNING"; then
     if [[ "${MODE}" == "apk-only" ]]; then
@@ -223,7 +247,14 @@ install_native_control_apk() {
     PM_OUT="$(waydroid shell -- pm install -r -S "${APK_SZ}" < "${OUT_SYS_APK}" 2>&1 || true)"
     if [[ "${PM_OUT}" != *"Success"* ]]; then
       if [[ "${PKG_FLAGS}" == *"SYSTEM"* ]]; then
-        echo "System APK signature updated in ${OUT_SYS_APK}; restart Waydroid to load new /system/app APK cleanly."
+        if [[ "${MODE}" == "apk-only" ]]; then
+          echo "System APK signature updated in ${OUT_SYS_APK}; restarting Waydroid to load v4.0 cleanly..."
+          restart_waydroid_and_wait
+          VER_INFO="$(waydroid shell -- sh -c 'dumpsys package com.w737.control 2>/dev/null | grep -E "versionCode=|versionName=|codePath=" | head -n 3 | tr "\n" " "' | tr -d '\r' || true)"
+          echo "Loaded System W737Control.apk -> ${VER_INFO}"
+        else
+          echo "System APK signature updated in ${OUT_SYS_APK}; restart Waydroid to load new /system/app APK cleanly."
+        fi
       else
         echo "Existing APK signature differs or upgrade rejected (${PM_OUT%%$'\n'*}); clean-reinstalling com.w737.control..."
         waydroid shell -- sh -c 'cat > /data/local/tmp/W737Control.apk && chmod 0644 /data/local/tmp/W737Control.apk' < "${OUT_SYS_APK}"
@@ -254,7 +285,7 @@ install_native_control_apk() {
 }
 
 if [[ "${MODE}" == "apk-only" ]]; then
-  echo "=== [APK-ONLY] Upgrading Native W737Control.apk v3.0 & Quick Settings tiles ==="
+  echo "=== [APK-ONLY] Upgrading Native W737Control.apk v4.0 (Material You Settings) ==="
   install_native_control_apk
   print_native_status
   exit 0
@@ -1165,12 +1196,16 @@ def get_bt_devices() -> dict[str, object]:
             continue
         mac, name = parts[1], parts[2]
         _, info, _ = run_cmd(["bluetoothctl", "info", mac], timeout=4)
+        m_icon = re.search(r"Icon:\s*(\S+)", info)
+        m_bat = re.search(r"Battery Percentage:.*?\((\d+)\)", info)
         devices.append({
             "mac": mac,
             "name": name,
             "paired": mac in paired_macs,
             "bonded": "Bonded: yes" in info,
             "connected": "Connected: yes" in info,
+            "icon": m_icon.group(1) if m_icon else "",
+            "battery": int(m_bat.group(1)) if m_bat else -1,
         })
     devices.sort(key=lambda d: (not d["connected"], not d["paired"], d["name"].lower()))
     return {"powered": powered, "devices": devices}
@@ -2106,31 +2141,14 @@ for k, v in desired.items():
 p.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
 HALPROPS
 
-echo "=== [5/6] Staging System W737Control.apk v3.0 & Activating Native Wi-Fi / Bluetooth / HALs ==="
+echo "=== [5/6] Staging System W737Control.apk v4.0 & Activating Native Wi-Fi / Bluetooth / HALs ==="
 if ! stage_system_control_apk; then
   echo "WARNING: Could not download ${APK_URL}; keeping existing W737Control.apk if present" >&2
 fi
 
 if [[ "${RESTART_WAYDROID}" == "true" ]]; then
   echo "Restarting Waydroid container to activate Wi-Fi (phy0 netns), System Bluetooth Settings & C Backlight HAL..."
-  waydroid shell -- pm uninstall com.w737.control >/dev/null 2>&1 || true
-  waydroid session stop >/dev/null 2>&1 || true
-  systemctl stop waydroid-container.service >/dev/null 2>&1 || true
-  pkill -x cage 2>/dev/null || true
-  rm -rf /home/tablet/.local/share/waydroid/data/app/*/com.w737.control* /home/tablet/.local/share/waydroid/data/app/com.w737.control* 2>/dev/null || true
-  rm -f /run/w737-hw/wifi-setup.pause /var/lib/w737-wifi-seeded
-  sleep 2
-  systemctl start waydroid-container.service
-  chvt 1 >/dev/null 2>&1 || true
-  systemctl restart getty@tty1.service >/dev/null 2>&1 || true
-  for _i in $(seq 1 45); do
-    sleep 2
-    if waydroid status 2>/dev/null | grep -qE "Container:[[:space:]]+RUNNING"; then
-      if [[ "$(waydroid shell -- sh -c '[ "$(getprop sys.boot_completed | tr -d "\r\n")" = "1" ] && [ "$(cmd user is-user-unlocked 0 2>/dev/null | tr -d "\r\n")" = "true" ] && echo ok' 2>/dev/null || true)" == "ok" ]]; then
-        break
-      fi
-    fi
-  done
+  restart_waydroid_and_wait
 else
   rm -f /run/w737-hw/wifi-setup.pause
 fi
