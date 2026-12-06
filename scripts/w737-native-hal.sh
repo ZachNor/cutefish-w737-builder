@@ -1411,6 +1411,39 @@ def _configure_container_routing(lxc_pid: str, gw: str) -> None:
     _ensure_host_resolv_conf()
 
 
+def _restore_host_wifi() -> bool:
+    if not Path("/sys/class/net/wlan0").exists():
+        phy_dirs = sorted(Path("/sys/class/ieee80211").glob("phy*"))
+        if not phy_dirs:
+            return False
+        run_cmd(["iw", "phy", phy_dirs[0].name, "interface", "add", "wlan0", "type", "managed"], timeout=5)
+        if not Path("/sys/class/net/wlan0").exists():
+            return False
+    run_cmd(["ip", "route", "del", "default", "via", "192.168.240.112", "dev", "waydroid0"], timeout=4)
+    _, addr_out, _ = run_cmd(["ip", "-4", "-o", "addr", "show", "dev", "wlan0"], timeout=3)
+    if "inet " in addr_out:
+        return True
+    run_cmd(["rfkill", "unblock", "wifi"], timeout=4)
+    run_cmd(["nmcli", "radio", "wifi", "on"], timeout=4)
+    run_cmd(["nmcli", "dev", "set", "wlan0", "managed", "yes"], timeout=5)
+    run_cmd(["ip", "link", "set", "wlan0", "up"], timeout=4)
+    run_cmd(["nmcli", "dev", "wifi", "rescan", "ifname", "wlan0"], timeout=6)
+    s_ssid = ""
+    if WIFI_SEED_FILE.is_file():
+        try:
+            s_ssid = str(json.loads(WIFI_SEED_FILE.read_text(encoding="utf-8")).get("ssid", "")).strip()
+        except Exception:
+            s_ssid = ""
+    if s_ssid:
+        rc_c, _, _ = run_cmd(["nmcli", "con", "up", s_ssid], timeout=12)
+    else:
+        rc_c = 1
+    if rc_c != 0:
+        run_cmd(["nmcli", "dev", "connect", "wlan0"], timeout=12)
+    _, addr_out2, _ = run_cmd(["ip", "-4", "-o", "addr", "show", "dev", "wlan0"], timeout=3)
+    return "inet " in addr_out2
+
+
 def wifi_netns_loop() -> None:
     """Zero-fork event-driven WCN3990 phy0 netns bridge, routing health & media priority watcher."""
     global _CACHED_LXC_PID
@@ -1421,6 +1454,9 @@ def wifi_netns_loop() -> None:
     last_media_boost = 0.0
     boot_init_done = False
     moved_to_container = False
+    need_host_wifi = True
+    host_wifi_tries = 0
+    last_host_restore = 0.0
 
     while True:
         try:
@@ -1454,6 +1490,9 @@ def wifi_netns_loop() -> None:
                         rc_mv, _, _ = run_cmd(["iw", "phy", phy_name, "set", "netns", lxc_pid], timeout=6)
                         if rc_mv == 0:
                             moved_to_container = True
+                            need_host_wifi = True
+                            host_wifi_tries = 0
+                            last_host_restore = 0.0
                         else:
                             run_cmd(["nmcli", "dev", "set", "wlan0", "managed", "yes"], timeout=5)
                             time.sleep(10.0)
@@ -1475,6 +1514,9 @@ def wifi_netns_loop() -> None:
                         save_host_wifi_seed()
                         last_seed_save = now_m
                     moved_to_container = True
+                    need_host_wifi = True
+                    host_wifi_tries = 0
+                    last_host_restore = 0.0
                     if "eth0" in ifaces:
                         run_cmd(ns + ["sh", "-c", "ip link set eth0 down && ip link set eth0 name host0 && ip addr flush dev host0 && ip addr add 192.168.240.112/24 dev host0 && ip link set host0 up && ip link set lo up && ip route del default dev host0 2>/dev/null || true"], timeout=6)
 
@@ -1546,16 +1588,23 @@ def wifi_netns_loop() -> None:
             else:
                 _CACHED_LXC_PID = ""
                 _stop_ssh_relay()
-                if last_lxc_pid or moved_to_container:
+                if last_lxc_pid:
                     last_lxc_pid = ""
                     last_gw = ""
                     boot_init_done = False
-                    if Path("/sys/class/net/wlan0").exists():
+                    moved_to_container = True
+                    need_host_wifi = True
+                    host_wifi_tries = 0
+                    last_host_restore = 0.0
+                now_m = time.monotonic()
+                if need_host_wifi and host_wifi_tries < 12 and (now_m - last_host_restore) >= 3.0:
+                    last_host_restore = now_m
+                    host_wifi_tries += 1
+                    if _restore_host_wifi():
                         moved_to_container = False
-                        run_cmd(["ip", "route", "del", "default", "via", "192.168.240.112", "dev", "waydroid0"], timeout=4)
-                        run_cmd(["rfkill", "unblock", "wifi"], timeout=4)
-                        run_cmd(["nmcli", "dev", "set", "wlan0", "managed", "yes"], timeout=5)
-                        run_cmd(["nmcli", "dev", "connect", "wlan0"], timeout=15)
+                        need_host_wifi = False
+                    elif host_wifi_tries >= 12:
+                        need_host_wifi = False
         except Exception:
             pass
         time.sleep(2.0 if (boot_init_done and last_gw) else 0.5)
@@ -1604,13 +1653,13 @@ def get_wifi_status() -> dict[str, object]:
     if m_f:
         freq_mhz = int(m_f.group(1))
     _, ip_out, _ = run_cmd(["hostname", "-I"], timeout=4)
-    ips = [x for x in ip_out.split() if not x.startswith("192.168.240.") and ":" not in x]
+    ips = [x for x in ip_out.split() if not x.startswith(("192.168.240.", "10.0.3.")) and ":" not in x]
     return {
         "enabled": enabled,
         "state": state,
         "ssid": conn,
         "freq_mhz": freq_mhz,
-        "ip": ips[0] if ips else (ip_out.split()[0] if ip_out else ""),
+        "ip": ips[0] if ips else "",
     }
 
 
