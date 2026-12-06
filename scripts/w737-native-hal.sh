@@ -93,6 +93,27 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
+if [[ -z "${W737_LOG_TEE_ACTIVE:-}" ]]; then
+  export W737_LOG_TEE_ACTIVE=1
+  rm -f /var/log/w737-native-hal.log
+  exec > >(python3 -u -c '
+import os
+log_fd = os.open("/var/log/w737-native-hal.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+while True:
+    chunk = os.read(0, 4096)
+    if not chunk:
+        break
+    try:
+        os.write(log_fd, chunk)
+    except OSError:
+        pass
+    try:
+        os.write(1, chunk)
+    except OSError:
+        pass
+' ) 2>&1
+fi
+
 stage_system_control_apk() {
   local TMP_APK="/tmp/W737Control-native.apk"
   local LXC_PID=""
@@ -943,6 +964,10 @@ def _ensure_ssh_relay(lxc_pid: str) -> None:
         if prev_pid == lxc_pid and proc.poll() is None:
             return
         _stop_ssh_relay()
+    else:
+        _, ss_out, _ = run_cmd(ns + ["ss", "-tln"], timeout=3)
+        if ":22 " in ss_out:
+            return
 
     proc = subprocess.Popen(
         ["nsenter", "-t", lxc_pid, "-n", "/usr/bin/python3", "-c", SSH_RELAY_CODE],
@@ -1678,6 +1703,7 @@ After=systemd-tmpfiles-setup.service network.target NetworkManager.service bluet
 
 [Service]
 Type=simple
+KillMode=process
 ExecStart=/usr/local/sbin/w737-hw-daemon
 Restart=always
 RestartSec=2
