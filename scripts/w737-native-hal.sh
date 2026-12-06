@@ -46,6 +46,14 @@ CFG_FILE="/var/lib/waydroid/waydroid.cfg"
 PROP_FILE="/var/lib/waydroid/waydroid_base.prop"
 NODES_FILE="/var/lib/waydroid/lxc/waydroid/config_nodes"
 APK_URL="https://github.com/ZachNor/cutefish-w737-builder/releases/download/w737-control-latest/W737Control.apk"
+WV_A16_COMMIT="2433ecbade28441c0e6f5ae2efbf642821d376bf"
+WV_A16_URL="https://raw.githubusercontent.com/TheMuppets/proprietary_vendor_google_tangorpro/${WV_A16_COMMIT}/proprietary/vendor/apex/com.google.android.widevine-13130248.apex"
+WV_A16_SHA256="ba0e3533d48a4fccc6a63ba8ee7520cfacae83e0f9332c8b8e5659cab134c092"
+OUT_WV_BIN="${OVERLAY_VENDOR}/bin/hw/android.hardware.drm-service.widevine"
+OUT_WV_VINTF="${OVERLAY_VENDOR}/etc/vintf/manifest/manifest_android.hardware.drm-service.widevine.xml"
+OUT_WV_RC="${OVERLAY_VENDOR}/etc/init/android.hardware.drm-service.widevine.rc"
+OUT_WV_LIB64_DIR="${OVERLAY_VENDOR}/lib64/widevine"
+OUT_MEDIA_CODECS_XML="${OVERLAY_VENDOR}/etc/media_codecs.xml"
 
 print_native_status() {
   echo ""
@@ -66,6 +74,11 @@ print_native_status() {
   if [[ -r /sys/kernel/debug/clk/video_cc_venus_clk_src/clk_rate ]]; then
     echo "video_cc_venus_clk_src: $(cat /sys/kernel/debug/clk/video_cc_venus_clk_src/clk_rate 2>/dev/null || true) Hz"
   fi
+  if [[ -r /sys/module/venus_core/srcversion ]]; then
+    LIVE_VS="$(cat /sys/module/venus_core/srcversion 2>/dev/null || true)"
+    DISK_VS="$(modinfo -F srcversion venus_core 2>/dev/null || true)"
+    echo "venus_core srcversion: live=${LIVE_VS:-?} disk=${DISK_VS:-?}"
+  fi
   echo "5000000.gpu polling_interval: $(cat /sys/class/devfreq/5000000.gpu/polling_interval 2>/dev/null || echo unknown) ms"
   echo "Host net: $(ip -4 -br addr show 2>/dev/null | tr '\n' ';' || true)"
 
@@ -78,6 +91,8 @@ print_native_status() {
       echo "fake_wifi=$(getprop persist.waydroid.fake_wifi) media_vol_steps=$(getprop ro.config.media_vol_steps) device_provisioned=$(settings get global device_provisioned 2>/dev/null || true)"
       echo "SSH relay :22 listener: $(ss -tlnp 2>/dev/null | grep ":22 " || netstat -tln 2>/dev/null | grep ":22 " || true)"
       echo "ISupplicant check: $(service check android.hardware.wifi.supplicant.ISupplicant/default 2>/dev/null || true)"
+      echo "IDrmFactory/widevine: $(service check android.hardware.drm.IDrmFactory/widevine 2>/dev/null || true) PID=$(pidof android.hardware.drm-service.widevine 2>/dev/null || echo none)"
+      echo "ccodec=$(getprop debug.stagefright.ccodec) swcodec_PID=$(pidof mediaswcodec media.swcodec 2>/dev/null || echo none)"
       echo "Ignore-orientation-request: $(wm get-ignore-orientation-request 2>/dev/null | tr "\n" " " || true)"
       cmd wifi status 2>/dev/null | head -n 10 || true
       LPID=$(pidof android.hardware.light@2.0-service.waydroid 2>/dev/null || true)
@@ -185,7 +200,7 @@ sync_control_app_runtime() {
     EXCLUDE_PKGS="$(tr '\n' ' ' < /etc/w737-compat-exclude.txt | tr -cd 'A-Za-z0-9_. ')"
   fi
 
-  local ENABLE_PKGS="com.facebook.katana com.facebook.orca com.instagram.android com.ss.android.ugc.trill"
+  local ENABLE_PKGS="com.facebook.katana com.facebook.orca com.instagram.android com.ss.android.ugc.trill com.zhiliaoapp.musically com.zhiliaoapp.musically.go com.ss.android.ugc.aweme vn.tv360.tv"
   if [[ -f /var/lib/w737-free-orient-apps.txt ]]; then
     ENABLE_PKGS="$(tr '\n' ' ' < /var/lib/w737-free-orient-apps.txt | tr -cd 'A-Za-z0-9_. ') ${ENABLE_PKGS}"
   fi
@@ -198,6 +213,19 @@ sync_control_app_runtime() {
       settings put secure user_setup_complete 1 >/dev/null 2>&1 || true
       am force-stop com.android.settings >/dev/null 2>&1 || true
     fi
+    settings put secure voice_interaction_service "" >/dev/null 2>&1 || true
+    settings put global disable_window_blurs 1 >/dev/null 2>&1 || true
+    for svc in \
+      com.google.android.googlequicksearchbox/com.google.android.voiceinteraction.GsaVoiceInteractionService \
+      com.google.android.googlequicksearchbox/com.google.android.apps.gsa.hotword.hotworddetectionservice.GsaHotwordDetectionService \
+      com.google.android.googlequicksearchbox/com.google.android.apps.gsa.nga.engine.viss.NgaService \
+      com.google.android.googlequicksearchbox/com.google.android.apps.gsa.nowoverlayservice.DrawerOverlayService \
+      "com.google.android.googlequicksearchbox/com.google.android.apps.gsa.shared.util.keepalive.StandaloneKeepAlive\$KeepAliveService"; do
+      pm disable "$svc" >/dev/null 2>&1 || true
+    done
+    cmd appops set com.google.android.googlequicksearchbox RUN_IN_BACKGROUND ignore >/dev/null 2>&1 || true
+    cmd appops set com.google.android.googlequicksearchbox RUN_ANY_IN_BACKGROUND ignore >/dev/null 2>&1 || true
+    am force-stop com.google.android.googlequicksearchbox >/dev/null 2>&1 || true
     wm fixed-to-user-rotation disabled >/dev/null 2>&1 || wm fixed-to-user-rotation default >/dev/null 2>&1 || true
     wm set-ignore-orientation-request true >/dev/null 2>&1 || true
     settings put system accelerometer_rotation 1 >/dev/null 2>&1 || true
@@ -254,12 +282,29 @@ restart_waydroid_and_wait() {
     ip link set wlan0 down >/dev/null 2>&1 || true
   fi
   sleep 2
-  if [[ "${VENUS_RELOAD_NEEDED:-0}" == "1" ]]; then
-    modprobe -r venus_dec venus_enc venus_core >/dev/null 2>&1 || true
+  local LIVE_VS="" DISK_VS=""
+  LIVE_VS="$(cat /sys/module/venus_core/srcversion 2>/dev/null || true)"
+  DISK_VS="$(modinfo -F srcversion venus_core 2>/dev/null || true)"
+  if [[ "${VENUS_RELOAD_NEEDED:-0}" == "1" ]] || [[ -n "${LIVE_VS}" && -n "${DISK_VS}" && "${LIVE_VS}" != "${DISK_VS}" ]]; then
+    for _vr in 1 2 3 4 5 6; do
+      rmmod venus_dec >/dev/null 2>&1 || modprobe -r venus_dec >/dev/null 2>&1 || true
+      rmmod venus_enc >/dev/null 2>&1 || modprobe -r venus_enc >/dev/null 2>&1 || true
+      rmmod venus_core >/dev/null 2>&1 || modprobe -r venus_core >/dev/null 2>&1 || true
+      if [[ ! -d /sys/module/venus_core ]]; then
+        break
+      fi
+      sleep 0.5
+    done
     modprobe venus_core >/dev/null 2>&1 || true
     modprobe venus_dec >/dev/null 2>&1 || true
     modprobe venus_enc >/dev/null 2>&1 || true
     chmod 0666 /dev/video12 /dev/video13 >/dev/null 2>&1 || true
+    LIVE_VS="$(cat /sys/module/venus_core/srcversion 2>/dev/null || true)"
+    if [[ -n "${LIVE_VS}" && -n "${DISK_VS}" && "${LIVE_VS}" == "${DISK_VS}" ]]; then
+      echo "Activated 533MHz venus_core live in kernel RAM (srcversion=${DISK_VS})"
+    else
+      echo "WARNING: Old venus_core (live=${LIVE_VS:-?}, disk=${DISK_VS:-?}) still active in kernel RAM; run 'sudo reboot' once to activate 533MHz Venus OPP." >&2
+    fi
     VENUS_RELOAD_NEEDED=0
   fi
   systemctl start waydroid-container.service
@@ -376,13 +421,18 @@ if [[ "${MODE}" == "rollback" ]]; then
     /etc/systemd/user/pipewire-pulse.service.d/w737-rt.conf \
     "${OUT_LIGHT_SO}" "${OUT_LIGHT_RC}" "${OUT_VOL_XML}" \
     "${OUT_SUPP_VINTF}" "${OUT_SUPP_RC}" "${OUT_WPA_CONF}" \
+    "${OUT_MEDIA_CODECS_XML}" \
+    "${OUT_WV_BIN}" "${OUT_WV_VINTF}" "${OUT_WV_RC}" \
+    "${OVERLAY_VENDOR}/lib64/libaconfig_storage_read_api_cc.so" \
+    "${OVERLAY_VENDOR}/lib64/wv_media_drm_flags_c_lib.so" \
     "${RW_VENDOR}/lib64/libw737_light_fix.so" \
     "${RW_VENDOR}/etc/init/android.hardware.light@2.0-service.waydroid.rc" \
     "${RW_VENDOR}/etc/audio_policy_volumes.xml" \
+    "${RW_VENDOR}/etc/media_codecs.xml" \
     "${RW_VENDOR}/etc/vintf/manifest/android.hardware.wifi.supplicant.xml" \
     "${RW_VENDOR}/etc/init/android.hardware.wifi.supplicant-service.rc" \
     "${RW_VENDOR}/etc/wifi/wpa_supplicant.conf"
-  rm -rf /run/w737-hw "${OVERLAY_SYSTEM}/app/W737Control" "${RW_SYSTEM}/app/W737Control"
+  rm -rf /run/w737-hw "${OVERLAY_SYSTEM}/app/W737Control" "${RW_SYSTEM}/app/W737Control" "${OUT_WV_LIB64_DIR}" "${RW_VENDOR}/lib64/widevine"
   ip route del default via 192.168.240.112 dev waydroid0 >/dev/null 2>&1 || true
   rfkill unblock wifi >/dev/null 2>&1 || true
   nmcli dev set wlan0 managed yes >/dev/null 2>&1 || true
@@ -548,6 +598,10 @@ DEFAULT_ORIENT_APPS = (
     "com.facebook.orca",
     "com.instagram.android",
     "com.ss.android.ugc.trill",
+    "com.zhiliaoapp.musically",
+    "com.zhiliaoapp.musically.go",
+    "com.ss.android.ugc.aweme",
+    "vn.tv360.tv",
 )
 ORIENT_ENABLE_FLAGS = ("174042936", "254631730", "273509367", "310816437")
 ORIENT_RESET_FLAGS = ("OVERRIDE_MIN_ASPECT_RATIO", "265464455", "265451093", "265452344", "255940284", "181136395")
@@ -560,6 +614,7 @@ _SUBSCRIBERS: list[object] = []
 _SUPPRESS_SINK_UNTIL = 0.0
 _LAST_PUSHED_VOL: tuple[int, bool] | None = None
 _SSH_RELAY_PROC: tuple[str, subprocess.Popen[bytes]] | None = None
+_CACHED_LXC_PID: str = ""
 
 SSH_RELAY_CODE = """
 import fcntl
@@ -942,6 +997,9 @@ def audio_watch_loop() -> None:
 
 
 def get_waydroid_pid() -> str:
+    global _CACHED_LXC_PID
+    if _CACHED_LXC_PID and Path(f"/proc/{_CACHED_LXC_PID}/ns/net").exists():
+        return _CACHED_LXC_PID
     for cmd in (
         ["lxc-info", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "-pH"],
         ["lxc-info", "-n", "waydroid", "-pH"],
@@ -949,8 +1007,46 @@ def get_waydroid_pid() -> str:
         rc, out, _ = run_cmd(cmd, timeout=4)
         pid = out.strip()
         if rc == 0 and pid.isdigit() and int(pid) > 1:
+            _CACHED_LXC_PID = pid
             return pid
+    _CACHED_LXC_PID = ""
     return ""
+
+
+def _netns_state(lxc_pid: str, proc_root: Path | None = None) -> tuple[set[str], str]:
+    base = proc_root if proc_root is not None else Path(f"/proc/{lxc_pid}/net")
+    ifaces: set[str] = set()
+    gw = ""
+    try:
+        for ln in (base / "dev").read_text(encoding="utf-8", errors="ignore").splitlines()[2:]:
+            if ":" in ln:
+                ifaces.add(ln.split(":", 1)[0].strip())
+    except OSError:
+        return set(), ""
+    try:
+        for ln in (base / "route").read_text(encoding="utf-8", errors="ignore").splitlines()[1:]:
+            cols = ln.split()
+            if len(cols) >= 4 and cols[0] == "wlan0" and cols[1] == "00000000" and cols[2] != "00000000":
+                gw = socket.inet_ntoa(struct.pack("<I", int(cols[2], 16)))
+                break
+    except (OSError, ValueError, struct.error):
+        pass
+    return ifaces, gw
+
+
+def _host0_needs_repair(lxc_pid: str) -> bool:
+    try:
+        if "192.168.240.112" not in Path(f"/proc/{lxc_pid}/net/fib_trie").read_text(encoding="utf-8", errors="ignore"):
+            return True
+    except OSError:
+        return True
+    try:
+        rc_txt = RESOLV_CONF_PATH.read_text(encoding="utf-8") if RESOLV_CONF_PATH.is_file() else ""
+        if not any(ln.strip() == "nameserver 1.1.1.1" for ln in rc_txt.splitlines()):
+            return True
+    except OSError:
+        return True
+    return False
 
 
 def map_nm_security(key_mgmt: str) -> str:
@@ -1166,12 +1262,29 @@ def boost_waydroid_media_pipeline() -> None:
             gpu_poll.write_text("10\n", encoding="utf-8")
     except OSError:
         pass
+    for pol in ("policy0", "policy4"):
+        for attr, val in (("up_rate_limit_us", "500\n"), ("down_rate_limit_us", "20000\n")):
+            try:
+                sf = Path(f"/sys/devices/system/cpu/cpufreq/{pol}/schedutil/{attr}")
+                if sf.is_file():
+                    sf.write_text(val, encoding="utf-8")
+            except OSError:
+                pass
     try:
         host_pid_ns = os.readlink("/proc/1/ns/pid")
     except OSError:
         return
     all_cpus = set(range(os.cpu_count() or 8))
-    targets = (b"media.c2", b"v4l2", b"surfaceflinger", b"graphics.composer", b"audioserver")
+    targets = (
+        b"media.c2",
+        b"v4l2",
+        b"surfaceflinger",
+        b"graphics.composer",
+        b"audioserver",
+        b"drm-service.widevine",
+        b"mediaswcodec",
+        b"media.swcodec",
+    )
     try:
         entries = list(Path("/proc").iterdir())
     except OSError:
@@ -1182,6 +1295,11 @@ def boost_waydroid_media_pipeline() -> None:
         try:
             pid = int(p.name)
             if os.readlink(p / "ns" / "pid") == host_pid_ns:
+                try:
+                    if (p / "comm").read_text(encoding="utf-8", errors="ignore").strip() == "cage":
+                        os.setpriority(os.PRIO_PROCESS, pid, -15)
+                except OSError:
+                    pass
                 continue
             raw_cmd = (p / "cmdline").read_bytes()
             if not raw_cmd:
@@ -1197,6 +1315,25 @@ def boost_waydroid_media_pipeline() -> None:
                     pass
         except OSError:
             continue
+
+
+def quiet_gsa_crash_loop() -> None:
+    """Stop com.google.android.googlequicksearchbox voice/hotword 9s crash-respawn loop freeing ~350MB RAM."""
+    cmd = (
+        'settings put secure voice_interaction_service ""; '
+        'settings put global disable_window_blurs 1; '
+        'for svc in '
+        'com.google.android.googlequicksearchbox/com.google.android.voiceinteraction.GsaVoiceInteractionService '
+        'com.google.android.googlequicksearchbox/com.google.android.apps.gsa.hotword.hotworddetectionservice.GsaHotwordDetectionService '
+        'com.google.android.googlequicksearchbox/com.google.android.apps.gsa.nga.engine.viss.NgaService '
+        'com.google.android.googlequicksearchbox/com.google.android.apps.gsa.nowoverlayservice.DrawerOverlayService '
+        '"com.google.android.googlequicksearchbox/com.google.android.apps.gsa.shared.util.keepalive.StandaloneKeepAlive\\$KeepAliveService"; do '
+        'pm disable "$svc" >/dev/null 2>&1 || true; done; '
+        'cmd appops set com.google.android.googlequicksearchbox RUN_IN_BACKGROUND ignore >/dev/null 2>&1 || true; '
+        'cmd appops set com.google.android.googlequicksearchbox RUN_ANY_IN_BACKGROUND ignore >/dev/null 2>&1 || true; '
+        'am force-stop com.google.android.googlequicksearchbox >/dev/null 2>&1 || true'
+    )
+    run_cmd(["waydroid", "shell", "--", "sh", "-c", cmd], timeout=10)
 
 
 def _configure_container_routing(lxc_pid: str, gw: str) -> None:
@@ -1235,10 +1372,12 @@ def _configure_container_routing(lxc_pid: str, gw: str) -> None:
 
 
 def wifi_netns_loop() -> None:
-    """Move WCN3990 phy0 into Waydroid netns when running and restore wlan0 to host on stop."""
+    """Zero-fork event-driven WCN3990 phy0 netns bridge, routing health & media priority watcher."""
+    global _CACHED_LXC_PID
     last_lxc_pid = ""
     last_gw = ""
-    last_route_sync = 0.0
+    last_seed_save = 0.0
+    last_repair_chk = 0.0
     last_media_boost = 0.0
     boot_init_done = False
     moved_to_container = False
@@ -1254,7 +1393,8 @@ def wifi_netns_loop() -> None:
                 if lxc_pid != last_lxc_pid:
                     last_lxc_pid = lxc_pid
                     last_gw = ""
-                    last_route_sync = 0.0
+                    last_seed_save = 0.0
+                    last_repair_chk = 0.0
                     last_media_boost = 0.0
                     boot_init_done = False
 
@@ -1262,6 +1402,7 @@ def wifi_netns_loop() -> None:
                 host_wlan = Path("/sys/class/net/wlan0")
                 if host_wlan.exists():
                     save_host_wifi_seed()
+                    last_seed_save = time.monotonic()
                     try:
                         phy_name = (host_wlan / "phy80211" / "name").read_text(encoding="utf-8").strip()
                     except OSError:
@@ -1278,14 +1419,19 @@ def wifi_netns_loop() -> None:
                             time.sleep(10.0)
                             continue
 
-                rc_w, _, _ = run_cmd(ns + ["ip", "link", "show", "wlan0"], timeout=3)
-                if rc_w == 0:
-                    save_host_wifi_seed()
+                ifaces, gw = _netns_state(lxc_pid)
+                if not ifaces:
+                    rc_w, _, _ = run_cmd(ns + ["ip", "link", "show", "wlan0"], timeout=3)
+                    if rc_w == 0:
+                        ifaces.add("wlan0")
+                if "wlan0" in ifaces:
+                    now_m = time.monotonic()
+                    if not WIFI_SEED_FILE.is_file() or (now_m - last_seed_save) >= 120.0:
+                        save_host_wifi_seed()
+                        last_seed_save = now_m
                     moved_to_container = True
-                    rc_e, _, _ = run_cmd(ns + ["ip", "link", "show", "eth0"], timeout=3)
-                    if rc_e == 0:
+                    if "eth0" in ifaces:
                         run_cmd(ns + ["sh", "-c", "ip link set eth0 down && ip link set eth0 name host0 && ip addr flush dev host0 && ip addr add 192.168.240.112/24 dev host0 && ip link set host0 up && ip link set lo up && ip route del default dev host0 2>/dev/null || true"], timeout=6)
-                    _ensure_ssh_relay(lxc_pid)
 
                     if not boot_init_done:
                         rc_bc, bc_out, _ = run_cmd(
@@ -1302,6 +1448,7 @@ def wifi_netns_loop() -> None:
                                 )
                             run_cmd(["waydroid", "shell", "--", "settings", "put", "global", "wifi_scan_always_enabled", "0"], timeout=5)
                             sync_android_free_orientation()
+                            quiet_gsa_crash_loop()
                             boost_waydroid_media_pipeline()
                             last_media_boost = time.monotonic()
                             run_cmd(
@@ -1335,19 +1482,23 @@ def wifi_netns_loop() -> None:
                                 except OSError:
                                     pass
 
-                    _, r_out, _ = run_cmd(ns + ["ip", "-4", "route", "show", "table", "all", "dev", "wlan0"], timeout=4)
-                    m_gw = re.search(r"default\s+via\s+(\d+\.\d+\.\d+\.\d+)", r_out)
-                    if m_gw:
-                        gw = m_gw.group(1)
-                        now_m = time.monotonic()
-                        if gw != last_gw or (now_m - last_route_sync) >= 5.0:
+                    relay_dead = (_SSH_RELAY_PROC is None) or (_SSH_RELAY_PROC[0] != lxc_pid) or (_SSH_RELAY_PROC[1].poll() is not None)
+                    if gw:
+                        need_repair = False
+                        if (now_m - last_repair_chk) >= 60.0:
+                            last_repair_chk = now_m
+                            need_repair = _host0_needs_repair(lxc_pid)
+                        if gw != last_gw or relay_dead or need_repair:
                             _configure_container_routing(lxc_pid, gw)
                             last_gw = gw
-                            last_route_sync = now_m
-                        if (now_m - last_media_boost) >= 30.0:
-                            boost_waydroid_media_pipeline()
-                            last_media_boost = now_m
+                            last_repair_chk = now_m
+                    elif relay_dead:
+                        _ensure_ssh_relay(lxc_pid)
+                    if (now_m - last_media_boost) >= 30.0:
+                        boost_waydroid_media_pipeline()
+                        last_media_boost = now_m
             else:
+                _CACHED_LXC_PID = ""
                 _stop_ssh_relay()
                 if last_lxc_pid or moved_to_container:
                     last_lxc_pid = ""
@@ -1361,7 +1512,7 @@ def wifi_netns_loop() -> None:
                         run_cmd(["nmcli", "dev", "connect", "wlan0"], timeout=15)
         except Exception:
             pass
-        time.sleep(0.5)
+        time.sleep(2.0 if (boot_init_done and last_gw) else 0.5)
 
 
 def get_wifi_status() -> dict[str, object]:
@@ -2534,38 +2685,85 @@ if [[ -f "${NODES_FILE}" ]]; then
 fi
 
 touch "${PROP_FILE}"
-python3 - "${PROP_FILE}" << 'HALPROPS'
+PROP_TARGETS=("${PROP_FILE}")
+if [[ -f /var/lib/waydroid/waydroid.prop ]]; then
+  PROP_TARGETS+=("/var/lib/waydroid/waydroid.prop")
+fi
+python3 - "${PROP_TARGETS[@]}" << 'HALPROPS'
 from pathlib import Path
 import sys
 
-p = Path(sys.argv[1])
-lines = p.read_text(encoding="utf-8").splitlines() if p.is_file() else []
-desired = {
+desired_base = {
     "ro.config.media_vol_steps": "25",
 }
-remove_keys = {"persist.waydroid.fake_wifi"}
-out = []
-seen = set()
-for ln in lines:
-    if "=" in ln and not ln.lstrip().startswith("#"):
-        k = ln.split("=", 1)[0].strip()
-        if k in remove_keys:
-            continue
-        if k in desired:
-            out.append(f"{k}={desired[k]}")
-            seen.add(k)
-            continue
-    out.append(ln)
-for k, v in desired.items():
-    if k not in seen:
-        out.append(f"{k}={v}")
-p.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
+remove_keys = {"persist.waydroid.fake_wifi", "debug.stagefright.ccodec"}
+for idx, p_str in enumerate(sys.argv[1:]):
+    p = Path(p_str)
+    lines = p.read_text(encoding="utf-8").splitlines() if p.is_file() else []
+    desired = desired_base if idx == 0 else {}
+    out = []
+    seen = set()
+    for ln in lines:
+        if "=" in ln and not ln.lstrip().startswith("#"):
+            k = ln.split("=", 1)[0].strip()
+            if k in remove_keys:
+                continue
+            if k in desired:
+                out.append(f"{k}={desired[k]}")
+                seen.add(k)
+                continue
+        out.append(ln)
+    for k, v in desired.items():
+        if k not in seen:
+            out.append(f"{k}={v}")
+    p.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
 HALPROPS
 
 # Remove stale Android 13 software VP9 override so c2.v4l2 hardware decode stays primary
 rm -f \
   "${OVERLAY_VENDOR}/etc/media_codecs_google_video.xml" \
   "${RW_VENDOR}/etc/media_codecs_google_video.xml"
+
+# Restore A16 swcodec (xHE-AAC audio + VP8 + 720p-capped AV1) alongside primary c2.v4l2 hardware decode
+mkdir -p "$(dirname "${OUT_MEDIA_CODECS_XML}")"
+rm -f "${RW_VENDOR}/etc/media_codecs.xml"
+cat << 'MEDIACODECSXML' > "${OUT_MEDIA_CODECS_XML}.tmp"
+<?xml version="1.0" encoding="utf-8" ?>
+<MediaCodecs>
+    <Settings>
+        <Setting name="max-video-encoder-input-buffers" value="12" />
+    </Settings>
+
+    <Include href="media_codecs_v4l2_c2_video.xml" />
+    <Include href="media_codecs_google_audio.xml" />
+    <Include href="media_codecs_google_telephony.xml" />
+    <Include href="media_codecs_google_video.xml" />
+
+    <Decoders>
+        <MediaCodec name="c2.android.vp8.decoder" type="video/x-vnd.on2.vp8" rank="512">
+            <Limit name="size" min="2x2" max="1920x1080" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="block-count" range="1-8160" />
+            <Limit name="blocks-per-second" range="1-489600" />
+            <Limit name="bitrate" range="1-40000000" />
+            <Feature name="adaptive-playback" />
+        </MediaCodec>
+        <MediaCodec name="c2.android.av1-dav1d.decoder" type="video/av01" rank="512">
+            <Limit name="size" min="2x2" max="1280x720" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="block-count" range="1-3680" />
+            <Limit name="blocks-per-second" range="1-220800" />
+            <Limit name="bitrate" range="1-20000000" />
+            <Feature name="adaptive-playback" />
+        </MediaCodec>
+    </Decoders>
+</MediaCodecs>
+MEDIACODECSXML
+chmod 0644 "${OUT_MEDIA_CODECS_XML}.tmp"
+chown root:root "${OUT_MEDIA_CODECS_XML}.tmp"
+mv -f "${OUT_MEDIA_CODECS_XML}.tmp" "${OUT_MEDIA_CODECS_XML}"
 
 # Ensure c2.v4l2 hardware decoders omit adaptive-playback (avoids DRC EBUSY -> 480p action.sfr fallback)
 OUT_C2_XML="${OVERLAY_VENDOR}/etc/media_codecs_v4l2_c2_video.xml"
@@ -2594,6 +2792,127 @@ fi
 if [[ -w /sys/class/devfreq/5000000.gpu/polling_interval ]]; then
   echo 10 > /sys/class/devfreq/5000000.gpu/polling_interval 2>/dev/null || true
 fi
+
+install_a16_widevine_l3_overlay() {
+  local need_wv=1
+  if [[ -s "${OUT_WV_BIN}" && -s "${OVERLAY_VENDOR}/lib64/wv_media_drm_flags_c_lib.so" && -s "${OUT_WV_VINTF}" && -s "${OUT_WV_RC}" ]]; then
+    if readelf -h "${OUT_WV_BIN}" 2>/dev/null | grep -q "AArch64" && grep -q "LD_LIBRARY_PATH /vendor/lib64/widevine:/vendor/lib64" "${OUT_WV_RC}" 2>/dev/null; then
+      need_wv=0
+    fi
+  fi
+
+  if [[ "${need_wv}" == "1" ]]; then
+    echo "Installing Android 16 64-bit Widevine L3 AIDL DRM HAL (for TV360 & DRM apps)..."
+    local apex_zip="${BUILD_DIR}/widevine-a16.apex"
+    local payload_img="${BUILD_DIR}/widevine_payload.img"
+    local mnt_wv=""
+    local lxc_pid=""
+    rm -f "${apex_zip}" "${payload_img}"
+    if [[ ! -d /sys/class/net/wlan0 ]]; then
+      lxc_pid="$(lxc-info -P /var/lib/waydroid/lxc -n waydroid -pH 2>/dev/null | tr -d '[:space:]' || true)"
+    fi
+    if [[ -n "${lxc_pid}" && "${lxc_pid}" != "0" ]]; then
+      nsenter -t "${lxc_pid}" -n curl -fsSL --retry 3 "${WV_A16_URL}" -o "${apex_zip}" 2>/dev/null || true
+    fi
+    if [[ ! -s "${apex_zip}" ]]; then
+      if ! curl -fsSL --retry 3 "${WV_A16_URL}" -o "${apex_zip}"; then
+        echo "WARNING: Could not download Android 16 Widevine APEX; skipping Widevine L3 overlay" >&2
+        return 0
+      fi
+    fi
+    if ! echo "${WV_A16_SHA256}  ${apex_zip}" | sha256sum -c -; then
+      echo "WARNING: Android 16 Widevine APEX SHA-256 mismatch; skipping Widevine L3 overlay" >&2
+      rm -f "${apex_zip}"
+      return 0
+    fi
+    python3 - "${apex_zip}" "${payload_img}" << 'EXWVPAYLOAD'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    with open(sys.argv[2], "wb") as out:
+        out.write(zf.read("apex_payload.img"))
+EXWVPAYLOAD
+    mnt_wv="$(mktemp -d /tmp/w737-wvmnt.XXXXXX)"
+    if mount -o ro,loop "${payload_img}" "${mnt_wv}" 2>/dev/null; then
+      rm -rf \
+        "${OVERLAY_VENDOR}/lib/libwvaidl.so" \
+        "${OVERLAY_VENDOR}/lib64/libwvaidl.so" \
+        "${OVERLAY_VENDOR}/bin/move_widevine_data.sh" \
+        "${OUT_WV_LIB64_DIR}" \
+        "${RW_VENDOR}/bin/hw/android.hardware.drm-service.widevine" \
+        "${RW_VENDOR}/etc/vintf/manifest/manifest_android.hardware.drm-service.widevine.xml" \
+        "${RW_VENDOR}/etc/init/android.hardware.drm-service.widevine.rc" \
+        "${RW_VENDOR}/lib64/widevine" \
+        "${RW_VENDOR}/lib64/libaconfig_storage_read_api_cc.so" \
+        "${RW_VENDOR}/lib64/wv_media_drm_flags_c_lib.so"
+      mkdir -p "$(dirname "${OUT_WV_BIN}")" "$(dirname "${OUT_WV_VINTF}")" "$(dirname "${OUT_WV_RC}")" "${OUT_WV_LIB64_DIR}" "${OVERLAY_VENDOR}/lib64"
+      cp -f "${mnt_wv}/bin/hw/android.hardware.drm-service.widevine" "${OUT_WV_BIN}"
+      chmod 0755 "${OUT_WV_BIN}"
+      chown root:root "${OUT_WV_BIN}"
+      for so in "${mnt_wv}"/lib64/*.so; do
+        [[ -f "${so}" ]] || continue
+        base_so="$(basename "${so}")"
+        if [[ "${base_so}" == "liboemcrypto.so" ]]; then
+          continue
+        fi
+        cp -f "${so}" "${OUT_WV_LIB64_DIR}/${base_so}"
+        chmod 0644 "${OUT_WV_LIB64_DIR}/${base_so}"
+        chown root:root "${OUT_WV_LIB64_DIR}/${base_so}"
+      done
+      for extra_so in libaconfig_storage_read_api_cc.so wv_media_drm_flags_c_lib.so; do
+        if [[ -f "${mnt_wv}/lib64/${extra_so}" ]]; then
+          cp -f "${mnt_wv}/lib64/${extra_so}" "${OVERLAY_VENDOR}/lib64/${extra_so}"
+          chmod 0644 "${OVERLAY_VENDOR}/lib64/${extra_so}"
+          chown root:root "${OVERLAY_VENDOR}/lib64/${extra_so}"
+        fi
+      done
+      umount "${mnt_wv}" >/dev/null 2>&1 || true
+      cat << 'WVA16VINTF' > "${OUT_WV_VINTF}"
+<manifest version="1.0" type="device">
+    <hal format="aidl">
+        <name>android.hardware.drm</name>
+        <version>1</version>
+        <fqname>IDrmFactory/widevine</fqname>
+    </hal>
+</manifest>
+WVA16VINTF
+      chmod 0644 "${OUT_WV_VINTF}"
+      chown root:root "${OUT_WV_VINTF}"
+
+      cat << 'WVA16RC' > "${OUT_WV_RC}"
+on post-fs-data
+    mkdir /data/vendor/mediadrm 0770 media mediadrm
+
+on property:init.svc.mediadrm=running
+    mkdir /data/vendor/mediadrm 0770 media mediadrm
+
+service vendor.drm-widevine-hal /vendor/bin/hw/android.hardware.drm-service.widevine
+    interface aidl android.hardware.drm.IDrmFactory/widevine
+    class hal
+    user media
+    group media mediadrm drmrpc system
+    setenv LD_LIBRARY_PATH /vendor/lib64/widevine:/vendor/lib64
+WVA16RC
+      chmod 0644 "${OUT_WV_RC}"
+      chown root:root "${OUT_WV_RC}"
+      echo "Installed Android 16 64-bit Widevine L3 AIDL HAL into ${OVERLAY_VENDOR}"
+    else
+      echo "WARNING: Could not loop-mount ${payload_img}; skipping Widevine L3 overlay" >&2
+    fi
+    rmdir "${mnt_wv}" >/dev/null 2>&1 || true
+    rm -f "${apex_zip}" "${payload_img}"
+  else
+    echo "Android 16 64-bit Widevine L3 AIDL HAL already staged"
+  fi
+
+  local wd
+  for wd in /home/tablet/.local/share/waydroid/data /var/lib/waydroid/data; do
+    if [[ -d "${wd}/vendor" ]]; then
+      mkdir -p "${wd}/vendor/mediadrm"
+      chown 1013:1031 "${wd}/vendor/mediadrm" 2>/dev/null || true
+      chmod 0770 "${wd}/vendor/mediadrm" 2>/dev/null || true
+    fi
+  done
+}
 
 upgrade_venus_1440p60_live_opp() {
   local vdec="/usr/src/gb2-venus-1.0/venus/vdec.c"
@@ -2700,6 +3019,7 @@ PATCHVENUSLIVE
 }
 
 upgrade_venus_1440p60_live_opp
+install_a16_widevine_l3_overlay
 
 echo "=== [5/6] Staging System W737Control.apk v4.1 & Activating Native Wi-Fi / Bluetooth / HALs ==="
 if ! stage_system_control_apk; then
