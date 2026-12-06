@@ -66,6 +66,7 @@ print_native_status() {
       echo "fake_wifi=$(getprop persist.waydroid.fake_wifi) media_vol_steps=$(getprop ro.config.media_vol_steps) device_provisioned=$(settings get global device_provisioned 2>/dev/null || true)"
       echo "SSH relay :22 listener: $(ss -tlnp 2>/dev/null | grep ":22 " || netstat -tln 2>/dev/null | grep ":22 " || true)"
       echo "ISupplicant check: $(service check android.hardware.wifi.supplicant.ISupplicant/default 2>/dev/null || true)"
+      echo "Ignore-orientation-request: $(wm get-ignore-orientation-request 2>/dev/null | tr "\n" " " || true)"
       cmd wifi status 2>/dev/null | head -n 10 || true
       LPID=$(pidof android.hardware.light@2.0-service.waydroid 2>/dev/null || true)
       if [ -n "$LPID" ]; then
@@ -133,12 +134,48 @@ sync_control_app_runtime() {
     " >/dev/null 2>&1 || true
   fi
 
+  local EXCLUDE_PKGS=""
+  if [[ -f /etc/w737-compat-exclude.txt ]]; then
+    EXCLUDE_PKGS="$(tr '\n' ' ' < /etc/w737-compat-exclude.txt | tr -cd 'A-Za-z0-9_. ')"
+  fi
+
+  local ENABLE_PKGS="com.facebook.katana com.facebook.orca com.instagram.android com.ss.android.ugc.trill"
+  if [[ -f /var/lib/w737-free-orient-apps.txt ]]; then
+    ENABLE_PKGS="$(tr '\n' ' ' < /var/lib/w737-free-orient-apps.txt | tr -cd 'A-Za-z0-9_. ') ${ENABLE_PKGS}"
+  fi
+
   waydroid shell -- sh -c '
+    EXCL=" $1 "
+    ENLIST="$2"
     if [ "$(settings get global device_provisioned 2>/dev/null | tr -d "\r\n")" != "1" ]; then
       settings put global device_provisioned 1 >/dev/null 2>&1 || true
       settings put secure user_setup_complete 1 >/dev/null 2>&1 || true
       am force-stop com.android.settings >/dev/null 2>&1 || true
     fi
+    wm fixed-to-user-rotation disabled >/dev/null 2>&1 || wm fixed-to-user-rotation default >/dev/null 2>&1 || true
+    wm set-ignore-orientation-request true >/dev/null 2>&1 || true
+    settings put system accelerometer_rotation 1 >/dev/null 2>&1 || true
+    for pkg in $(pm list packages -3 2>/dev/null | sed "s/^package://" | tr -d "\r"); do
+      [ "$pkg" = "com.w737.control" ] && continue
+      case "$EXCL" in
+        *" $pkg "*) continue ;;
+      esac
+      for r in OVERRIDE_MIN_ASPECT_RATIO 265464455 265451093 265452344 255940284 181136395; do
+        cmd activity compat reset --no-kill "$r" "$pkg" >/dev/null 2>&1 || true
+      done
+    done
+    for pkg in $ENLIST; do
+      [ -z "$pkg" ] && continue
+      case "$EXCL" in
+        *" $pkg "*) continue ;;
+      esac
+      if pm path "$pkg" >/dev/null 2>&1; then
+        for f in 174042936 254631730 273509367 310816437; do
+          cmd activity compat enable --no-kill "$f" "$pkg" >/dev/null 2>&1 || true
+        done
+        am force-stop "$pkg" >/dev/null 2>&1 || true
+      fi
+    done
     if [ -d /sys/class/net/wlan0 ]; then
       cmd statusbar remove-tile com.w737.control/com.w737.control.WifiTileService >/dev/null 2>&1 || true
     else
@@ -152,7 +189,7 @@ sync_control_app_runtime() {
     cmd appops set com.w737.control RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
     am force-stop com.w737.control >/dev/null 2>&1 || true
     am start-foreground-service -n com.w737.control/.BrightnessSyncService >/dev/null 2>&1 || am startservice -n com.w737.control/.BrightnessSyncService >/dev/null 2>&1 || true
-  ' >/dev/null 2>&1 || true
+  ' _ "${EXCLUDE_PKGS}" "${ENABLE_PKGS}" >/dev/null 2>&1 || true
 }
 
 install_native_control_apk() {
@@ -313,6 +350,66 @@ BTNSTRIP
   systemctl restart w737-button-daemon.service >/dev/null 2>&1 || true
 fi
 
+# Upgrade w737-battery-sync compat flags to Android 16 v4 (310816437 USER orientation; reset 265451093 NOSENSOR & min-aspect locks)
+if [[ -f /usr/local/sbin/w737-battery-sync ]]; then
+  python3 - /usr/local/sbin/w737-battery-sync << 'BATSYNCFIX'
+from pathlib import Path
+import py_compile
+import re
+import sys
+
+p = Path(sys.argv[1])
+src = p.read_text(encoding="utf-8")
+
+new_state = 'COMPAT_STATE = Path("/var/lib/waydroid/.w737-compat-applied-v4")'
+src, n_state = re.subn(r'COMPAT_STATE\s*=\s*Path\("[^"]+"\)', new_state, src, count=1)
+assert n_state == 1, f"COMPAT_STATE not found in {p}"
+
+new_flags = '''COMPAT_FLAGS = (
+    "174042936",
+    "254631730",
+    "273509367",
+    "310816437",
+)'''
+src, n_flags = re.subn(r"COMPAT_FLAGS\s*=\s*\([^)]*\)", new_flags, src, count=1, flags=re.S)
+assert n_flags == 1, f"COMPAT_FLAGS not found in {p}"
+
+new_loop = '''    for i in range(0, len(new_pkgs), 6):
+        chunk = new_pkgs[i:i + 6]
+        cmds = [
+            f"cmd activity compat enable --no-kill {flag} {pkg}"
+            for pkg in chunk
+            for flag in COMPAT_FLAGS
+        ] + [
+            f"cmd activity compat reset --no-kill {rflag} {pkg}"
+            for pkg in chunk
+            for rflag in ("OVERRIDE_MIN_ASPECT_RATIO", "265464455", "265451093", "265452344", "255940284", "181136395")
+        ]
+        try:
+            res = subprocess.run(
+                ["waydroid", "shell", "--", "sh", "-c", "; ".join(cmds)],
+                capture_output=True,
+                timeout=25,
+                check=False,
+            )'''
+
+loop_pat = re.compile(
+    r'    for i in range\(0, len\(new_pkgs\), \d+\):\n'
+    r'.*?check=False,\n'
+    r'            \)',
+    flags=re.S,
+)
+src, n_loop = loop_pat.subn(new_loop, src, count=1)
+assert n_loop == 1, f"compat chunk loop not found in {p}"
+
+p.write_text(src, encoding="utf-8", newline="\n")
+py_compile.compile(str(p), doraise=True)
+print(f"Upgraded {p} with Android 16 v4 free-orientation compat (310816437)")
+BATSYNCFIX
+  rm -f /var/lib/waydroid/.w737-compat-applied /var/lib/waydroid/.w737-compat-applied-v2 /var/lib/waydroid/.w737-compat-applied-v3 /var/lib/waydroid/.w737-compat-applied-v4
+  systemctl restart w737-battery-sync.service >/dev/null 2>&1 || true
+fi
+
 cat << 'HWDAEMON' > /usr/local/sbin/w737-hw-daemon
 #!/usr/bin/env python3
 """Native Unix-socket hardware control & real-time PipeWire AVRCP volume daemon for Galaxy Book2 W737."""
@@ -343,6 +440,14 @@ TOKEN_PATH = Path("/etc/w737-control.token")
 BRIGHTNESS_SAVE = Path("/run/w737-saved-brightness")
 ORIENT_APPS_FILE = Path("/var/lib/w737-free-orient-apps.txt")
 ORIENT_EXCLUDE_FILE = Path("/etc/w737-compat-exclude.txt")
+DEFAULT_ORIENT_APPS = (
+    "com.facebook.katana",
+    "com.facebook.orca",
+    "com.instagram.android",
+    "com.ss.android.ugc.trill",
+)
+ORIENT_ENABLE_FLAGS = ("174042936", "254631730", "273509367", "310816437")
+ORIENT_RESET_FLAGS = ("OVERRIDE_MIN_ASPECT_RATIO", "265464455", "265451093", "265452344", "255940284", "181136395")
 AB_CTL = Path("/usr/local/sbin/w737-autobrightness-ctl")
 CAM_CTL = Path("/usr/local/sbin/w737-camera-ctl")
 ANDROID_PKG_RE = re.compile(r"^[A-Za-z0-9_.]+$")
@@ -888,6 +993,7 @@ def wifi_netns_loop() -> None:
                                     timeout=6,
                                 )
                             run_cmd(["waydroid", "shell", "--", "settings", "put", "global", "wifi_scan_always_enabled", "0"], timeout=5)
+                            sync_android_free_orientation()
                             run_cmd(
                                 ["waydroid", "shell", "--", "sh", "-c", "am start-foreground-service -n com.w737.control/.BrightnessSyncService >/dev/null 2>&1 || am startservice -n com.w737.control/.BrightnessSyncService >/dev/null 2>&1 || true"],
                                 timeout=6,
@@ -1200,11 +1306,66 @@ def get_autobrightness_status() -> dict[str, object]:
     return {"installed": False, "enabled": False}
 
 
+def _load_orient_excludes() -> set[str]:
+    if not ORIENT_EXCLUDE_FILE.is_file():
+        return set()
+    return {ln.strip() for ln in ORIENT_EXCLUDE_FILE.read_text(encoding="utf-8").splitlines() if ln.strip()}
+
+
 def get_orientation_apps() -> dict[str, object]:
-    enabled: list[str] = []
-    if ORIENT_APPS_FILE.is_file():
-        enabled = [ln.strip() for ln in ORIENT_APPS_FILE.read_text(encoding="utf-8").splitlines() if ANDROID_PKG_RE.fullmatch(ln.strip())]
+    excl = _load_orient_excludes()
+    if not ORIENT_APPS_FILE.is_file():
+        seeded = [p for p in DEFAULT_ORIENT_APPS if p not in excl]
+        try:
+            ORIENT_APPS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            ORIENT_APPS_FILE.write_text("\n".join(seeded) + ("\n" if seeded else ""), encoding="utf-8", newline="\n")
+        except OSError:
+            pass
+        return {"ok": True, "enabled": seeded}
+    enabled = [
+        ln.strip()
+        for ln in ORIENT_APPS_FILE.read_text(encoding="utf-8").splitlines()
+        if ANDROID_PKG_RE.fullmatch(ln.strip()) and ln.strip() not in excl
+    ]
     return {"ok": True, "enabled": enabled}
+
+
+def _apply_orient_flags(pkg: str, enabled: bool, force_stop: bool = True) -> None:
+    cmds: list[str] = []
+    if enabled:
+        cmds.extend([
+            "wm fixed-to-user-rotation disabled >/dev/null 2>&1 || wm fixed-to-user-rotation default >/dev/null 2>&1 || true",
+            "wm set-ignore-orientation-request true >/dev/null 2>&1 || true",
+            "settings put system accelerometer_rotation 1 >/dev/null 2>&1 || true",
+        ])
+        cmds.extend(f"cmd activity compat enable --no-kill {f} {pkg} >/dev/null 2>&1 || true" for f in ORIENT_ENABLE_FLAGS)
+        cmds.extend(f"cmd activity compat reset --no-kill {r} {pkg} >/dev/null 2>&1 || true" for r in ORIENT_RESET_FLAGS)
+    else:
+        cmds.extend(
+            f"cmd activity compat reset --no-kill {f} {pkg} >/dev/null 2>&1 || true"
+            for f in (ORIENT_ENABLE_FLAGS + ORIENT_RESET_FLAGS)
+        )
+    if force_stop:
+        cmds.append(f"am force-stop {pkg} >/dev/null 2>&1 || true")
+    run_cmd(["waydroid", "shell", "--", "sh", "-c", "; ".join(cmds)], timeout=10)
+
+
+def sync_android_free_orientation() -> None:
+    run_cmd(
+        [
+            "waydroid",
+            "shell",
+            "--",
+            "sh",
+            "-c",
+            "wm fixed-to-user-rotation disabled >/dev/null 2>&1 || wm fixed-to-user-rotation default >/dev/null 2>&1 || true; "
+            "wm set-ignore-orientation-request true >/dev/null 2>&1 || true; "
+            "settings put system accelerometer_rotation 1 >/dev/null 2>&1 || true",
+        ],
+        timeout=6,
+    )
+    for pkg in get_orientation_apps().get("enabled", []):
+        _apply_orient_flags(str(pkg), True, force_stop=False)
 
 
 def set_orientation_app(pkg: str, enabled: bool) -> dict[str, object]:
@@ -1217,19 +1378,14 @@ def set_orientation_app(pkg: str, enabled: bool) -> dict[str, object]:
     else:
         cur.discard(pkg)
     ORIENT_APPS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    ORIENT_APPS_FILE.write_text("\n".join(sorted(cur)) + ("\n" if cur else ""), encoding="utf-8")
-    excl = set()
-    if ORIENT_EXCLUDE_FILE.is_file():
-        excl = {ln.strip() for ln in ORIENT_EXCLUDE_FILE.read_text(encoding="utf-8").splitlines() if ln.strip()}
+    ORIENT_APPS_FILE.write_text("\n".join(sorted(cur)) + ("\n" if cur else ""), encoding="utf-8", newline="\n")
+    excl = _load_orient_excludes()
     if enabled:
         excl.discard(pkg)
     else:
         excl.add(pkg)
-    ORIENT_EXCLUDE_FILE.write_text("\n".join(sorted(excl)) + ("\n" if excl else ""), encoding="utf-8")
-    if enabled:
-        run_cmd(["waydroid", "shell", "--", "sh", "-c", f"am compat enable FORCE_RESIZE_APP {pkg}; am compat enable OVERRIDE_ENABLE_COMPAT_IGNORE_REQUESTED_ORIENTATION {pkg}; am force-stop {pkg}"], timeout=8)
-    else:
-        run_cmd(["waydroid", "shell", "--", "sh", "-c", f"am compat disable FORCE_RESIZE_APP {pkg}; am compat disable OVERRIDE_ENABLE_COMPAT_IGNORE_REQUESTED_ORIENTATION {pkg}; am force-stop {pkg}"], timeout=8)
+    ORIENT_EXCLUDE_FILE.write_text("\n".join(sorted(excl)) + ("\n" if excl else ""), encoding="utf-8", newline="\n")
+    _apply_orient_flags(pkg, enabled, force_stop=True)
     return {"ok": True, "package": pkg, "enabled": enabled}
 
 
@@ -1485,34 +1641,47 @@ extract_from_container_or_img() {
       return 0
     fi
   fi
-  local part img_name rel_path mnt_dir
+  local img_dir img_file rel_path base_name mnt_dir cfg_dir
+  cfg_dir=""
+  if [[ -f "${CFG_FILE}" ]]; then
+    cfg_dir="$(sed -n 's/^images_path[[:space:]]*=[[:space:]]*//p' "${CFG_FILE}" | head -n1 | tr -d '\r' | xargs || true)"
+  fi
   if [[ "${cpath}" == /vendor/* ]]; then
-    img_name="/etc/waydroid-extra/images/vendor.img"
+    img_file="vendor.img"
     rel_path="${cpath#/vendor/}"
   else
-    img_name="/etc/waydroid-extra/images/system.img"
+    img_file="system.img"
     rel_path="${cpath#/system/}"
   fi
-  if [[ -f "${img_name}" ]]; then
+  base_name="$(basename "${rel_path}")"
+  for img_dir in "${cfg_dir}" /etc/waydroid-extra/images /var/lib/waydroid/images; do
+    [[ -n "${img_dir}" && -f "${img_dir}/${img_file}" ]] || continue
     mnt_dir="$(mktemp -d /tmp/w737-halmnt.XXXXXX)"
-    if mount -o ro,loop "${img_name}" "${mnt_dir}" 2>/dev/null; then
-      for cand in "${mnt_dir}/${rel_path}" "${mnt_dir}/system/${rel_path}"; do
-        if [[ -s "${cand}" ]]; then
-          cp -f "${cand}" "${out_file}"
+    if mount -o ro,loop "${img_dir}/${img_file}" "${mnt_dir}" 2>/dev/null; then
+      for cand in \
+        "${mnt_dir}/${rel_path}" \
+        "${mnt_dir}/system/${rel_path}" \
+        "${mnt_dir}/lib64/bootstrap/${base_name}" \
+        "${mnt_dir}/system/lib64/bootstrap/${base_name}"; do
+        if [[ -f "${cand}" && ! -L "${cand}" && -s "${cand}" ]]; then
+          cp -f "${cand}" "${out_file}" || true
           break
         fi
       done
       umount "${mnt_dir}" >/dev/null 2>&1 || true
     fi
     rmdir "${mnt_dir}" >/dev/null 2>&1 || true
-  fi
-  [[ -s "${out_file}" ]]
+    if [[ -s "${out_file}" ]]; then
+      return 0
+    fi
+  done
+  return 0
 }
 
 if waydroid status 2>/dev/null | grep -qi "RUNNING"; then
-  waydroid shell -- sh -c 'cat /apex/com.android.runtime/lib64/bionic/libc.so 2>/dev/null || cat /system/lib64/libc.so' > "${BUILD_DIR}/lib64/libc.so"
-  waydroid shell -- sh -c 'cat /apex/com.android.runtime/lib64/bionic/libdl.so 2>/dev/null || cat /system/lib64/libdl.so' > "${BUILD_DIR}/lib64/libdl.so"
-  waydroid shell -- sh -c 'cat /system/lib64/liblog.so 2>/dev/null || cat /apex/com.android.vndk.v33/lib64/liblog.so 2>/dev/null || cat /vendor/lib64/liblog.so' > "${BUILD_DIR}/lib64/liblog.so"
+  waydroid shell -- sh -c 'cat /apex/com.android.runtime/lib64/bionic/libc.so 2>/dev/null || cat /system/lib64/libc.so' > "${BUILD_DIR}/lib64/libc.so" 2>/dev/null || true
+  waydroid shell -- sh -c 'cat /apex/com.android.runtime/lib64/bionic/libdl.so 2>/dev/null || cat /system/lib64/libdl.so' > "${BUILD_DIR}/lib64/libdl.so" 2>/dev/null || true
+  waydroid shell -- sh -c 'cat /system/lib64/liblog.so 2>/dev/null || cat /apex/com.android.vndk.v33/lib64/liblog.so 2>/dev/null || cat /vendor/lib64/liblog.so' > "${BUILD_DIR}/lib64/liblog.so" 2>/dev/null || true
   waydroid shell -- cat /vendor/etc/audio_policy_volumes.xml > "${BUILD_DIR}/audio_policy_volumes.orig.xml" 2>/dev/null || true
 else
   extract_from_container_or_img /system/lib64/libc.so "${BUILD_DIR}/lib64/libc.so"
@@ -1523,9 +1692,47 @@ fi
 if [[ ! -s "${BUILD_DIR}/audio_policy_volumes.orig.xml" ]]; then
   extract_from_container_or_img /vendor/etc/audio_policy_volumes.xml "${BUILD_DIR}/audio_policy_volumes.orig.xml" || true
 fi
+if [[ ! -s "${BUILD_DIR}/audio_policy_volumes.orig.xml" && -s "${OUT_VOL_XML}" ]]; then
+  cp -f "${OUT_VOL_XML}" "${BUILD_DIR}/audio_policy_volumes.orig.xml"
+fi
+
+build_bionic_stub_so() {
+  local lib_name="$1"
+  local out_so="$2"
+  local stub_c="${BUILD_DIR}/${lib_name}.stub.c"
+  case "${lib_name}" in
+    libc.so)
+      cat << 'STUBC' > "${stub_c}"
+int open(const char *p, int f, ...) { (void)p; (void)f; return -1; }
+long read(int fd, void *b, unsigned long c) { (void)fd; (void)b; (void)c; return -1; }
+long pwrite(int fd, const void *b, unsigned long c, long o) { (void)fd; (void)b; (void)c; (void)o; return -1; }
+int close(int fd) { (void)fd; return 0; }
+STUBC
+      ;;
+    libdl.so)
+      cat << 'STUBC' > "${stub_c}"
+void *dlsym(void *h, const char *s) { (void)h; (void)s; return (void *)0; }
+STUBC
+      ;;
+    liblog.so)
+      cat << 'STUBC' > "${stub_c}"
+int __android_log_print(int p, const char *t, const char *f, ...) { (void)p; (void)t; (void)f; return 0; }
+STUBC
+      ;;
+  esac
+  clang --target=aarch64-linux-android33 -fuse-ld=lld -shared -fPIC -O2 -nostdlib \
+    -Wl,-soname,"${lib_name}" -o "${out_so}" "${stub_c}"
+}
 
 for f in libc.so libdl.so liblog.so; do
-  if [[ ! -s "${BUILD_DIR}/lib64/${f}" ]] || ! file "${BUILD_DIR}/lib64/${f}" | grep -q "ELF 64-bit"; then
+  if [[ ! -s "${BUILD_DIR}/lib64/${f}" ]] || ! readelf -h "${BUILD_DIR}/lib64/${f}" 2>/dev/null | grep -q "ELF64"; then
+    rm -f "${BUILD_DIR}/lib64/${f}"
+    build_bionic_stub_so "${f}" "${BUILD_DIR}/lib64/${f}"
+  fi
+done
+
+for f in libc.so libdl.so liblog.so; do
+  if [[ ! -s "${BUILD_DIR}/lib64/${f}" ]] || ! readelf -h "${BUILD_DIR}/lib64/${f}" 2>/dev/null | grep -q "ELF64"; then
     echo "ERROR: Missing or invalid 64-bit Android library ${BUILD_DIR}/lib64/${f}" >&2
     exit 1
   fi

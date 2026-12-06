@@ -1166,44 +1166,46 @@ import sys
 p = Path(sys.argv[1])
 src = p.read_text(encoding="utf-8")
 
-new_state = 'COMPAT_STATE = Path("/var/lib/waydroid/.w737-compat-applied-v3")'
+new_state = 'COMPAT_STATE = Path("/var/lib/waydroid/.w737-compat-applied-v4")'
 src, n_state = re.subn(r'COMPAT_STATE\s*=\s*Path\("[^"]+"\)', new_state, src, count=1)
 assert n_state == 1, f"COMPAT_STATE not found in {p}"
 
 new_flags = '''COMPAT_FLAGS = (
-    "FORCE_RESIZE_APP",
-    "OVERRIDE_MIN_ASPECT_RATIO",
-    "OVERRIDE_ENABLE_COMPAT_IGNORE_REQUESTED_ORIENTATION",
-    "OVERRIDE_ENABLE_COMPAT_IGNORE_ORIENTATION_REQUEST_WHEN_LOOP_DETECTED",
     "174042936",
     "254631730",
     "273509367",
-    "265464455",
-    "265451093",
+    "310816437",
 )'''
 src, n_flags = re.subn(r"COMPAT_FLAGS\s*=\s*\([^)]*\)", new_flags, src, count=1, flags=re.S)
 assert n_flags == 1, f"COMPAT_FLAGS not found in {p}"
 
-if "am compat reset --no-kill 255940284" not in src:
-    old_cmds = (
-        '        cmds = [\n'
-        '            f"am compat enable {flag} {pkg}"\n'
-        '            for pkg in chunk\n'
-        '            for flag in COMPAT_FLAGS\n'
-        '        ]'
-    )
-    new_cmds = (
-        '        cmds = [\n'
-        '            f"am compat enable --no-kill {flag} {pkg}"\n'
-        '            for pkg in chunk\n'
-        '            for flag in COMPAT_FLAGS\n'
-        '        ] + [\n'
-        '            f"am compat reset --no-kill 255940284 {pkg}"\n'
-        '            for pkg in chunk\n'
-        '        ]'
-    )
-    if old_cmds in src:
-        src = src.replace(old_cmds, new_cmds, 1)
+new_loop = '''    for i in range(0, len(new_pkgs), 6):
+        chunk = new_pkgs[i:i + 6]
+        cmds = [
+            f"cmd activity compat enable --no-kill {flag} {pkg}"
+            for pkg in chunk
+            for flag in COMPAT_FLAGS
+        ] + [
+            f"cmd activity compat reset --no-kill {rflag} {pkg}"
+            for pkg in chunk
+            for rflag in ("OVERRIDE_MIN_ASPECT_RATIO", "265464455", "265451093", "265452344", "255940284", "181136395")
+        ]
+        try:
+            res = subprocess.run(
+                ["waydroid", "shell", "--", "sh", "-c", "; ".join(cmds)],
+                capture_output=True,
+                timeout=25,
+                check=False,
+            )'''
+
+loop_pat = re.compile(
+    r'    for i in range\(0, len\(new_pkgs\), \d+\):\n'
+    r'.*?check=False,\n'
+    r'            \)',
+    flags=re.S,
+)
+src, n_loop = loop_pat.subn(new_loop, src, count=1)
+assert n_loop == 1, f"compat chunk loop not found in {p}"
 
 if "show_ime_with_hard_keyboard 1" not in src:
     old_ime_anchor = '"settings put global enable_non_resizable_multi_window 1"'
@@ -1226,7 +1228,7 @@ p.write_text(src, encoding="utf-8", newline="\n")
 py_compile.compile(str(p), doraise=True)
 print(f"Upgraded {p} with Android 16 tablet orientation compat flags")
 UPGBATSYNC
-  rm -f /var/lib/waydroid/.w737-compat-applied /var/lib/waydroid/.w737-compat-applied-v2
+  rm -f /var/lib/waydroid/.w737-compat-applied /var/lib/waydroid/.w737-compat-applied-v2 /var/lib/waydroid/.w737-compat-applied-v3 /var/lib/waydroid/.w737-compat-applied-v4
   systemctl restart w737-battery-sync.service >/dev/null 2>&1 || true
 }
 
