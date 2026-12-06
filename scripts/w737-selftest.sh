@@ -588,6 +588,14 @@ if systemctl is-active --quiet w737-device-control.service; then
 else
   fail "w737-device-control.service inactive"
 fi
+if systemctl is-active --quiet w737-hw-daemon.service && [[ -S /run/w737-hw/control.sock ]]; then
+  pass "w737-hw-daemon.service & /run/w737-hw/control.sock active (Native LocalSocket + AVRCP)"
+else
+  log "w737-hw-daemon inactive (optional: run w737-native-hal.sh for zero-Web native control)"
+fi
+if [[ -f /var/lib/waydroid/overlay/vendor/lib64/libw737_light_fix.so ]]; then
+  pass "Native C backlight HAL overlay (libw737_light_fix.so) staged"
+fi
 if systemctl is-active --quiet w737-firewall.service; then
   pass "w737-firewall.service active"
 else

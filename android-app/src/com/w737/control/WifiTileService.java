@@ -1,6 +1,5 @@
 package com.w737.control;
 
-import android.content.Intent;
 import android.os.Handler;
 import android.os.Looper;
 import android.service.quicksettings.Tile;
@@ -21,17 +20,28 @@ public class WifiTileService extends TileService {
         HostApi.init(getApplicationContext());
         executor.execute(() -> {
             String ssid = "";
+            String band = "";
+            boolean enabled = false;
             boolean ok = false;
             try {
                 JSONObject st = HostApi.getJson("/api/status");
                 JSONObject wifi = st.optJSONObject("wifi");
                 if (wifi != null) {
                     ssid = wifi.optString("ssid", "").trim();
+                    int freq = wifi.optInt("freq_mhz", 0);
+                    if (freq >= 4900) {
+                        band = "5 GHz";
+                    } else if (freq >= 2400) {
+                        band = "2.4 GHz";
+                    }
+                    enabled = wifi.optBoolean("enabled", true);
                     ok = true;
                 }
             } catch (Exception ignored) {
             }
             final String finalSsid = ssid;
+            final String finalBand = band;
+            final boolean isEnabled = enabled;
             final boolean reachable = ok;
             mainHandler.post(() -> {
                 Tile tile = getQsTile();
@@ -44,10 +54,13 @@ public class WifiTileService extends TileService {
                     tile.setSubtitle("Mất kết nối host");
                 } else if (!finalSsid.isEmpty()) {
                     tile.setState(Tile.STATE_ACTIVE);
-                    tile.setSubtitle(finalSsid);
-                } else {
+                    tile.setSubtitle(finalBand.isEmpty() ? finalSsid : (finalSsid + " • " + finalBand));
+                } else if (isEnabled) {
                     tile.setState(Tile.STATE_INACTIVE);
                     tile.setSubtitle("Chưa kết nối");
+                } else {
+                    tile.setState(Tile.STATE_INACTIVE);
+                    tile.setSubtitle("Đang tắt");
                 }
                 tile.updateTile();
             });
@@ -56,11 +69,8 @@ public class WifiTileService extends TileService {
 
     @Override
     public void onClick() {
-        unlockAndRun(() -> {
-            Intent intent = new Intent(this, MainActivity.class);
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivityAndCollapse(intent);
-        });
+        HostApi.init(getApplicationContext());
+        unlockAndRun(() -> TileLaunchHelper.launchSheet(this, QuickPanelActivity.MODE_WIFI));
     }
 
     @Override

@@ -1,6 +1,8 @@
 package com.w737.control;
 
 import android.content.Context;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
 
 import org.json.JSONObject;
 
@@ -17,6 +19,7 @@ import java.nio.charset.StandardCharsets;
 public final class HostApi {
     public static final String BASE_URL = "http://192.168.240.1:8737";
     public static final String TOKEN_HEADER = "X-W737-Token";
+    public static final String UNIX_SOCK_PATH = "/dev/w737_hw/control.sock";
 
     private static volatile File appFilesDir = null;
     private static volatile String cachedToken = null;
@@ -29,6 +32,10 @@ public final class HostApi {
         }
         Context appCtx = context.getApplicationContext();
         appFilesDir = (appCtx != null ? appCtx : context).getFilesDir();
+    }
+
+    public static boolean hasUnixSocket() {
+        return new File(UNIX_SOCK_PATH).exists();
     }
 
     public static String getToken() {
@@ -64,19 +71,139 @@ public final class HostApi {
         return "";
     }
 
+    public static LocalSocket openSubscribeSocket(int readTimeoutMs) throws Exception {
+        LocalSocket sock = new LocalSocket();
+        sock.connect(new LocalSocketAddress(UNIX_SOCK_PATH, LocalSocketAddress.Namespace.FILESYSTEM));
+        sock.setSoTimeout(readTimeoutMs);
+        JSONObject req = new JSONObject();
+        req.put("cmd", "subscribe");
+        String tok = getToken();
+        if (!tok.isEmpty()) {
+            req.put("token", tok);
+        }
+        OutputStream os = sock.getOutputStream();
+        os.write((req.toString() + "\n").getBytes(StandardCharsets.UTF_8));
+        os.flush();
+        return sock;
+    }
+
+    public static JSONObject sendCmd(String cmd, JSONObject params, int timeoutMs) throws Exception {
+        JSONObject req = params != null ? new JSONObject(params.toString()) : new JSONObject();
+        req.put("cmd", cmd);
+        String tok = getToken();
+        if (!tok.isEmpty()) {
+            req.put("token", tok);
+        }
+        LocalSocket sock = new LocalSocket();
+        try {
+            sock.connect(new LocalSocketAddress(UNIX_SOCK_PATH, LocalSocketAddress.Namespace.FILESYSTEM));
+            sock.setSoTimeout(Math.max(1000, timeoutMs));
+            OutputStream os = sock.getOutputStream();
+            os.write((req.toString() + "\n").getBytes(StandardCharsets.UTF_8));
+            os.flush();
+            BufferedReader br = new BufferedReader(
+                new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8)
+            );
+            String line = br.readLine();
+            if (line == null || line.trim().isEmpty()) {
+                return new JSONObject();
+            }
+            return new JSONObject(line);
+        } finally {
+            try {
+                sock.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     public static JSONObject getJson(String path) throws Exception {
-        return request("GET", path, null);
+        if (hasUnixSocket()) {
+            if ("/api/status".equals(path)) {
+                return sendCmd("status", null, 5000);
+            }
+            if ("/api/wifi/scan".equals(path)) {
+                return sendCmd("wifi_scan", null, 15000);
+            }
+            if ("/api/bt/devices".equals(path)) {
+                return sendCmd("bt_devices", null, 6000);
+            }
+            if ("/api/autobrightness".equals(path)) {
+                return sendCmd("autobrightness", null, 4000);
+            }
+            if ("/api/orientation/apps".equals(path)) {
+                return sendCmd("orientation_apps", null, 5000);
+            }
+            if ("/api/ssh".equals(path)) {
+                return sendCmd("ssh_status", null, 4000);
+            }
+        }
+        return httpRequest("GET", path, null);
     }
 
     public static JSONObject postJson(String path, JSONObject payload) throws Exception {
-        return request("POST", path, payload == null ? new JSONObject() : payload);
+        JSONObject body = payload == null ? new JSONObject() : payload;
+        if (hasUnixSocket()) {
+            if ("/api/brightness".equals(path)) {
+                return sendCmd("set_brightness", body, 4000);
+            }
+            if ("/api/volume".equals(path)) {
+                return sendCmd("set_volume", body, 4000);
+            }
+            if ("/api/wifi/connect".equals(path)) {
+                return sendCmd("wifi_connect", body, 26000);
+            }
+            if ("/api/wifi/disconnect".equals(path)) {
+                return sendCmd("wifi_disconnect", body, 10000);
+            }
+            if ("/api/wifi/toggle".equals(path)) {
+                return sendCmd("wifi_toggle", body, 8000);
+            }
+            if ("/api/bt/power".equals(path)) {
+                return sendCmd("bt_power", body, 8000);
+            }
+            if ("/api/bt/scan".equals(path)) {
+                return sendCmd("bt_scan", body, 14000);
+            }
+            if ("/api/bt/connect".equals(path)) {
+                return sendCmd("bt_connect", body, 20000);
+            }
+            if ("/api/bt/disconnect".equals(path)) {
+                return sendCmd("bt_disconnect", body, 10000);
+            }
+            if ("/api/bt/remove".equals(path)) {
+                return sendCmd("bt_remove", body, 8000);
+            }
+            if ("/api/camera".equals(path)) {
+                return sendCmd("camera_mode", body, 8000);
+            }
+            if ("/api/camera/focus".equals(path)) {
+                return sendCmd("camera_focus", body, 5000);
+            }
+            if ("/api/camera/autofocus".equals(path)) {
+                return sendCmd("camera_autofocus", body, 12000);
+            }
+            if ("/api/autobrightness".equals(path)) {
+                return sendCmd("autobrightness", body, 5000);
+            }
+            if ("/api/orientation/app".equals(path)) {
+                return sendCmd("orientation_set", body, 8000);
+            }
+            if ("/api/ssh".equals(path)) {
+                return sendCmd("ssh_set", body, 6000);
+            }
+            if ("/api/power".equals(path)) {
+                return sendCmd("power", body, 8000);
+            }
+        }
+        return httpRequest("POST", path, body);
     }
 
-    private static JSONObject request(String method, String path, JSONObject payload) throws Exception {
+    private static JSONObject httpRequest(String method, String path, JSONObject payload) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(BASE_URL + path).openConnection();
         conn.setRequestMethod(method);
         conn.setConnectTimeout(4000);
-        conn.setReadTimeout(4000);
+        conn.setReadTimeout(8000);
         conn.setUseCaches(false);
         String token = getToken();
         if (!token.isEmpty()) {

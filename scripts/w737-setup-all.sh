@@ -48,6 +48,7 @@ BUNDLED_DIR="/usr/local/share/w737-scripts"
 run_step() {
   local script_name="$1"
   local label="$2"
+  shift 2
   echo ""
   echo "================================================================"
   echo ">>> Running: ${label} (${script_name})"
@@ -63,9 +64,9 @@ run_step() {
   fi
 
   if [[ -n "${local_path}" ]]; then
-    bash "${local_path}"
+    bash "${local_path}" "$@"
   else
-    curl -fsSL "${W737_RAW_BASE}/${script_name}" | bash
+    curl -fsSL "${W737_RAW_BASE}/${script_name}" | bash -s -- "$@"
   fi
 }
 
@@ -88,6 +89,7 @@ if [[ "${MODE}" == "full" ]]; then
   run_step "w737-bluetooth-fix.sh" "Qualcomm WCN3990 Bluetooth A2DP, BLE Mouse & Gamepad Bridge"
   run_step "w737-security-harden.sh" "5-Layer Host Security Hardening (Firewall + SSH + Control Token)"
   run_step "w737-control-upgrade.sh" "W737 Control Dashboard Upgrade (AF / Auto-Brightness / Orientation Manager / Telemetry)"
+  run_step "w737-native-hal.sh" "Native C Backlight HAL + Unified CMF Smart Dial AVRCP + Material 3 LocalSocket" --no-restart
   if [[ "${INCLUDE_SPEN}" == "true" ]]; then
     run_step "w737-spen-hover.sh" "S-Pen Hover Cursor Bridge"
   fi
@@ -101,6 +103,7 @@ else
   run_step "w737-free-orientation.sh" "Android 13 Free-Orientation Backport (FB / Messenger / TikTok)"
   run_step "w737-widevine-l3.sh" "Widevine L3 DRM (Android 13 ARM64 AIDL)"
   run_step "w737-control-upgrade.sh" "W737 Control Dashboard Upgrade (AF / Auto-Brightness / Orientation Manager / Telemetry)"
+  run_step "w737-native-hal.sh" "Native C Backlight HAL + Unified CMF Smart Dial AVRCP + Material 3 LocalSocket" --no-restart
 fi
 
 echo ""

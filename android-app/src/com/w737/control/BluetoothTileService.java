@@ -14,7 +14,6 @@ import java.util.concurrent.Executors;
 public class BluetoothTileService extends TileService {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private volatile boolean currentPowered = false;
 
     private void refreshTile() {
         executor.execute(() -> {
@@ -40,7 +39,6 @@ public class BluetoothTileService extends TileService {
                 }
             } catch (Exception ignored) {
             }
-            currentPowered = powered;
             final boolean reachable = ok;
             final boolean isPowered = powered;
             final String devName = connectedName;
@@ -75,16 +73,7 @@ public class BluetoothTileService extends TileService {
     @Override
     public void onClick() {
         HostApi.init(getApplicationContext());
-        final boolean target = !currentPowered;
-        executor.execute(() -> {
-            try {
-                JSONObject body = new JSONObject();
-                body.put("on", target);
-                HostApi.postJson("/api/bt/power", body);
-            } catch (Exception ignored) {
-            }
-            refreshTile();
-        });
+        unlockAndRun(() -> TileLaunchHelper.launchSheet(this, QuickPanelActivity.MODE_BT));
     }
 
     @Override
