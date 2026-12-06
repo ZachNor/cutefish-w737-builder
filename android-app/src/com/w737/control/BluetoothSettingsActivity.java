@@ -167,10 +167,11 @@ public class BluetoothSettingsActivity extends Activity {
     private LinearLayout contentContainer;
 
     private JSONObject lastBtState = new JSONObject();
+    private JSONArray scannedAvailable = new JSONArray();
     private boolean visible = false;
     private boolean busyAction = false;
     private boolean isScanning = false;
-    private boolean autoScannedThisVisit = false;
+    private boolean pairModeActive = false;
 
     private final Runnable pollRunnable = new Runnable() {
         @Override
@@ -179,7 +180,7 @@ public class BluetoothSettingsActivity extends Activity {
                 return;
             }
             if (!busyAction) {
-                refreshStatus(false);
+                refreshStatus();
             }
             mainHandler.postDelayed(this, POLL_INTERVAL_MS);
         }
@@ -190,18 +191,28 @@ public class BluetoothSettingsActivity extends Activity {
             return;
         }
         busyAction = true;
-        isScanning = isChecked;
-        setBusyUi(true);
+        if (!isChecked) {
+            pairModeActive = false;
+            scannedAvailable = new JSONArray();
+            isScanning = false;
+            try {
+                lastBtState.put("powered", false);
+                lastBtState.put("devices", new JSONArray());
+            } catch (Exception ignored) {
+            }
+            renderDevices();
+            setBusyUi(false);
+        } else {
+            isScanning = false;
+            setBusyUi(true);
+        }
         executor.execute(() -> {
             try {
                 HostApi.btPower(isChecked);
             } catch (Exception ignored) {
             }
             BluetoothSettingsProvider.notifySettingsChanged(getApplicationContext());
-            if (isChecked) {
-                autoScannedThisVisit = false;
-            }
-            refreshStatus(isChecked);
+            refreshStatus();
         });
     };
 
@@ -284,8 +295,7 @@ public class BluetoothSettingsActivity extends Activity {
     protected void onStart() {
         super.onStart();
         visible = true;
-        autoScannedThisVisit = false;
-        refreshStatus(false);
+        refreshStatus();
         mainHandler.removeCallbacks(pollRunnable);
         mainHandler.postDelayed(pollRunnable, POLL_INTERVAL_MS);
     }
@@ -293,6 +303,8 @@ public class BluetoothSettingsActivity extends Activity {
     @Override
     protected void onStop() {
         visible = false;
+        pairModeActive = false;
+        scannedAvailable = new JSONArray();
         mainHandler.removeCallbacks(pollRunnable);
         super.onStop();
     }
@@ -312,42 +324,43 @@ public class BluetoothSettingsActivity extends Activity {
             return;
         }
         busyAction = true;
+        pairModeActive = true;
         isScanning = true;
+        renderDevices();
         setBusyUi(true);
         executor.execute(() -> {
             try {
                 JSONObject res = HostApi.btScan();
                 if (res != null && res.has("devices")) {
                     lastBtState = res;
+                    JSONArray all = res.optJSONArray("devices");
+                    JSONArray av = new JSONArray();
+                    if (all != null) {
+                        for (int i = 0; i < all.length(); i++) {
+                            JSONObject d = all.optJSONObject(i);
+                            if (d != null && !d.optBoolean("connected", false)
+                                    && !d.optBoolean("paired", false)
+                                    && !d.optBoolean("bonded", false)) {
+                                av.put(d);
+                            }
+                        }
+                    }
+                    scannedAvailable = av;
                 }
             } catch (Exception ignored) {
             }
             isScanning = false;
-            refreshStatus(false);
+            refreshStatus();
         });
     }
 
-    private void refreshStatus(boolean forceScanIfPowered) {
+    private void refreshStatus() {
         executor.execute(() -> {
             try {
                 JSONObject st = HostApi.getStatus();
                 JSONObject bt = st.optJSONObject("bluetooth");
                 if (bt != null) {
                     lastBtState = bt;
-                }
-                boolean powered = bt != null && bt.optBoolean("powered", false);
-                if (powered && (forceScanIfPowered || !autoScannedThisVisit) && visible) {
-                    autoScannedThisVisit = true;
-                    isScanning = true;
-                    setBusyUi(true);
-                    try {
-                        JSONObject scanRes = HostApi.btScan();
-                        if (scanRes != null && scanRes.has("devices")) {
-                            lastBtState = scanRes;
-                        }
-                    } catch (Exception ignored) {
-                    }
-                    isScanning = false;
                 }
                 mainHandler.post(() -> {
                     busyAction = false;
@@ -371,6 +384,10 @@ public class BluetoothSettingsActivity extends Activity {
             return;
         }
         busyAction = true;
+        if ("connect".equals(action)) {
+            pairModeActive = false;
+            scannedAvailable = new JSONArray();
+        }
         setBusyUi(true);
         executor.execute(() -> {
             try {
@@ -378,7 +395,7 @@ public class BluetoothSettingsActivity extends Activity {
             } catch (Exception ignored) {
             }
             BluetoothSettingsProvider.notifySettingsChanged(getApplicationContext());
-            refreshStatus(false);
+            refreshStatus();
         });
     }
 
@@ -432,7 +449,6 @@ public class BluetoothSettingsActivity extends Activity {
 
         JSONArray devs = lastBtState.optJSONArray("devices");
         List<JSONObject> saved = new ArrayList<>();
-        List<JSONObject> available = new ArrayList<>();
         if (devs != null) {
             for (int i = 0; i < devs.length(); i++) {
                 JSONObject d = devs.optJSONObject(i);
@@ -441,8 +457,6 @@ public class BluetoothSettingsActivity extends Activity {
                 }
                 if (d.optBoolean("connected", false) || d.optBoolean("paired", false) || d.optBoolean("bonded", false)) {
                     saved.add(d);
-                } else {
-                    available.add(d);
                 }
             }
         }
@@ -459,26 +473,31 @@ public class BluetoothSettingsActivity extends Activity {
             contentContainer.addView(savedGroup);
         }
 
-        addSectionHeader("Available devices");
-        LinearLayout availGroup = createGroupContainer();
-        if (available.isEmpty()) {
-            TextView empty = makeText(
-                isScanning ? "Searching for nearby devices\u2026" : "Tap \"Pair new device\" to search for nearby devices",
-                14f,
-                theme.textSecondary,
-                false
-            );
-            empty.setPadding(dp(this, 20), dp(this, 18), dp(this, 20), dp(this, 18));
-            availGroup.addView(empty);
-        } else {
-            for (int i = 0; i < available.size(); i++) {
-                if (i > 0) {
-                    availGroup.addView(makeDivider());
+        if (pairModeActive) {
+            addSectionHeader("Available devices");
+            LinearLayout availGroup = createGroupContainer();
+            if (isScanning) {
+                TextView empty = makeText("Searching for nearby devices\u2026", 14f, theme.textSecondary, false);
+                empty.setPadding(dp(this, 20), dp(this, 18), dp(this, 20), dp(this, 18));
+                availGroup.addView(empty);
+            } else if (scannedAvailable.length() == 0) {
+                TextView empty = makeText("No nearby devices found. Tap \"Pair new device\" to search again.", 14f, theme.textSecondary, false);
+                empty.setPadding(dp(this, 20), dp(this, 18), dp(this, 20), dp(this, 18));
+                availGroup.addView(empty);
+            } else {
+                for (int i = 0; i < scannedAvailable.length(); i++) {
+                    JSONObject avDev = scannedAvailable.optJSONObject(i);
+                    if (avDev == null) {
+                        continue;
+                    }
+                    if (availGroup.getChildCount() > 0) {
+                        availGroup.addView(makeDivider());
+                    }
+                    availGroup.addView(buildDeviceRow(avDev, false));
                 }
-                availGroup.addView(buildDeviceRow(available.get(i), false));
             }
+            contentContainer.addView(availGroup);
         }
-        contentContainer.addView(availGroup);
     }
 
     private LinearLayout createGroupContainer() {

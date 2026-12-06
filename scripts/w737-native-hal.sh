@@ -227,6 +227,7 @@ sync_control_app_runtime() {
 }
 
 restart_waydroid_and_wait() {
+  touch /run/w737-hw/wifi-setup.pause
   waydroid shell -- pm uninstall com.w737.control >/dev/null 2>&1 || true
   waydroid session stop >/dev/null 2>&1 || true
   systemctl stop waydroid-container.service >/dev/null 2>&1 || true
@@ -235,11 +236,22 @@ restart_waydroid_and_wait() {
     /home/tablet/.local/share/waydroid/data/app/*/com.w737.control* \
     /home/tablet/.local/share/waydroid/data/app/com.w737.control* \
     /home/tablet/.local/share/waydroid/data/system/package_cache/* 2>/dev/null || true
-  rm -f /run/w737-hw/wifi-setup.pause /var/lib/w737-wifi-seeded
+  rm -f /var/lib/w737-wifi-seeded
+  if [[ -e /sys/class/net/wlan0 ]]; then
+    nmcli dev set wlan0 managed no >/dev/null 2>&1 || true
+    ip link set wlan0 down >/dev/null 2>&1 || true
+  fi
   sleep 2
   systemctl start waydroid-container.service
   chvt 1 >/dev/null 2>&1 || true
   systemctl restart getty@tty1.service >/dev/null 2>&1 || true
+  for _j in $(seq 1 10); do
+    if waydroid status 2>/dev/null | grep -qE "Container:[[:space:]]+RUNNING"; then
+      break
+    fi
+    sleep 1
+  done
+  rm -f /run/w737-hw/wifi-setup.pause
   for _i in $(seq 1 45); do
     sleep 2
     if waydroid status 2>/dev/null | grep -qE "Container:[[:space:]]+RUNNING"; then
@@ -282,7 +294,7 @@ install_native_control_apk() {
     if [[ "${PM_OUT}" != *"Success"* ]]; then
       if [[ "${PKG_FLAGS}" == *"SYSTEM"* ]]; then
         if [[ "${MODE}" == "apk-only" ]]; then
-          echo "System APK signature updated in ${OUT_SYS_APK}; restarting Waydroid to load v4.0 cleanly..."
+          echo "System APK signature updated in ${OUT_SYS_APK}; restarting Waydroid to load v4.1 cleanly..."
           restart_waydroid_and_wait
           VER_INFO="$(waydroid shell -- sh -c 'dumpsys package com.w737.control 2>/dev/null | grep -E "versionCode=|versionName=|codePath=" | head -n 3 | tr "\n" " "' | tr -d '\r' || true)"
           echo "Loaded System W737Control.apk -> ${VER_INFO}"
@@ -319,7 +331,7 @@ install_native_control_apk() {
 }
 
 if [[ "${MODE}" == "apk-only" ]]; then
-  echo "=== [APK-ONLY] Upgrading Native W737Control.apk v4.0 (Material You Settings) ==="
+  echo "=== [APK-ONLY] Upgrading Native W737Control.apk v4.1 (Material You Settings) ==="
   install_native_control_apk
   print_native_status
   exit 0
@@ -337,6 +349,11 @@ if [[ "${MODE}" == "rollback" ]]; then
     /etc/udev/rules.d/99-w737-backlight-hal.rules \
     /var/lib/w737-seed-wifi.json \
     /var/lib/w737-wifi-seeded \
+    /etc/pipewire/pipewire.conf.d/52-w737-hal-smooth.conf \
+    /etc/pipewire/pipewire-pulse.conf.d/52-w737-hal-smooth.conf \
+    /etc/wireplumber/wireplumber.conf.d/52-w737-hal-headroom.conf \
+    /etc/systemd/user/pipewire.service.d/w737-rt.conf \
+    /etc/systemd/user/pipewire-pulse.service.d/w737-rt.conf \
     "${OUT_LIGHT_SO}" "${OUT_LIGHT_RC}" "${OUT_VOL_XML}" \
     "${OUT_SUPP_VINTF}" "${OUT_SUPP_RC}" "${OUT_WPA_CONF}" \
     "${RW_VENDOR}/lib64/libw737_light_fix.so" \
@@ -524,8 +541,108 @@ _LAST_PUSHED_VOL: tuple[int, bool] | None = None
 _SSH_RELAY_PROC: tuple[str, subprocess.Popen[bytes]] | None = None
 
 SSH_RELAY_CODE = """
+import fcntl
 import socket
+import struct
 import threading
+
+def _wlan0_ipv4():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        res = fcntl.ioctl(s.fileno(), 0x8915, struct.pack("256s", b"wlan0"))
+        s.close()
+        return socket.inet_ntoa(res[20:24])
+    except OSError:
+        return ""
+
+def _mdns_encode_name(name):
+    out = bytearray()
+    for part in name.rstrip(".").split("."):
+        b = part.encode("utf-8")
+        out.append(len(b))
+        out.extend(b)
+    out.append(0)
+    return bytes(out)
+
+def _mdns_parse_qname(pkt, off):
+    labels = []
+    n = len(pkt)
+    while off < n:
+        ln = pkt[off]
+        off += 1
+        if ln == 0:
+            break
+        if (ln & 0xC0) == 0xC0:
+            if off < n:
+                off += 1
+            break
+        labels.append(pkt[off:off + ln].decode("utf-8", "ignore").lower())
+        off += ln
+    return ".".join(labels), off
+
+def mdns_loop():
+    target = "galaxybook2-android.local"
+    qname = _mdns_encode_name(target)
+    sock = None
+    last_mreq_ip = ""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        except OSError:
+            pass
+        sock.bind(("", 5353))
+        sock.settimeout(3.0)
+    except OSError:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        return
+    while True:
+        ip = _wlan0_ipv4()
+        if ip and ip != last_mreq_ip:
+            try:
+                mreq = socket.inet_aton("224.0.0.251") + socket.inet_aton(ip)
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+                last_mreq_ip = ip
+            except OSError:
+                pass
+        try:
+            data, addr = sock.recvfrom(2048)
+        except OSError:
+            continue
+        if len(data) < 12 or not ip:
+            continue
+        flags = struct.unpack_from("!H", data, 2)[0]
+        qdcount = struct.unpack_from("!H", data, 4)[0]
+        if (flags & 0x8000) != 0 or qdcount == 0:
+            continue
+        off = 12
+        hit = False
+        for _ in range(min(qdcount, 8)):
+            qn, off = _mdns_parse_qname(data, off)
+            if off + 4 > len(data):
+                break
+            qtype, qclass = struct.unpack_from("!HH", data, off)
+            off += 4
+            if qn == target and qtype in (1, 255) and (qclass & 0x7FFF) in (1, 255):
+                hit = True
+        if hit:
+            try:
+                resp = (
+                    struct.pack("!HHHHHH", 0, 0x8400, 0, 1, 0, 0)
+                    + qname
+                    + struct.pack("!HHIH", 1, 0x8001, 60, 4)
+                    + socket.inet_aton(ip)
+                )
+                sock.sendto(resp, ("224.0.0.251", 5353))
+            except OSError:
+                pass
+
+threading.Thread(target=mdns_loop, daemon=True).start()
 
 def pipe(src, dst):
     try:
@@ -750,8 +867,10 @@ def audio_watch_loop() -> None:
     """Event-driven PipeWire/AVRCP volume & sink watcher (0% idle CPU)."""
     global _LAST_PUSHED_VOL
     _, rt_dir = _tablet_pw()
+    last_unity_at = 0.0
     while True:
         enforce_waydroid_stream_unity()
+        last_unity_at = time.monotonic()
         cur = get_volume_state()
         if cur.get("ok"):
             state = (int(cur["percent"]), bool(cur["muted"]))
@@ -770,8 +889,11 @@ def audio_watch_loop() -> None:
             for raw_line in proc.stdout:
                 if " on sink " not in raw_line and " on server " not in raw_line and " on sink-input " not in raw_line:
                     continue
-                if "sink-input" in raw_line and ("new" in raw_line or "change" in raw_line):
-                    enforce_waydroid_stream_unity()
+                if "sink-input" in raw_line and "new" in raw_line:
+                    now_u = time.monotonic()
+                    if (now_u - last_unity_at) >= 1.5:
+                        last_unity_at = now_u
+                        enforce_waydroid_stream_unity()
                 if " on sink " in raw_line or " on server " in raw_line:
                     st = get_volume_state()
                     if not st.get("ok"):
@@ -821,6 +943,24 @@ def map_nm_security(key_mgmt: str) -> str:
 
 def save_host_wifi_seed() -> None:
     if not Path("/sys/class/net/wlan0").exists():
+        if not WIFI_SEED_FILE.is_file():
+            wcfg = Path("/home/tablet/.local/share/waydroid/data/misc/apexdata/com.android.wifi/WifiConfigStore.xml")
+            if wcfg.is_file():
+                try:
+                    wtxt = wcfg.read_text(encoding="utf-8", errors="ignore")
+                    m_ss = re.search(r'<string name="SSID">&quot;([^&<]+)&quot;</string>', wtxt)
+                    m_pk = re.search(r'<string name="PreSharedKey">&quot;([^&<]+)&quot;</string>', wtxt)
+                    if m_ss:
+                        a_ssid = m_ss.group(1).strip()
+                        a_psk = m_pk.group(1) if m_pk else ""
+                        a_sec = "wpa2" if a_psk else "open"
+                        if a_ssid:
+                            tmp = WIFI_SEED_FILE.with_suffix(".tmp")
+                            tmp.write_text(json.dumps({"ssid": a_ssid, "security": a_sec, "psk": a_psk}, ensure_ascii=False) + "\n", encoding="utf-8")
+                            os.chmod(tmp, 0o600)
+                            os.replace(tmp, WIFI_SEED_FILE)
+                except OSError:
+                    pass
         return
     ssid = ""
     key_mgmt = ""
@@ -908,9 +1048,9 @@ def _ensure_ipt_rule(ns_prefix: list[str], table: str | None, chain: str, rule_a
         base = ns_prefix + [bin_path] + (["-t", table] if table else [])
         rc, _, _ = run_cmd(base + ["-C", chain] + rule_args, timeout=4)
         if rc == 0:
-            if insert_top and chain == "FORWARD":
+            if insert_top:
                 _, s_out, _ = run_cmd(base + ["-S", chain], timeout=4)
-                top_lines = "\n".join(s_out.splitlines()[:4])
+                top_lines = "\n".join(s_out.splitlines()[:5])
                 if rule_expr in top_lines:
                     continue
                 run_cmd(base + ["-D", chain] + rule_args, timeout=4)
@@ -954,10 +1094,17 @@ def _ensure_ssh_relay(lxc_pid: str) -> None:
     run_cmd(["sysctl", "-w", "net.ipv4.conf.waydroid0.rp_filter=0"], timeout=4)
 
     ns = ["nsenter", "-t", lxc_pid, "-n"]
+    _, h0_out, _ = run_cmd(ns + ["ip", "-4", "-o", "addr", "show", "dev", "host0"], timeout=3)
+    if "192.168.240.112" not in h0_out:
+        run_cmd(ns + ["sh", "-c", "ip addr replace 192.168.240.112/24 dev host0 && ip link set host0 up && ip link set lo up && ip route del default dev host0 2>/dev/null || true"], timeout=4)
+    run_cmd(ns + ["ip", "route", "replace", "192.168.240.0/24", "dev", "host0", "table", "main"], timeout=4)
+    _ensure_ip_rule(ns, "100", ["to", "192.168.240.0/24", "lookup", "main"])
     _del_ipt_rule(ns, "nat", "PREROUTING", ["-i", "wlan0", "-p", "tcp", "--dport", "22", "-j", "DNAT", "--to-destination", "192.168.240.1:22"])
     _del_ipt_rule(ns, None, "FORWARD", ["-i", "wlan0", "-o", "host0", "-p", "tcp", "--dport", "22", "-j", "ACCEPT"])
     _ensure_ipt_rule(ns, None, "INPUT", ["-p", "tcp", "--dport", "22", "-j", "ACCEPT"], insert_top=True)
+    _ensure_ipt_rule(ns, None, "INPUT", ["-s", "192.168.240.1", "-j", "ACCEPT"], insert_top=True)
     _ensure_ipt_rule(ns, None, "OUTPUT", ["-p", "tcp", "--sport", "22", "-j", "ACCEPT"], insert_top=True)
+    _ensure_ipt_rule(ns, None, "OUTPUT", ["-d", "192.168.240.1", "-j", "ACCEPT"], insert_top=True)
 
     if _SSH_RELAY_PROC is not None:
         prev_pid, proc = _SSH_RELAY_PROC
@@ -1067,6 +1214,7 @@ def wifi_netns_loop() -> None:
 
                 rc_w, _, _ = run_cmd(ns + ["ip", "link", "show", "wlan0"], timeout=3)
                 if rc_w == 0:
+                    save_host_wifi_seed()
                     moved_to_container = True
                     rc_e, _, _ = run_cmd(ns + ["ip", "link", "show", "eth0"], timeout=3)
                     if rc_e == 0:
@@ -1246,34 +1394,95 @@ def connect_wifi_network(ssid: str, pw: str = "") -> dict[str, object]:
     return {"ok": False, "out": out2 or out, "error": err2 or err}
 
 
-def get_bt_devices() -> dict[str, object]:
+def _bt_dir_mtime(mac: str) -> float:
+    best = 0.0
+    bt_root = Path("/var/lib/bluetooth")
+    if bt_root.is_dir():
+        try:
+            for ctrl in bt_root.iterdir():
+                info_p = ctrl / mac.upper() / "info"
+                if info_p.is_file():
+                    best = max(best, info_p.stat().st_mtime)
+        except OSError:
+            pass
+    return best
+
+
+def get_bt_devices(include_available: bool = False) -> dict[str, object]:
     _, show, _ = run_cmd(["bluetoothctl", "show"], timeout=5)
     powered = "Powered: yes" in show
-    _, paired_out, _ = run_cmd(["bluetoothctl", "devices", "Paired"], timeout=5)
+    if not powered:
+        return {"powered": False, "devices": []}
     _, all_out, _ = run_cmd(["bluetoothctl", "devices"], timeout=5)
-    paired_macs = {ln.split()[1] for ln in paired_out.splitlines() if ln.startswith("Device ") and len(ln.split()) >= 2}
-    devices = []
+    bonded_list: list[dict[str, object]] = []
+    unbonded_list: list[dict[str, object]] = []
     for line in all_out.splitlines():
         if not line.startswith("Device "):
             continue
         parts = line.split(" ", 2)
         if len(parts) < 3:
             continue
-        mac, name = parts[1], parts[2]
+        mac, name = parts[1], parts[2].strip()
         _, info, _ = run_cmd(["bluetoothctl", "info", mac], timeout=4)
+        bonded = "Bonded: yes" in info
+        paired = "Paired: yes" in info
+        if paired and not bonded:
+            run_cmd(["bluetoothctl", "remove", mac], timeout=4)
+            continue
         m_icon = re.search(r"Icon:\s*(\S+)", info)
         m_bat = re.search(r"Battery Percentage:.*?\((\d+)\)", info)
-        devices.append({
+        entry: dict[str, object] = {
             "mac": mac,
             "name": name,
-            "paired": mac in paired_macs,
-            "bonded": "Bonded: yes" in info,
+            "paired": bonded,
+            "bonded": bonded,
             "connected": "Connected: yes" in info,
             "icon": m_icon.group(1) if m_icon else "",
             "battery": int(m_bat.group(1)) if m_bat else -1,
-        })
-    devices.sort(key=lambda d: (not d["connected"], not d["paired"], d["name"].lower()))
-    return {"powered": powered, "devices": devices}
+            "_mtime": _bt_dir_mtime(mac),
+        }
+        if bonded:
+            bonded_list.append(entry)
+        else:
+            unbonded_list.append(entry)
+
+    # Deduplicate saved devices sharing the same human name (e.g. BLE random-MAC re-pairings of BT 5.2 Mouse)
+    by_name: dict[str, list[dict[str, object]]] = {}
+    unique_bonded: list[dict[str, object]] = []
+    for d in bonded_list:
+        nm = str(d["name"])
+        mc = str(d["mac"])
+        key = nm.strip().lower()
+        if not key or key.replace("-", ":") == mc.lower():
+            unique_bonded.append(d)
+        else:
+            by_name.setdefault(key, []).append(d)
+    for grp in by_name.values():
+        grp.sort(key=lambda x: (not bool(x["connected"]), -float(x["_mtime"])))
+        unique_bonded.append(grp[0])
+        for stale in grp[1:]:
+            run_cmd(["bluetoothctl", "remove", str(stale["mac"])], timeout=4)
+
+    bonded_names = {str(d["name"]).strip().lower() for d in unique_bonded}
+    clean_devices: list[dict[str, object]] = []
+    for d in unique_bonded:
+        d.pop("_mtime", None)
+        clean_devices.append(d)
+
+    if include_available:
+        seen_avail: set[str] = set()
+        for d in unbonded_list:
+            nm = str(d["name"]).strip()
+            mc = str(d["mac"]).strip()
+            key = nm.lower()
+            if not key or key.replace("-", ":") == mc.lower() or key in bonded_names or key in seen_avail:
+                continue
+            seen_avail.add(key)
+            d.pop("_mtime", None)
+            clean_devices.append(d)
+
+    clean_devices.sort(key=lambda d: (not bool(d["connected"]), not bool(d["bonded"]), str(d["name"]).lower()))
+    return {"powered": True, "devices": clean_devices}
 
 
 def connect_bt_device(mac: str) -> dict[str, object]:
@@ -1553,8 +1762,16 @@ def handle_command(req: dict[str, object]) -> dict[str, object]:
             run_cmd(["rfkill", "block", "bluetooth"], timeout=4)
         return {"ok": rc == 0, "out": out, "error": err}
     if cmd == "bt_scan":
+        _, b_out, _ = run_cmd(["bluetoothctl", "devices", "Bonded"], timeout=4)
+        _, a_out, _ = run_cmd(["bluetoothctl", "devices"], timeout=4)
+        b_macs = {ln.split()[1] for ln in b_out.splitlines() if ln.startswith("Device ") and len(ln.split()) >= 2}
+        for ln in a_out.splitlines():
+            if ln.startswith("Device ") and len(ln.split()) >= 2:
+                m_old = ln.split()[1]
+                if m_old not in b_macs:
+                    run_cmd(["bluetoothctl", "remove", m_old], timeout=4)
         run_cmd(["bluetoothctl", "--timeout", "6", "scan", "on"], timeout=10)
-        return {"ok": True, **get_bt_devices()}
+        return {"ok": True, **get_bt_devices(include_available=True)}
     if cmd == "bt_connect":
         mac = str(req.get("mac", "")).strip()
         if not re.fullmatch(r"[0-9A-Fa-f:]{17}", mac):
@@ -2094,6 +2311,73 @@ else
   echo "WARNING: audio_policy_volumes.xml not found; skipping 0 dB unity volume curve overlay" >&2
 fi
 
+mkdir -p \
+  /etc/pipewire/pipewire.conf.d \
+  /etc/pipewire/pipewire-pulse.conf.d \
+  /etc/wireplumber/wireplumber.conf.d \
+  /etc/systemd/user/pipewire.service.d \
+  /etc/systemd/user/pipewire-pulse.service.d
+
+cat << 'PWSMOOTH' > /etc/pipewire/pipewire.conf.d/52-w737-hal-smooth.conf
+context.properties = {
+  default.clock.rate = 48000
+  default.clock.allowed-rates = [ 48000 ]
+  default.clock.quantum = 960
+  default.clock.min-quantum = 960
+  default.clock.max-quantum = 8192
+}
+PWSMOOTH
+chmod 0644 /etc/pipewire/pipewire.conf.d/52-w737-hal-smooth.conf
+
+cat << 'PULSESMOOTH' > /etc/pipewire/pipewire-pulse.conf.d/52-w737-hal-smooth.conf
+pulse.properties = {
+  pulse.min.req = 960/48000
+  pulse.default.req = 1920/48000
+  pulse.min.frag = 960/48000
+  pulse.default.frag = 1920/48000
+  pulse.default.tlength = 3840/48000
+  pulse.min.quantum = 960/48000
+  pulse.idle.timeout = 0
+}
+PULSESMOOTH
+chmod 0644 /etc/pipewire/pipewire-pulse.conf.d/52-w737-hal-smooth.conf
+
+cat << 'WPSMOOTH' > /etc/wireplumber/wireplumber.conf.d/52-w737-hal-headroom.conf
+monitor.alsa.rules = [
+  {
+    matches = [
+      {
+        node.name = "~alsa_output.*"
+      }
+    ]
+    actions = {
+      update-props = {
+        session.suspend-timeout-seconds = 0
+        node.pause-on-idle = false
+        node.always-process = true
+        audio.rate = 48000
+        api.alsa.disable-tsched = true
+        api.alsa.period-size = 960
+        api.alsa.headroom = 2880
+      }
+    }
+  }
+]
+WPSMOOTH
+chmod 0644 /etc/wireplumber/wireplumber.conf.d/52-w737-hal-headroom.conf
+
+cat << 'PWRTCONF' > /etc/systemd/user/pipewire.service.d/w737-rt.conf
+[Service]
+Nice=-15
+PWRTCONF
+cp -f /etc/systemd/user/pipewire.service.d/w737-rt.conf /etc/systemd/user/pipewire-pulse.service.d/w737-rt.conf
+chmod 0644 /etc/systemd/user/pipewire.service.d/w737-rt.conf /etc/systemd/user/pipewire-pulse.service.d/w737-rt.conf
+
+T_UID="$(id -u tablet 2>/dev/null || echo 1000)"
+if [[ -d "/run/user/${T_UID}" ]]; then
+  su -s /bin/sh tablet -c "XDG_RUNTIME_DIR=/run/user/${T_UID} systemctl --user daemon-reload && XDG_RUNTIME_DIR=/run/user/${T_UID} systemctl --user restart pipewire pipewire-pulse wireplumber" >/dev/null 2>&1 || true
+fi
+
 echo "=== [4/6] Configuring Wi-Fi Supplicant AIDL V5 HAL, /dev/rfkill, LXC mounts & A16 props ==="
 mkdir -p "$(dirname "${OUT_SUPP_VINTF}")" "$(dirname "${OUT_SUPP_RC}")" "$(dirname "${OUT_WPA_CONF}")"
 rm -f \
@@ -2207,7 +2491,7 @@ for k, v in desired.items():
 p.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
 HALPROPS
 
-echo "=== [5/6] Staging System W737Control.apk v4.0 & Activating Native Wi-Fi / Bluetooth / HALs ==="
+echo "=== [5/6] Staging System W737Control.apk v4.1 & Activating Native Wi-Fi / Bluetooth / HALs ==="
 if ! stage_system_control_apk; then
   echo "WARNING: Could not download ${APK_URL}; keeping existing W737Control.apk if present" >&2
 fi

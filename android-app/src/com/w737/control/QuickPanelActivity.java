@@ -52,6 +52,8 @@ public class QuickPanelActivity extends Activity {
     private JSONObject lastWifiStatus = new JSONObject();
     private JSONArray lastWifiNetworks = new JSONArray();
     private JSONObject lastBtState = new JSONObject();
+    private JSONArray btAvailable = new JSONArray();
+    private boolean btPairMode = false;
     private boolean busyAction = false;
 
     private final CompoundButton.OnCheckedChangeListener switchListener = (btn, isChecked) -> {
@@ -71,14 +73,27 @@ public class QuickPanelActivity extends Activity {
                 refreshState(isChecked);
             });
         } else {
-            setStatusText(isChecked ? "Turning on Bluetooth..." : "Turning off Bluetooth...");
+            if (!isChecked) {
+                btPairMode = false;
+                btAvailable = new JSONArray();
+                try {
+                    lastBtState.put("powered", false);
+                    lastBtState.put("devices", new JSONArray());
+                } catch (Exception ignored) {
+                }
+                renderCurrentList();
+                setBusySpinner(false);
+            } else {
+                setStatusText("Turning on Bluetooth...");
+                setBusySpinner(true);
+            }
             executor.execute(() -> {
                 try {
                     HostApi.btPower(isChecked);
                 } catch (Exception ignored) {
                 }
                 BluetoothSettingsProvider.notifySettingsChanged(getApplicationContext());
-                refreshState(isChecked);
+                refreshState(false);
             });
         }
     };
@@ -275,12 +290,26 @@ public class QuickPanelActivity extends Activity {
                 refreshState(false);
             });
         } else {
+            btPairMode = true;
             setStatusText("Searching for nearby devices...");
             executor.execute(() -> {
                 try {
                     JSONObject res = HostApi.btScan();
                     if (res.has("devices")) {
                         lastBtState = res;
+                        JSONArray all = res.optJSONArray("devices");
+                        JSONArray av = new JSONArray();
+                        if (all != null) {
+                            for (int i = 0; i < all.length(); i++) {
+                                JSONObject d = all.optJSONObject(i);
+                                if (d != null && !d.optBoolean("connected", false)
+                                        && !d.optBoolean("paired", false)
+                                        && !d.optBoolean("bonded", false)) {
+                                    av.put(d);
+                                }
+                            }
+                        }
+                        btAvailable = av;
                     }
                 } catch (Exception ignored) {
                 }
@@ -402,15 +431,26 @@ public class QuickPanelActivity extends Activity {
             return;
         }
 
-        statusNote.setText("Tap a device to connect or disconnect");
+        statusNote.setText(btPairMode ? "Select a device to pair or connect" : "Tap a saved device to connect or disconnect");
         JSONArray devs = lastBtState.optJSONArray("devices");
         if (devs != null) {
             for (int i = 0; i < devs.length(); i++) {
                 JSONObject d = devs.optJSONObject(i);
-                if (d == null) {
-                    continue;
+                if (d != null && (d.optBoolean("connected", false) || d.optBoolean("paired", false) || d.optBoolean("bonded", false))) {
+                    listContainer.addView(buildBtDialogRow(d));
                 }
-                listContainer.addView(buildBtDialogRow(d));
+            }
+        }
+        if (btPairMode && btAvailable.length() > 0) {
+            TextView avHdr = makeText("Available devices", 12f, theme.accent, true);
+            avHdr.setPadding(BluetoothSettingsActivity.dp(this, 8), BluetoothSettingsActivity.dp(this, 4),
+                BluetoothSettingsActivity.dp(this, 8), BluetoothSettingsActivity.dp(this, 6));
+            listContainer.addView(avHdr);
+            for (int i = 0; i < btAvailable.length(); i++) {
+                JSONObject d = btAvailable.optJSONObject(i);
+                if (d != null) {
+                    listContainer.addView(buildBtDialogRow(d));
+                }
             }
         }
         listContainer.addView(buildPairRow());
@@ -475,6 +515,10 @@ public class QuickPanelActivity extends Activity {
                 return;
             }
             busyAction = true;
+            if ("connect".equals(action)) {
+                btPairMode = false;
+                btAvailable = new JSONArray();
+            }
             setStatusText(label);
             setBusySpinner(true);
             executor.execute(() -> {
