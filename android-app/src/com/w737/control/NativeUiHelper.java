@@ -322,90 +322,97 @@ public final class NativeUiHelper {
             if (d == null) {
                 continue;
             }
-            String mac = d.optString("mac", "").trim();
-            String name = d.optString("name", mac).trim();
-            boolean conn = d.optBoolean("connected", false);
-            boolean paired = d.optBoolean("paired", false);
-            boolean bonded = d.optBoolean("bonded", false);
+            container.addView(buildBtDeviceRow(ctx, d, listener));
+        }
+    }
 
-            LinearLayout row = new LinearLayout(ctx);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setBackground(roundBg(C_CARD2, 14, conn ? C_ACCENT : 0, ctx));
-            int p = dp(ctx, 12);
-            row.setPadding(p, p, p, p);
-            row.setLayoutParams(rowMargin(ctx, 8));
+    public static LinearLayout buildBtDeviceRow(
+            Context ctx,
+            JSONObject d,
+            BtActionListener listener) {
+        String mac = d.optString("mac", "").trim();
+        String name = d.optString("name", mac).trim();
+        boolean conn = d.optBoolean("connected", false);
+        boolean paired = d.optBoolean("paired", false);
+        boolean bonded = d.optBoolean("bonded", false);
 
-            LinearLayout col = new LinearLayout(ctx);
-            col.setOrientation(LinearLayout.VERTICAL);
-            col.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(roundBg(C_CARD2, 14, conn ? C_ACCENT : 0, ctx));
+        int p = dp(ctx, 12);
+        row.setPadding(p, p, p, p);
+        row.setLayoutParams(rowMargin(ctx, 8));
 
-            TextView nameTv = makeText(ctx, name.isEmpty() ? mac : name, 14f, C_TEXT, true);
-            nameTv.setMaxLines(1);
-            nameTv.setEllipsize(TextUtils.TruncateAt.END);
-            col.addView(nameTv);
+        LinearLayout col = new LinearLayout(ctx);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-            String sub;
-            int subColor = C_MUTED;
-            if (conn) {
-                sub = "Đang kết nối • " + mac;
-                subColor = C_OK;
-            } else if (paired && !bonded) {
-                sub = "Chưa bond mã hóa (bấm Kết nối để tự sửa) • " + mac;
-                subColor = C_DANGER;
-            } else if (paired || bonded) {
-                sub = "Đã ghép đôi • " + mac;
-            } else {
-                sub = "Khả dụng • " + mac;
+        TextView nameTv = makeText(ctx, name.isEmpty() ? mac : name, 14f, C_TEXT, true);
+        nameTv.setMaxLines(1);
+        nameTv.setEllipsize(TextUtils.TruncateAt.END);
+        col.addView(nameTv);
+
+        String sub;
+        int subColor = C_MUTED;
+        if (conn) {
+            sub = "Connected • " + mac;
+            subColor = C_OK;
+        } else if (paired && !bonded) {
+            sub = "Needs encryption bond (tap Connect) • " + mac;
+            subColor = C_DANGER;
+        } else if (paired || bonded) {
+            sub = "Paired • " + mac;
+        } else {
+            sub = "Available • " + mac;
+        }
+        col.addView(makeText(ctx, sub, 12f, subColor, false));
+        row.addView(col);
+
+        Button connBtn = makeButton(
+            ctx,
+            conn ? "Disconnect" : "Connect",
+            conn ? C_DANGER_BG : C_ACCENT,
+            conn ? C_DANGER : C_ACCENT_FG,
+            v -> {
+                if (listener == null) {
+                    return;
+                }
+                if (conn) {
+                    listener.onDisconnectBt(mac);
+                } else {
+                    listener.onConnectBt(mac);
+                }
             }
-            col.addView(makeText(ctx, sub, 12f, subColor, false));
-            row.addView(col);
+        );
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        clp.leftMargin = dp(ctx, 8);
+        connBtn.setLayoutParams(clp);
+        row.addView(connBtn);
 
-            Button connBtn = makeButton(
+        if (paired || bonded) {
+            Button rmBtn = makeButton(
                 ctx,
-                conn ? "Ngắt" : "Kết nối",
-                conn ? C_DANGER_BG : C_ACCENT,
-                conn ? C_DANGER : C_ACCENT_FG,
+                "Forget",
+                C_CARD,
+                C_MUTED,
                 v -> {
-                    if (listener == null) {
-                        return;
-                    }
-                    if (conn) {
-                        listener.onDisconnectBt(mac);
-                    } else {
-                        listener.onConnectBt(mac);
+                    if (listener != null) {
+                        listener.onRemoveBt(mac);
                     }
                 }
             );
-            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             );
-            clp.leftMargin = dp(ctx, 8);
-            connBtn.setLayoutParams(clp);
-            row.addView(connBtn);
-
-            if (paired || bonded) {
-                Button rmBtn = makeButton(
-                    ctx,
-                    "Quên",
-                    C_CARD,
-                    C_MUTED,
-                    v -> {
-                        if (listener != null) {
-                            listener.onRemoveBt(mac);
-                        }
-                    }
-                );
-                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                );
-                rlp.leftMargin = dp(ctx, 6);
-                rmBtn.setLayoutParams(rlp);
-                row.addView(rmBtn);
-            }
-            container.addView(row);
+            rlp.leftMargin = dp(ctx, 6);
+            rmBtn.setLayoutParams(rlp);
+            row.addView(rmBtn);
         }
+        return row;
     }
 }

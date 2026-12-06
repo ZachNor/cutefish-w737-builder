@@ -199,6 +199,26 @@ public final class HostApi {
         return httpRequest("POST", path, body);
     }
 
+    public static JSONObject getStatus() throws Exception {
+        return getJson("/api/status");
+    }
+
+    public static JSONObject btPower(boolean on) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("on", on);
+        return postJson("/api/bt/power", body);
+    }
+
+    public static JSONObject btScan() throws Exception {
+        return postJson("/api/bt/scan", new JSONObject());
+    }
+
+    public static JSONObject btAction(String action, String mac) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("mac", mac);
+        return postJson("/api/bt/" + action, body);
+    }
+
     private static JSONObject httpRequest(String method, String path, JSONObject payload) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(BASE_URL + path).openConnection();
         conn.setRequestMethod(method);

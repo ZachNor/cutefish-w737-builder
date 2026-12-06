@@ -4,4 +4,5 @@
     <string name="tile_wifi_label">W737 Wi-Fi</string>
     <string name="tile_bt_label">W737 Bluetooth</string>
     <string name="tile_win_label">Windows 11</string>
+    <string name="bt_settings_title">Bluetooth</string>
 </resources>

@@ -1,12 +1,15 @@
 package com.w737.control;
 
+import android.content.Intent;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.service.quicksettings.Tile;
 import android.service.quicksettings.TileService;
 
 import org.json.JSONObject;
 
+import java.io.File;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -70,7 +73,21 @@ public class WifiTileService extends TileService {
     @Override
     public void onClick() {
         HostApi.init(getApplicationContext());
-        unlockAndRun(() -> TileLaunchHelper.launchSheet(this, QuickPanelActivity.MODE_WIFI));
+        unlockAndRun(() -> {
+            if (new File("/sys/class/net/wlan0").exists()) {
+                Intent panel = new Intent("android.settings.panel.action.INTERNET_CONNECTIVITY");
+                if (panel.resolveActivity(getPackageManager()) != null) {
+                    TileLaunchHelper.launchIntent(this, panel, 2001);
+                    return;
+                }
+                Intent wifiSettings = new Intent(Settings.ACTION_WIFI_SETTINGS);
+                if (wifiSettings.resolveActivity(getPackageManager()) != null) {
+                    TileLaunchHelper.launchIntent(this, wifiSettings, 2002);
+                    return;
+                }
+            }
+            TileLaunchHelper.launchSheet(this, QuickPanelActivity.MODE_WIFI);
+        });
     }
 
     @Override

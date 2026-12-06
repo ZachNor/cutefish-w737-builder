@@ -30,10 +30,16 @@ for arg in "$@"; do
 done
 
 OVERLAY_VENDOR="/var/lib/waydroid/overlay/vendor"
+OVERLAY_SYSTEM="/var/lib/waydroid/overlay/system"
 RW_VENDOR="/var/lib/waydroid/overlay_rw/vendor"
+RW_SYSTEM="/var/lib/waydroid/overlay_rw/system"
 OUT_LIGHT_SO="${OVERLAY_VENDOR}/lib64/libw737_light_fix.so"
 OUT_LIGHT_RC="${OVERLAY_VENDOR}/etc/init/android.hardware.light@2.0-service.waydroid.rc"
 OUT_VOL_XML="${OVERLAY_VENDOR}/etc/audio_policy_volumes.xml"
+OUT_SUPP_VINTF="${OVERLAY_VENDOR}/etc/vintf/manifest/android.hardware.wifi.supplicant.xml"
+OUT_SUPP_RC="${OVERLAY_VENDOR}/etc/init/android.hardware.wifi.supplicant-service.rc"
+OUT_WPA_CONF="${OVERLAY_VENDOR}/etc/wifi/wpa_supplicant.conf"
+OUT_SYS_APK="${OVERLAY_SYSTEM}/app/W737Control/W737Control.apk"
 CFG_FILE="/var/lib/waydroid/waydroid.cfg"
 PROP_FILE="/var/lib/waydroid/waydroid_base.prop"
 NODES_FILE="/var/lib/waydroid/lxc/waydroid/config_nodes"
@@ -41,26 +47,31 @@ APK_URL="https://github.com/ZachNor/cutefish-w737-builder/releases/download/w737
 
 print_native_status() {
   echo ""
-  echo "=== [NATIVE HAL STATUS] W737 Display, Unified Audio, Unix Socket & App ==="
+  echo "=== [NATIVE HAL STATUS] W737 Display, Wi-Fi, Bluetooth, Audio & App ==="
   systemctl is-active w737-hw-daemon.service 2>/dev/null | sed 's/^/w737-hw-daemon.service: /' || echo "w737-hw-daemon.service: inactive"
   ls -la /run/w737-hw/control.sock 2>/dev/null || echo "/run/w737-hw/control.sock: missing"
   ls -la /sys/class/backlight/w737_bl/brightness /sys/class/backlight/w737_bl/max_brightness 2>/dev/null || echo "w737_bl sysfs: missing"
-  ls -la "${OUT_LIGHT_SO}" "${OUT_LIGHT_RC}" "${OUT_VOL_XML}" 2>/dev/null || true
-  grep -E 'w737_backlight|w737_hw' "${NODES_FILE}" 2>/dev/null || echo "(no LXC w737_backlight/w737_hw mounts in config_nodes)"
-  grep -E 'persist\.waydroid\.fake_wifi|ro\.config\.media_vol_steps' "${PROP_FILE}" 2>/dev/null || echo "(no fake_wifi / media_vol_steps in waydroid_base.prop)"
+  ls -la "${OUT_LIGHT_SO}" "${OUT_LIGHT_RC}" "${OUT_VOL_XML}" "${OUT_SUPP_VINTF}" "${OUT_SUPP_RC}" "${OUT_SYS_APK}" 2>/dev/null || true
+  grep -E 'w737_backlight|w737_hw|rfkill' "${NODES_FILE}" 2>/dev/null || echo "(no LXC w737_backlight/w737_hw/rfkill mounts in config_nodes)"
+  grep -E 'persist\.waydroid\.fake_wifi|ro\.config\.media_vol_steps' "${PROP_FILE}" 2>/dev/null || echo "(no media_vol_steps in waydroid_base.prop)"
+  echo "Host net: $(ip -4 -br addr show 2>/dev/null | tr '\n' ';' || true)"
 
   if waydroid status 2>/dev/null | grep -qi "RUNNING"; then
     waydroid shell -- sh -c '
       echo "Container /dev/w737_backlight:"; ls -la /dev/w737_backlight/brightness /dev/w737_backlight/max_brightness 2>/dev/null || echo "  missing"
       echo "Container /dev/w737_hw:"; ls -la /dev/w737_hw/control.sock 2>/dev/null || echo "  missing"
+      echo "Container /dev/rfkill:"; ls -la /dev/rfkill 2>/dev/null || echo "  missing"
+      echo "Container net: $(ip -4 -br addr show 2>/dev/null | tr "\n" ";" || true)"
       echo "fake_wifi=$(getprop persist.waydroid.fake_wifi) media_vol_steps=$(getprop ro.config.media_vol_steps)"
+      echo "ISupplicant check: $(service check android.hardware.wifi.supplicant.ISupplicant/default 2>/dev/null || true)"
+      cmd wifi status 2>/dev/null | head -n 10 || true
       LPID=$(pidof android.hardware.light@2.0-service.waydroid 2>/dev/null || true)
       if [ -n "$LPID" ]; then
         echo "light-hal PID=$LPID $(grep -o libw737_light_fix.so /proc/$LPID/maps 2>/dev/null | head -n1 || echo NOT_PRELOADED)"
       else
         echo "light-hal PID: not running"
       fi
-      dumpsys package com.w737.control 2>/dev/null | grep -E "versionCode=|versionName=" | head -n 3 || true
+      dumpsys package com.w737.control 2>/dev/null | grep -E "versionCode=|versionName=|codePath=|pkgFlags=" | head -n 5 || true
       dumpsys audio 2>/dev/null | grep -A 5 "STREAM_MUSIC" | head -n 10 || true
       logcat -d 2>/dev/null | grep -E "W737LightFix|W737BrightnessSync" | tail -n 6 || true
     ' 2>/dev/null || true
@@ -79,51 +90,32 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
-install_native_control_apk() {
-  if ! waydroid status 2>/dev/null | grep -qi "RUNNING"; then
-    if [[ "${MODE}" == "apk-only" ]]; then
-      echo "ERROR: Waydroid container is not RUNNING; start Waydroid first." >&2
-      exit 1
-    fi
-    echo "WARNING: Waydroid container is not RUNNING; skipping W737Control.apk install." >&2
-    return 0
-  fi
-
+stage_system_control_apk() {
   local TMP_APK="/tmp/W737Control-native.apk"
   rm -f "${TMP_APK}"
   if ! (curl -fL --retry 4 "${APK_URL}" -o "${TMP_APK}" && [[ -s "${TMP_APK}" ]] && [[ "$(wc -c < "${TMP_APK}")" -gt 4096 ]]); then
     rm -f "${TMP_APK}"
-    if [[ "${MODE}" == "apk-only" ]]; then
-      echo "ERROR: Could not download ${APK_URL}" >&2
-      exit 1
-    fi
-    echo "WARNING: Could not download ${APK_URL}; skipping APK update" >&2
+    return 1
+  fi
+  mkdir -p "$(dirname "${OUT_SYS_APK}")"
+  rm -rf "${RW_SYSTEM}/app/W737Control"
+  chmod 0755 "$(dirname "${OUT_SYS_APK}")"
+  cp -f "${TMP_APK}" "${OUT_SYS_APK}.tmp"
+  chmod 0644 "${OUT_SYS_APK}.tmp"
+  chown root:root "${OUT_SYS_APK}.tmp"
+  mv -f "${OUT_SYS_APK}.tmp" "${OUT_SYS_APK}"
+  rm -f "${TMP_APK}"
+  echo "Staged W737Control.apk -> ${OUT_SYS_APK} ($(wc -c < "${OUT_SYS_APK}" | tr -d '[:space:]') bytes)"
+  return 0
+}
+
+sync_control_app_runtime() {
+  if ! waydroid status 2>/dev/null | grep -qi "RUNNING"; then
     return 0
   fi
 
-  local APK_SZ OLD_TILES PM_OUT VER_INFO TOKEN_FILE APP_UG
-  APK_SZ="$(wc -c < "${TMP_APK}" | tr -d '[:space:]')"
-  OLD_TILES="$(waydroid shell -- settings get secure sysui_qs_tiles 2>/dev/null | tr -d '\r\n' || true)"
-
-  PM_OUT="$(waydroid shell -- pm install -r -S "${APK_SZ}" < "${TMP_APK}" 2>&1 || true)"
-  if [[ "${PM_OUT}" != *"Success"* ]]; then
-    echo "Existing APK signature differs or upgrade rejected (${PM_OUT%%$'\n'*}); clean-reinstalling com.w737.control..."
-    waydroid shell -- sh -c 'cat > /data/local/tmp/W737Control.apk && chmod 0644 /data/local/tmp/W737Control.apk' < "${TMP_APK}"
-    waydroid shell -- pm uninstall com.w737.control >/dev/null 2>&1 || true
-    PM_OUT="$(waydroid shell -- pm install -r /data/local/tmp/W737Control.apk 2>&1 || true)"
-    waydroid shell -- rm -f /data/local/tmp/W737Control.apk >/dev/null 2>&1 || true
-  fi
-  rm -f "${TMP_APK}"
-
-  if [[ "${PM_OUT}" != *"Success"* ]]; then
-    echo "ERROR: Failed to install W737Control.apk: ${PM_OUT}" >&2
-    exit 1
-  fi
-
-  VER_INFO="$(waydroid shell -- sh -c 'dumpsys package com.w737.control 2>/dev/null | grep -E "versionCode=|versionName=" | head -n 2 | tr "\n" " "' | tr -d '\r' || true)"
-  echo "Installed W737Control.apk (${APK_SZ} bytes) -> ${VER_INFO}"
-
-  TOKEN_FILE="/etc/w737-control.token"
+  local TOKEN_FILE="/etc/w737-control.token"
+  local APP_UG
   if [[ ! -s "${TOKEN_FILE}" ]]; then
     python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > "${TOKEN_FILE}"
     chmod 0600 "${TOKEN_FILE}"
@@ -139,11 +131,12 @@ install_native_control_apk() {
     " >/dev/null 2>&1 || true
   fi
 
-  if [[ -n "${OLD_TILES}" && "${OLD_TILES}" != "null" && "${OLD_TILES}" == *"com.w737.control"* ]]; then
-    waydroid shell -- settings put secure sysui_qs_tiles "${OLD_TILES}" >/dev/null 2>&1 || true
-  fi
   waydroid shell -- sh -c '
-    cmd statusbar add-tile com.w737.control/com.w737.control.WifiTileService >/dev/null 2>&1 || true
+    if [ -d /sys/class/net/wlan0 ]; then
+      cmd statusbar remove-tile com.w737.control/com.w737.control.WifiTileService >/dev/null 2>&1 || true
+    else
+      cmd statusbar add-tile com.w737.control/com.w737.control.WifiTileService >/dev/null 2>&1 || true
+    fi
     cmd statusbar add-tile com.w737.control/com.w737.control.BluetoothTileService >/dev/null 2>&1 || true
     cmd statusbar add-tile com.w737.control/com.w737.control.WindowsTileService >/dev/null 2>&1 || true
     dumpsys deviceidle whitelist +com.w737.control >/dev/null 2>&1 || true
@@ -155,8 +148,69 @@ install_native_control_apk() {
   ' >/dev/null 2>&1 || true
 }
 
+install_native_control_apk() {
+  if ! waydroid status 2>/dev/null | grep -qi "RUNNING"; then
+    if [[ "${MODE}" == "apk-only" ]]; then
+      echo "ERROR: Waydroid container is not RUNNING; start Waydroid first." >&2
+      exit 1
+    fi
+    echo "WARNING: Waydroid container is not RUNNING; skipping W737Control.apk runtime sync." >&2
+    return 0
+  fi
+
+  local PKG_FLAGS
+  PKG_FLAGS="$(waydroid shell -- sh -c 'dumpsys package com.w737.control 2>/dev/null | grep -E "codePath=|pkgFlags=" | tr "\n" " "' | tr -d '\r' || true)"
+
+  if [[ "${MODE}" == "apk-only" || "${PKG_FLAGS}" != *"/system/app/W737Control"* ]]; then
+    if ! stage_system_control_apk; then
+      if [[ "${MODE}" == "apk-only" ]]; then
+        echo "ERROR: Could not download ${APK_URL}" >&2
+        exit 1
+      fi
+      echo "WARNING: Could not download ${APK_URL}; skipping APK update" >&2
+      sync_control_app_runtime
+      return 0
+    fi
+
+    local APK_SZ OLD_TILES PM_OUT VER_INFO
+    APK_SZ="$(wc -c < "${OUT_SYS_APK}" | tr -d '[:space:]')"
+    OLD_TILES="$(waydroid shell -- settings get secure sysui_qs_tiles 2>/dev/null | tr -d '\r\n' || true)"
+
+    PM_OUT="$(waydroid shell -- pm install -r -S "${APK_SZ}" < "${OUT_SYS_APK}" 2>&1 || true)"
+    if [[ "${PM_OUT}" != *"Success"* ]]; then
+      if [[ "${PKG_FLAGS}" == *"SYSTEM"* ]]; then
+        echo "System APK signature updated in ${OUT_SYS_APK}; restart Waydroid to load new /system/app APK cleanly."
+      else
+        echo "Existing APK signature differs or upgrade rejected (${PM_OUT%%$'\n'*}); clean-reinstalling com.w737.control..."
+        waydroid shell -- sh -c 'cat > /data/local/tmp/W737Control.apk && chmod 0644 /data/local/tmp/W737Control.apk' < "${OUT_SYS_APK}"
+        waydroid shell -- pm uninstall com.w737.control >/dev/null 2>&1 || true
+        PM_OUT="$(waydroid shell -- pm install -r /data/local/tmp/W737Control.apk 2>&1 || true)"
+        waydroid shell -- rm -f /data/local/tmp/W737Control.apk >/dev/null 2>&1 || true
+      fi
+    fi
+
+    if [[ "${PM_OUT}" == *"Success"* ]]; then
+      VER_INFO="$(waydroid shell -- sh -c 'dumpsys package com.w737.control 2>/dev/null | grep -E "versionCode=|versionName=" | head -n 2 | tr "\n" " "' | tr -d '\r' || true)"
+      echo "Installed W737Control.apk (${APK_SZ} bytes) -> ${VER_INFO}"
+    elif [[ "${PKG_FLAGS}" != *"SYSTEM"* ]]; then
+      echo "ERROR: Failed to install W737Control.apk: ${PM_OUT}" >&2
+      exit 1
+    fi
+
+    if [[ -n "${OLD_TILES}" && "${OLD_TILES}" != "null" && "${OLD_TILES}" == *"com.w737.control"* ]]; then
+      waydroid shell -- settings put secure sysui_qs_tiles "${OLD_TILES}" >/dev/null 2>&1 || true
+    fi
+  else
+    local VER_INFO
+    VER_INFO="$(waydroid shell -- sh -c 'dumpsys package com.w737.control 2>/dev/null | grep -E "versionCode=|versionName=|codePath=" | tr "\n" " "' | tr -d '\r' || true)"
+    echo "Loaded System W737Control.apk -> ${VER_INFO}"
+  fi
+
+  sync_control_app_runtime
+}
+
 if [[ "${MODE}" == "apk-only" ]]; then
-  echo "=== [APK-ONLY] Upgrading Native W737Control.apk v2.0 & Quick Settings tiles ==="
+  echo "=== [APK-ONLY] Upgrading Native W737Control.apk v3.0 & Quick Settings tiles ==="
   install_native_control_apk
   print_native_status
   exit 0
@@ -169,15 +223,25 @@ if [[ "${MODE}" == "rollback" ]]; then
   rm -f \
     /etc/systemd/system/w737-hw-daemon.service \
     /usr/local/sbin/w737-hw-daemon \
+    /etc/default/w737-native-hal \
     /etc/tmpfiles.d/w737-hw.conf \
     /etc/udev/rules.d/99-w737-backlight-hal.rules \
+    /var/lib/w737-seed-wifi.json \
+    /var/lib/w737-wifi-seeded \
     "${OUT_LIGHT_SO}" "${OUT_LIGHT_RC}" "${OUT_VOL_XML}" \
+    "${OUT_SUPP_VINTF}" "${OUT_SUPP_RC}" "${OUT_WPA_CONF}" \
     "${RW_VENDOR}/lib64/libw737_light_fix.so" \
     "${RW_VENDOR}/etc/init/android.hardware.light@2.0-service.waydroid.rc" \
-    "${RW_VENDOR}/etc/audio_policy_volumes.xml"
-  rm -rf /run/w737-hw
+    "${RW_VENDOR}/etc/audio_policy_volumes.xml" \
+    "${RW_VENDOR}/etc/vintf/manifest/android.hardware.wifi.supplicant.xml" \
+    "${RW_VENDOR}/etc/init/android.hardware.wifi.supplicant-service.rc" \
+    "${RW_VENDOR}/etc/wifi/wpa_supplicant.conf"
+  rm -rf /run/w737-hw "${OVERLAY_SYSTEM}/app/W737Control" "${RW_SYSTEM}/app/W737Control"
+  ip route del default via 192.168.240.112 dev waydroid0 >/dev/null 2>&1 || true
+  rfkill unblock wifi >/dev/null 2>&1 || true
+  nmcli dev set wlan0 managed yes >/dev/null 2>&1 || true
   if [[ -f "${NODES_FILE}" ]]; then
-    sed -i '\|w737_backlight|d; \|w737_hw|d' "${NODES_FILE}"
+    sed -i '\|w737_backlight|d; \|w737_hw|d; \|dev/rfkill|d' "${NODES_FILE}"
   fi
   if [[ -f "${PROP_FILE}" ]]; then
     sed -i '/^persist\.waydroid\.fake_wifi=/d; /^ro\.config\.media_vol_steps=/d' "${PROP_FILE}"
@@ -188,14 +252,30 @@ if [[ "${MODE}" == "rollback" ]]; then
   exit 0
 fi
 
-echo "=== [1/6] Configuring udev backlight permissions, tmpfiles & w737-hw-daemon (Unix Socket + AVRCP Sync) ==="
-mkdir -p /etc/udev/rules.d /etc/tmpfiles.d /etc/systemd/system /run/w737-hw
+echo "=== [1/6] Configuring iw/rfkill, backlight permissions & w737-hw-daemon (Socket + AVRCP + phy0 netns) ==="
+mkdir -p /etc/udev/rules.d /etc/tmpfiles.d /etc/systemd/system /etc/default /run/w737-hw
 chmod 0755 /run/w737-hw
+BUILD_DIR="/tmp/w737_native_hal_build"
+trap 'rm -rf "${BUILD_DIR}" /run/w737-hw/wifi-setup.pause' EXIT
+touch /run/w737-hw/wifi-setup.pause
+
+if ! command -v iw >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+  apt-get install -y --no-install-recommends iw
+fi
+
+if [[ ! -f /etc/default/w737-native-hal ]]; then
+  echo "NATIVE_ANDROID_WIFI=1" > /etc/default/w737-native-hal
+  chmod 0644 /etc/default/w737-native-hal
+fi
 
 cat << 'BLUDEV' > /etc/udev/rules.d/99-w737-backlight-hal.rules
 ACTION=="add|bind|change", SUBSYSTEM=="backlight", KERNEL=="w737_bl", RUN+="/bin/chown 1000:1000 /sys/class/backlight/%k/brightness /sys/class/backlight/%k/bl_power", RUN+="/bin/chmod 0664 /sys/class/backlight/%k/brightness /sys/class/backlight/%k/bl_power"
+ACTION=="add|change", SUBSYSTEM=="misc", KERNEL=="rfkill", MODE="0666"
 BLUDEV
 chmod 0644 /etc/udev/rules.d/99-w737-backlight-hal.rules
+chmod 0666 /dev/rfkill 2>/dev/null || true
 
 for bf in /sys/class/backlight/w737_bl/brightness /sys/class/backlight/w737_bl/bl_power; do
   if [[ -e "${bf}" ]]; then
@@ -229,6 +309,7 @@ fi
 cat << 'HWDAEMON' > /usr/local/sbin/w737-hw-daemon
 #!/usr/bin/env python3
 """Native Unix-socket hardware control & real-time PipeWire AVRCP volume daemon for Galaxy Book2 W737."""
+import configparser
 from http.server import ThreadingHTTPServer
 import hmac
 import json
@@ -236,6 +317,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shlex
 import socket
 import socketserver
 import struct
@@ -245,6 +327,10 @@ import time
 
 SOCK_DIR = Path("/run/w737-hw")
 SOCK_PATH = SOCK_DIR / "control.sock"
+WIFI_PAUSE_FILE = SOCK_DIR / "wifi-setup.pause"
+NATIVE_HAL_ENV = Path("/etc/default/w737-native-hal")
+WIFI_SEED_FILE = Path("/var/lib/w737-seed-wifi.json")
+WIFI_SEEDED_FLAG = Path("/var/lib/w737-wifi-seeded")
 TOKEN_PATH = Path("/etc/w737-control.token")
 BRIGHTNESS_SAVE = Path("/run/w737-saved-brightness")
 ORIENT_APPS_FILE = Path("/var/lib/w737-free-orient-apps.txt")
@@ -459,7 +545,273 @@ def audio_watch_loop() -> None:
         time.sleep(2.0)
 
 
+def get_waydroid_pid() -> str:
+    for cmd in (
+        ["lxc-info", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "-pH"],
+        ["lxc-info", "-n", "waydroid", "-pH"],
+    ):
+        rc, out, _ = run_cmd(cmd, timeout=4)
+        pid = out.strip()
+        if rc == 0 and pid.isdigit() and int(pid) > 1:
+            return pid
+    return ""
+
+
+def map_nm_security(key_mgmt: str) -> str:
+    km = str(key_mgmt or "").strip().lower()
+    if "sae" in km:
+        return "wpa3"
+    if "wpa" in km:
+        return "wpa2"
+    return "open"
+
+
+def save_host_wifi_seed() -> None:
+    if not Path("/sys/class/net/wlan0").exists():
+        return
+    ssid = ""
+    key_mgmt = ""
+    psk = ""
+    rc, out, _ = run_cmd(
+        ["nmcli", "-s", "-g", "802-11-wireless.ssid,802-11-wireless-security.key-mgmt,802-11-wireless-security.psk",
+         "connection", "show", "--active"],
+        timeout=5,
+    )
+    if rc == 0 and out:
+        vals = [line.strip() for line in out.splitlines()]
+        if len(vals) >= 1 and vals[0] and len(vals) <= 3:
+            ssid = vals[0]
+            key_mgmt = vals[1] if len(vals) >= 2 else ""
+            psk = vals[2] if len(vals) >= 3 else ""
+    if not ssid:
+        rc_a, names_out, _ = run_cmd(["nmcli", "-t", "-f", "TYPE,UUID", "connection", "show", "--active"], timeout=5)
+        if rc_a == 0:
+            for ln in names_out.splitlines():
+                if ln.startswith("802-11-wireless:"):
+                    uuid = ln.split(":", 1)[1].strip()
+                    rc_v, det, _ = run_cmd(
+                        ["nmcli", "-s", "-g", "802-11-wireless.ssid,802-11-wireless-security.key-mgmt,802-11-wireless-security.psk",
+                         "connection", "show", "uuid", uuid],
+                        timeout=5,
+                    )
+                    if rc_v == 0 and det:
+                        vals = det.splitlines()
+                        if vals and vals[0].strip():
+                            ssid = vals[0].strip()
+                            key_mgmt = vals[1].strip() if len(vals) >= 2 else ""
+                            psk = vals[2].strip() if len(vals) >= 3 else ""
+                            break
+    if not ssid:
+        nm_dir = Path("/etc/NetworkManager/system-connections")
+        if nm_dir.is_dir():
+            files = sorted(nm_dir.glob("*.nmconnection"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for f in files:
+                try:
+                    cp = configparser.ConfigParser(interpolation=None)
+                    cp.read(f, encoding="utf-8")
+                    if cp.has_section("wifi") and cp.has_option("wifi", "ssid"):
+                        ssid = cp.get("wifi", "ssid").strip()
+                        key_mgmt = cp.get("wifi-security", "key-mgmt", fallback="").strip()
+                        psk = cp.get("wifi-security", "psk", fallback="").strip()
+                        if ssid:
+                            break
+                except Exception:
+                    continue
+    if ssid:
+        payload = {"ssid": ssid, "security": map_nm_security(key_mgmt), "psk": psk}
+        tmp = WIFI_SEED_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, WIFI_SEED_FILE)
+
+
+def native_wifi_enabled() -> bool:
+    if not NATIVE_HAL_ENV.is_file():
+        return True
+    try:
+        for ln in NATIVE_HAL_ENV.read_text(encoding="utf-8").splitlines():
+            s = ln.strip()
+            if s.startswith("NATIVE_ANDROID_WIFI="):
+                val = s.split("=", 1)[1].strip().strip('"\'')
+                return val not in ("0", "false", "no", "off")
+    except OSError:
+        pass
+    return True
+
+
+def _ensure_ipt_rule(ns_prefix: list[str], table: str | None, chain: str, rule_args: list[str], insert_top: bool = False) -> None:
+    base = ns_prefix + ["iptables"] + (["-t", table] if table else [])
+    rc, _, _ = run_cmd(base + ["-C", chain] + rule_args, timeout=4)
+    if rc == 0:
+        return
+    op = ["-I", chain, "1"] if insert_top else ["-A", chain]
+    run_cmd(base + op + rule_args, timeout=4)
+
+
+def _ensure_ip_rule(ns_prefix: list[str], pref: str, rule_expr: list[str]) -> None:
+    _, out, _ = run_cmd(ns_prefix + ["ip", "rule", "show"], timeout=4)
+    if f"{pref}:" in out:
+        return
+    run_cmd(ns_prefix + ["ip", "rule", "add", "pref", pref] + rule_expr, timeout=4)
+
+
+def _configure_container_routing(lxc_pid: str, gw: str) -> None:
+    ns = ["nsenter", "-t", lxc_pid, "-n"]
+    run_cmd(ns + ["sysctl", "-w", "net.ipv4.ip_forward=1"], timeout=4)
+    run_cmd(ns + ["ip", "route", "replace", "192.168.240.0/24", "dev", "host0", "table", "main"], timeout=4)
+    run_cmd(ns + ["ip", "route", "replace", "default", "via", gw, "dev", "wlan0", "onlink", "table", "240"], timeout=4)
+    _ensure_ip_rule(ns, "100", ["to", "192.168.240.0/24", "lookup", "main"])
+    _ensure_ip_rule(ns, "101", ["from", "192.168.240.0/24", "lookup", "240"])
+    _ensure_ipt_rule(ns, "nat", "POSTROUTING", ["-s", "192.168.240.0/24", "-o", "wlan0", "-j", "MASQUERADE"])
+    _ensure_ipt_rule(ns, "nat", "PREROUTING", ["-i", "wlan0", "-p", "tcp", "--dport", "22", "-j", "DNAT", "--to-destination", "192.168.240.1:22"])
+    _ensure_ipt_rule(ns, None, "FORWARD", ["-i", "host0", "-o", "wlan0", "-j", "ACCEPT"], insert_top=True)
+    _ensure_ipt_rule(ns, None, "FORWARD", ["-i", "wlan0", "-o", "host0", "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT"], insert_top=True)
+    _ensure_ipt_rule(ns, None, "FORWARD", ["-i", "wlan0", "-o", "host0", "-p", "tcp", "--dport", "22", "-j", "ACCEPT"], insert_top=True)
+
+    run_cmd(["sysctl", "-w", "net.ipv4.ip_forward=1"], timeout=4)
+    run_cmd(["ip", "addr", "replace", "192.168.240.1/24", "dev", "waydroid0"], timeout=4)
+    run_cmd(["ip", "link", "set", "waydroid0", "up"], timeout=4)
+    run_cmd(["ip", "route", "replace", "default", "via", "192.168.240.112", "dev", "waydroid0", "metric", "50"], timeout=4)
+    try:
+        rc_p = Path("/etc/resolv.conf")
+        rc_txt = rc_p.read_text(encoding="utf-8") if rc_p.is_file() else ""
+        ext_ns = [
+            ln for ln in rc_txt.splitlines()
+            if ln.strip().startswith("nameserver ") and "127.0.0.53" not in ln and "127.0.0.1" not in ln
+        ]
+        if not ext_ns:
+            rc_p.write_text("nameserver 1.1.1.1\nnameserver 8.8.8.8\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def wifi_netns_loop() -> None:
+    """Move WCN3990 phy0 into Waydroid netns when running and restore wlan0 to host on stop."""
+    last_lxc_pid = ""
+    last_gw = ""
+    boot_init_done = False
+    moved_to_container = False
+
+    while True:
+        try:
+            if WIFI_PAUSE_FILE.exists() or not native_wifi_enabled():
+                time.sleep(0.5)
+                continue
+
+            lxc_pid = get_waydroid_pid()
+            if lxc_pid:
+                if lxc_pid != last_lxc_pid:
+                    last_lxc_pid = lxc_pid
+                    last_gw = ""
+                    boot_init_done = False
+
+                ns = ["nsenter", "-t", lxc_pid, "-n"]
+                host_wlan = Path("/sys/class/net/wlan0")
+                if host_wlan.exists():
+                    save_host_wifi_seed()
+                    try:
+                        phy_name = (host_wlan / "phy80211" / "name").read_text(encoding="utf-8").strip()
+                    except OSError:
+                        phy_name = ""
+                    if phy_name:
+                        run_cmd(["nmcli", "dev", "set", "wlan0", "managed", "no"], timeout=5)
+                        run_cmd(["rfkill", "unblock", "wifi"], timeout=4)
+                        run_cmd(["ip", "link", "set", "wlan0", "down"], timeout=4)
+                        rc_mv, _, _ = run_cmd(["iw", "phy", phy_name, "set", "netns", lxc_pid], timeout=6)
+                        if rc_mv == 0:
+                            moved_to_container = True
+                        else:
+                            run_cmd(["nmcli", "dev", "set", "wlan0", "managed", "yes"], timeout=5)
+                            time.sleep(10.0)
+                            continue
+
+                rc_w, _, _ = run_cmd(ns + ["ip", "link", "show", "wlan0"], timeout=3)
+                if rc_w == 0:
+                    moved_to_container = True
+                    rc_e, _, _ = run_cmd(ns + ["ip", "link", "show", "eth0"], timeout=3)
+                    if rc_e == 0:
+                        run_cmd(ns + ["sh", "-c", "ip link set eth0 down && ip link set eth0 name host0 && ip addr flush dev host0 && ip addr add 192.168.240.112/24 dev host0 && ip link set host0 up && ip link set lo up && ip route del default dev host0 2>/dev/null || true"], timeout=6)
+
+                    if not boot_init_done:
+                        rc_bc, bc_out, _ = run_cmd(["waydroid", "shell", "--", "getprop", "sys.boot_completed"], timeout=4)
+                        if rc_bc == 0 and bc_out.strip() == "1":
+                            boot_init_done = True
+                            run_cmd(["waydroid", "shell", "--", "settings", "put", "global", "wifi_scan_always_enabled", "0"], timeout=5)
+                            if not WIFI_SEEDED_FLAG.exists():
+                                run_cmd(["waydroid", "shell", "--", "cmd", "wifi", "set-wifi-enabled", "enabled"], timeout=6)
+                                for _ in range(16):
+                                    _, wst, _ = run_cmd(["waydroid", "shell", "--", "cmd", "wifi", "status"], timeout=4)
+                                    if "Wifi is enabled" in wst:
+                                        break
+                                    time.sleep(0.5)
+                                if WIFI_SEED_FILE.is_file():
+                                    try:
+                                        seed = json.loads(WIFI_SEED_FILE.read_text(encoding="utf-8"))
+                                        s_ssid = str(seed.get("ssid", "")).strip()
+                                        s_sec = str(seed.get("security", "wpa2")).strip() or "wpa2"
+                                        s_psk = str(seed.get("psk", ""))
+                                        _, wst2, _ = run_cmd(["waydroid", "shell", "--", "cmd", "wifi", "status"], timeout=4)
+                                        if s_ssid and "Wifi is connected to" not in wst2:
+                                            cmd_str = f"cmd wifi connect-network {shlex.quote(s_ssid)} {shlex.quote(s_sec)}"
+                                            if s_sec != "open" and s_psk:
+                                                cmd_str += f" {shlex.quote(s_psk)}"
+                                            run_cmd(["waydroid", "shell", "--", "sh", "-c", cmd_str], timeout=12)
+                                    except Exception:
+                                        pass
+                                try:
+                                    WIFI_SEEDED_FLAG.write_text("1\n", encoding="utf-8")
+                                except OSError:
+                                    pass
+
+                    _, r_out, _ = run_cmd(ns + ["ip", "-4", "route", "show", "table", "all", "dev", "wlan0"], timeout=4)
+                    m_gw = re.search(r"default\s+via\s+(\d+\.\d+\.\d+\.\d+)", r_out)
+                    if m_gw:
+                        gw = m_gw.group(1)
+                        if gw != last_gw:
+                            _configure_container_routing(lxc_pid, gw)
+                            last_gw = gw
+            else:
+                if last_lxc_pid or moved_to_container:
+                    last_lxc_pid = ""
+                    last_gw = ""
+                    boot_init_done = False
+                    if Path("/sys/class/net/wlan0").exists():
+                        moved_to_container = False
+                        run_cmd(["ip", "route", "del", "default", "via", "192.168.240.112", "dev", "waydroid0"], timeout=4)
+                        run_cmd(["rfkill", "unblock", "wifi"], timeout=4)
+                        run_cmd(["nmcli", "dev", "set", "wlan0", "managed", "yes"], timeout=5)
+                        run_cmd(["nmcli", "dev", "connect", "wlan0"], timeout=15)
+        except Exception:
+            pass
+        time.sleep(0.5)
+
+
 def get_wifi_status() -> dict[str, object]:
+    if not Path("/sys/class/net/wlan0").exists():
+        lxc_pid = get_waydroid_pid()
+        if lxc_pid:
+            ns = ["nsenter", "-t", lxc_pid, "-n"]
+            _, link_out, _ = run_cmd(ns + ["ip", "link", "show", "wlan0"], timeout=3)
+            enabled = "UP" in link_out
+            _, iw_out, _ = run_cmd(ns + ["iw", "dev", "wlan0", "link"], timeout=4)
+            ssid = ""
+            m_s = re.search(r"SSID:\s*(.+)", iw_out)
+            if m_s:
+                ssid = m_s.group(1).strip()
+            freq_mhz = 0
+            m_f = re.search(r"freq:\s*(\d+)", iw_out)
+            if m_f:
+                freq_mhz = int(m_f.group(1))
+            _, addr_out, _ = run_cmd(ns + ["ip", "-4", "-o", "addr", "show", "dev", "wlan0"], timeout=3)
+            m_ip = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)", addr_out)
+            return {
+                "enabled": enabled,
+                "managed_by": "android",
+                "state": "connected" if ssid else ("disconnected" if enabled else "disabled"),
+                "ssid": ssid,
+                "freq_mhz": freq_mhz,
+                "ip": m_ip.group(1) if m_ip else "",
+            }
     _, radio_out, _ = run_cmd(["nmcli", "radio", "wifi"], timeout=4)
     enabled = radio_out.strip().lower() != "disabled"
     _, out, _ = run_cmd(["nmcli", "-t", "-f", "TYPE,STATE,CONNECTION", "dev"], timeout=5)
@@ -780,7 +1132,12 @@ def handle_command(req: dict[str, object]) -> dict[str, object]:
         return {"ok": True, **get_bt_devices()}
     if cmd == "bt_power":
         on = bool(req.get("on", True))
-        rc, out, err = run_cmd(["bluetoothctl", "power", "on" if on else "off"], timeout=8)
+        if on:
+            run_cmd(["rfkill", "unblock", "bluetooth"], timeout=4)
+            rc, out, err = run_cmd(["bluetoothctl", "power", "on"], timeout=8)
+        else:
+            rc, out, err = run_cmd(["bluetoothctl", "power", "off"], timeout=8)
+            run_cmd(["rfkill", "block", "bluetooth"], timeout=4)
         return {"ok": rc == 0, "out": out, "error": err}
     if cmd == "bt_scan":
         run_cmd(["bluetoothctl", "--timeout", "6", "scan", "on"], timeout=10)
@@ -914,6 +1271,8 @@ def main() -> None:
         pass
     t = threading.Thread(target=audio_watch_loop, daemon=True)
     t.start()
+    tw = threading.Thread(target=wifi_netns_loop, daemon=True)
+    tw.start()
     srv = ThreadingUnixServer(str(SOCK_PATH), HwHandler)
     os.chmod(SOCK_PATH, 0o666)
     srv.serve_forever()
@@ -957,8 +1316,6 @@ if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1 || 
   apt-get install -y --no-install-recommends clang lld binutils
 fi
 
-BUILD_DIR="/tmp/w737_native_hal_build"
-trap 'rm -rf "${BUILD_DIR}"' EXIT
 rm -rf "${BUILD_DIR}"
 mkdir -p "${BUILD_DIR}/lib64"
 
@@ -1272,7 +1629,61 @@ else
   echo "WARNING: audio_policy_volumes.xml not found; skipping 0 dB unity volume curve overlay" >&2
 fi
 
-echo "=== [4/6] Configuring LXC bind-mounts & Android 16 props (fake_wifi=* + 25 volume steps) ==="
+echo "=== [4/6] Configuring Wi-Fi Supplicant AIDL V5 HAL, /dev/rfkill, LXC mounts & A16 props ==="
+mkdir -p "$(dirname "${OUT_SUPP_VINTF}")" "$(dirname "${OUT_SUPP_RC}")" "$(dirname "${OUT_WPA_CONF}")"
+rm -f \
+  "${OVERLAY_VENDOR}/etc/vintf/manifest.xml" \
+  "${RW_VENDOR}/etc/vintf/manifest.xml" \
+  "${RW_VENDOR}/etc/vintf/manifest/android.hardware.wifi.supplicant.xml" \
+  "${RW_VENDOR}/etc/init/android.hardware.wifi.supplicant-service.rc" \
+  "${RW_VENDOR}/etc/wifi/wpa_supplicant.conf"
+
+cat << 'SUPPVINTF' > "${OUT_SUPP_VINTF}"
+<manifest version="1.0" type="device">
+    <hal format="aidl">
+        <name>android.hardware.wifi.supplicant</name>
+        <version>5</version>
+        <interface>
+            <name>ISupplicant</name>
+            <instance>default</instance>
+        </interface>
+    </hal>
+</manifest>
+SUPPVINTF
+chmod 0644 "${OUT_SUPP_VINTF}"
+chown root:root "${OUT_SUPP_VINTF}"
+
+cat << 'SUPPRC' > "${OUT_SUPP_RC}"
+service wpa_supplicant /vendor/bin/hw/wpa_supplicant \
+    -O/data/vendor/wifi/wpa/sockets \
+    -g@android:wpa_wlan0
+    interface aidl android.hardware.wifi.supplicant.ISupplicant/default
+    class main
+    socket wpa_wlan0 dgram 660 wifi wifi
+    user wifi
+    group wifi net_raw net_admin
+    capabilities NET_RAW NET_ADMIN
+    disabled
+    oneshot
+SUPPRC
+chmod 0644 "${OUT_SUPP_RC}"
+chown root:root "${OUT_SUPP_RC}"
+
+cat << 'WPACONF' > "${OUT_WPA_CONF}"
+update_config=1
+eapol_version=1
+ap_scan=1
+fast_reauth=1
+pmf=1
+WPACONF
+chmod 0644 "${OUT_WPA_CONF}"
+chown root:root "${OUT_WPA_CONF}"
+
+DATA_WPA_CONF="/home/tablet/.local/share/waydroid/data/vendor/wifi/wpa/wpa_supplicant.conf"
+if [[ -f "${DATA_WPA_CONF}" ]] && grep -qE '^\s*ctrl_interface=wlan0\s*$' "${DATA_WPA_CONF}"; then
+  sed -i '/^[[:space:]]*ctrl_interface=wlan0[[:space:]]*$/d' "${DATA_WPA_CONF}"
+fi
+
 if [[ -f "${CFG_FILE}" ]]; then
   python3 - "${CFG_FILE}" << 'FIXCFG'
 from pathlib import Path
@@ -1292,7 +1703,8 @@ fi
 if [[ -f "${NODES_FILE}" ]]; then
   for entry in \
     "lxc.mount.entry = /sys/class/backlight/w737_bl dev/w737_backlight none bind,create=dir,optional 0 0" \
-    "lxc.mount.entry = /run/w737-hw dev/w737_hw none bind,create=dir,optional 0 0"; do
+    "lxc.mount.entry = /run/w737-hw dev/w737_hw none bind,create=dir,optional 0 0" \
+    "lxc.mount.entry = /dev/rfkill dev/rfkill none bind,create=file,optional 0 0"; do
     key="${entry%%=*}"
     target_rel="$(awk '{print $4}' <<< "${entry}")"
     if ! grep -qF " ${target_rel} " "${NODES_FILE}"; then
@@ -1309,14 +1721,16 @@ import sys
 p = Path(sys.argv[1])
 lines = p.read_text(encoding="utf-8").splitlines() if p.is_file() else []
 desired = {
-    "persist.waydroid.fake_wifi": "*",
     "ro.config.media_vol_steps": "25",
 }
+remove_keys = {"persist.waydroid.fake_wifi"}
 out = []
 seen = set()
 for ln in lines:
     if "=" in ln and not ln.lstrip().startswith("#"):
         k = ln.split("=", 1)[0].strip()
+        if k in remove_keys:
+            continue
         if k in desired:
             out.append(f"{k}={desired[k]}")
             seen.add(k)
@@ -1328,12 +1742,19 @@ for k, v in desired.items():
 p.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
 HALPROPS
 
-echo "=== [5/6] Installing Native W737Control.apk v2.0 & activating overlays ==="
+echo "=== [5/6] Staging System W737Control.apk v3.0 & Activating Native Wi-Fi / Bluetooth / HALs ==="
+if ! stage_system_control_apk; then
+  echo "WARNING: Could not download ${APK_URL}; keeping existing W737Control.apk if present" >&2
+fi
+
 if [[ "${RESTART_WAYDROID}" == "true" ]]; then
-  echo "Restarting Waydroid container to activate C backlight HAL, 0 dB volume curve & /dev/w737_hw socket..."
+  echo "Restarting Waydroid container to activate Wi-Fi (phy0 netns), System Bluetooth Settings & C Backlight HAL..."
+  waydroid shell -- pm uninstall com.w737.control >/dev/null 2>&1 || true
   waydroid session stop >/dev/null 2>&1 || true
   systemctl stop waydroid-container.service >/dev/null 2>&1 || true
   pkill -x cage 2>/dev/null || true
+  rm -rf /home/tablet/.local/share/waydroid/data/app/*/com.w737.control* /home/tablet/.local/share/waydroid/data/app/com.w737.control* 2>/dev/null || true
+  rm -f /run/w737-hw/wifi-setup.pause /var/lib/w737-wifi-seeded
   sleep 2
   systemctl start waydroid-container.service
   chvt 1 >/dev/null 2>&1 || true
@@ -1346,9 +1767,20 @@ if [[ "${RESTART_WAYDROID}" == "true" ]]; then
       fi
     fi
   done
+else
+  rm -f /run/w737-hw/wifi-setup.pause
 fi
 
 install_native_control_apk
+
+if [[ -f /var/lib/w737-seed-wifi.json ]] && waydroid status 2>/dev/null | grep -qi "RUNNING"; then
+  for _w in $(seq 1 20); do
+    if waydroid shell -- cmd wifi status 2>/dev/null | grep -q "Wifi is connected"; then
+      break
+    fi
+    sleep 1
+  done
+fi
 
 echo "=== [6/6] Verification Summary ==="
 print_native_status

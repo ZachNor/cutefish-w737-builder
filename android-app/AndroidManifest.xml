@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.w737.control"
-    android:versionCode="4"
-    android:versionName="2.0">
+    android:versionCode="5"
+    android:versionName="3.0">
 
     <uses-sdk
         android:minSdkVersion="31"
@@ -44,6 +44,53 @@
             android:launchMode="singleInstance"
             android:taskAffinity=""
             android:theme="@style/W737SheetTheme" />
+
+        <activity
+            android:name=".BluetoothSettingsActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|smallestScreenSize"
+            android:exported="true"
+            android:icon="@drawable/ic_tile_bt"
+            android:label="@string/bt_settings_title"
+            android:launchMode="singleTask"
+            android:theme="@style/W737Theme">
+            <intent-filter>
+                <action android:name="com.android.settings.action.IA_SETTINGS" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter android:priority="1000">
+                <action android:name="android.settings.BLUETOOTH_SETTINGS" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <meta-data
+                android:name="com.android.settings.category"
+                android:value="com.android.settings.category.ia.connect" />
+            <meta-data
+                android:name="com.android.settings.order"
+                android:value="1000" />
+            <meta-data
+                android:name="com.android.settings.keyhint"
+                android:value="w737_bluetooth_settings" />
+            <meta-data
+                android:name="com.android.settings.title"
+                android:resource="@string/bt_settings_title" />
+            <meta-data
+                android:name="com.android.settings.icon"
+                android:resource="@drawable/ic_tile_bt" />
+            <meta-data
+                android:name="com.android.settings.icon_tintable"
+                android:value="true" />
+            <meta-data
+                android:name="com.android.settings.summary_uri"
+                android:value="content://com.w737.control.settings" />
+            <meta-data
+                android:name="com.android.settings.switch_uri"
+                android:value="content://com.w737.control.settings" />
+        </activity>
+
+        <provider
+            android:name=".BluetoothSettingsProvider"
+            android:authorities="com.w737.control.settings"
+            android:exported="true" />
 
         <service
             android:name=".BrightnessSyncService"

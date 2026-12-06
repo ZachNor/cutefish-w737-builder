@@ -38,6 +38,7 @@ public class QuickPanelActivity extends Activity {
     private TextView statusNote;
     private Switch masterSwitch;
     private Button scanBtn;
+    private Button allBtSettingsBtn;
     private LinearLayout listContainer;
 
     private JSONObject lastWifiStatus = new JSONObject();
@@ -65,11 +66,10 @@ public class QuickPanelActivity extends Activity {
             setStatusText(isChecked ? "Đang bật Bluetooth..." : "Đang tắt Bluetooth...");
             executor.execute(() -> {
                 try {
-                    JSONObject b = new JSONObject();
-                    b.put("on", isChecked);
-                    HostApi.postJson("/api/bt/power", b);
+                    HostApi.btPower(isChecked);
                 } catch (Exception ignored) {
                 }
+                BluetoothSettingsProvider.notifySettingsChanged(getApplicationContext());
                 refreshState(false);
             });
         }
@@ -146,6 +146,18 @@ public class QuickPanelActivity extends Activity {
         statusNote = NativeUiHelper.makeText(this, "Đang tải trạng thái host...", 12f, NativeUiHelper.C_MUTED, false);
         sheet.addView(statusNote, NativeUiHelper.rowMargin(this, 10));
 
+        allBtSettingsBtn = NativeUiHelper.makeButton(
+            this,
+            "All Bluetooth settings",
+            NativeUiHelper.C_CARD2,
+            NativeUiHelper.C_ACCENT,
+            v -> {
+                startActivity(new Intent(this, BluetoothSettingsActivity.class));
+                finish();
+            }
+        );
+        sheet.addView(allBtSettingsBtn, NativeUiHelper.rowMargin(this, 10));
+
         ScrollView sv = new ScrollView(this);
         listContainer = new LinearLayout(this);
         listContainer.setOrientation(LinearLayout.VERTICAL);
@@ -198,6 +210,9 @@ public class QuickPanelActivity extends Activity {
         wifiTabBtn.setTextColor(isWifi ? NativeUiHelper.C_ACCENT_FG : NativeUiHelper.C_TEXT);
         btTabBtn.setBackground(NativeUiHelper.roundBg(!isWifi ? NativeUiHelper.C_ACCENT : NativeUiHelper.C_CARD2, 14, 0, this));
         btTabBtn.setTextColor(!isWifi ? NativeUiHelper.C_ACCENT_FG : NativeUiHelper.C_TEXT);
+        if (allBtSettingsBtn != null) {
+            allBtSettingsBtn.setVisibility(isWifi ? View.GONE : View.VISIBLE);
+        }
     }
 
     private void setStatusText(String msg) {
@@ -339,14 +354,13 @@ public class QuickPanelActivity extends Activity {
                         setStatusText("Đang ghép đôi & kết nối " + mac + "...");
                         executor.execute(() -> {
                             try {
-                                JSONObject req = new JSONObject();
-                                req.put("mac", mac);
-                                JSONObject res = HostApi.postJson("/api/bt/connect", req);
+                                JSONObject res = HostApi.btAction("connect", mac);
                                 if (!res.optBoolean("ok", false)) {
                                     setStatusText("Kết nối " + mac + " thất bại: " + res.optString("error", ""));
                                 }
                             } catch (Exception ignored) {
                             }
+                            BluetoothSettingsProvider.notifySettingsChanged(getApplicationContext());
                             refreshState(false);
                         });
                     }
@@ -357,11 +371,10 @@ public class QuickPanelActivity extends Activity {
                         setStatusText("Đang ngắt " + mac + "...");
                         executor.execute(() -> {
                             try {
-                                JSONObject req = new JSONObject();
-                                req.put("mac", mac);
-                                HostApi.postJson("/api/bt/disconnect", req);
+                                HostApi.btAction("disconnect", mac);
                             } catch (Exception ignored) {
                             }
+                            BluetoothSettingsProvider.notifySettingsChanged(getApplicationContext());
                             refreshState(false);
                         });
                     }
@@ -372,11 +385,10 @@ public class QuickPanelActivity extends Activity {
                         setStatusText("Đang quên thiết bị " + mac + "...");
                         executor.execute(() -> {
                             try {
-                                JSONObject req = new JSONObject();
-                                req.put("mac", mac);
-                                HostApi.postJson("/api/bt/remove", req);
+                                HostApi.btAction("remove", mac);
                             } catch (Exception ignored) {
                             }
+                            BluetoothSettingsProvider.notifySettingsChanged(getApplicationContext());
                             refreshState(false);
                         });
                     }

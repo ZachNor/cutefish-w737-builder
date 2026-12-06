@@ -9,14 +9,12 @@ public final class TileLaunchHelper {
     private TileLaunchHelper() {}
 
     @SuppressWarnings("deprecation")
-    public static void launchSheet(TileService service, String mode) {
-        Intent intent = new Intent(service, QuickPanelActivity.class);
-        intent.putExtra(QuickPanelActivity.EXTRA_MODE, mode);
+    public static void launchIntent(TileService service, Intent intent, int requestCode) {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         if (Build.VERSION.SDK_INT >= 34) {
             PendingIntent pi = PendingIntent.getActivity(
                 service,
-                mode.hashCode(),
+                requestCode,
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
             );
@@ -24,5 +22,11 @@ public final class TileLaunchHelper {
         } else {
             service.startActivityAndCollapse(intent);
         }
+    }
+
+    public static void launchSheet(TileService service, String mode) {
+        Intent intent = new Intent(service, QuickPanelActivity.class);
+        intent.putExtra(QuickPanelActivity.EXTRA_MODE, mode);
+        launchIntent(service, intent, mode.hashCode());
     }
 }
