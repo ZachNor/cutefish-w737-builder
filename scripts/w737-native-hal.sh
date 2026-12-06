@@ -618,8 +618,10 @@ _CACHED_LXC_PID: str = ""
 
 SSH_RELAY_CODE = """
 import fcntl
+import os
 import socket
 import struct
+import subprocess
 import threading
 
 def _wlan0_ipv4():
@@ -736,23 +738,61 @@ def pipe(src, dst):
             except OSError:
                 pass
 
+def _self_heal_host0():
+    env = dict(os.environ)
+    env["PATH"] = env.get("PATH", "") + ":/usr/sbin:/sbin:/usr/bin:/bin"
+    subprocess.run(
+        [
+            "/bin/sh",
+            "-c",
+            "if ip link show eth0 >/dev/null 2>&1; then ip link set eth0 down && ip link set eth0 name host0; fi; "
+            "ip addr replace 192.168.240.112/24 dev host0 2>/dev/null || true; "
+            "ip link set host0 up 2>/dev/null || true; "
+            "ip link set lo up 2>/dev/null || true; "
+            "ip route replace 192.168.240.0/24 dev host0 table main 2>/dev/null || true; "
+            "ip rule show | grep -q '^100:' || ip rule add pref 100 to 192.168.240.0/24 lookup main 2>/dev/null || true; "
+            "for ipt in iptables iptables-legacy; do command -v $ipt >/dev/null 2>&1 || continue; "
+            "$ipt -C INPUT -s 192.168.240.1 -j ACCEPT 2>/dev/null || $ipt -I INPUT 1 -s 192.168.240.1 -j ACCEPT 2>/dev/null || true; "
+            "$ipt -C OUTPUT -d 192.168.240.1 -j ACCEPT 2>/dev/null || $ipt -I OUTPUT 1 -d 192.168.240.1 -j ACCEPT 2>/dev/null || true; "
+            "$ipt -C INPUT -p tcp --dport 22 -j ACCEPT 2>/dev/null || $ipt -I INPUT 1 -p tcp --dport 22 -j ACCEPT 2>/dev/null || true; "
+            "$ipt -C OUTPUT -p tcp --sport 22 -j ACCEPT 2>/dev/null || $ipt -I OUTPUT 1 -p tcp --sport 22 -j ACCEPT 2>/dev/null || true; "
+            "done",
+        ],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=5,
+        check=False,
+    )
+
 def handle(client):
     try:
         client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     except OSError:
         pass
     up = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        up.settimeout(5.0)
-        up.connect(("192.168.240.1", 22))
-        up.settimeout(None)
-        up.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    except OSError:
-        for s in (client, up):
+    connected = False
+    for attempt in (0, 1):
+        try:
+            up.settimeout(3.0 if attempt == 0 else 5.0)
+            up.connect(("192.168.240.1", 22))
+            up.settimeout(None)
+            up.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            connected = True
+            break
+        except OSError:
             try:
-                s.close()
+                up.close()
             except OSError:
                 pass
+            if attempt == 0:
+                _self_heal_host0()
+                up = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if not connected:
+        try:
+            client.close()
+        except OSError:
+            pass
         return
     threading.Thread(target=pipe, args=(client, up), daemon=True).start()
     threading.Thread(target=pipe, args=(up, client), daemon=True).start()
@@ -1425,6 +1465,11 @@ def wifi_netns_loop() -> None:
                     if rc_w == 0:
                         ifaces.add("wlan0")
                 if "wlan0" in ifaces:
+                    if not gw:
+                        _, r_out, _ = run_cmd(ns + ["ip", "-4", "route", "show", "table", "all", "dev", "wlan0"], timeout=4)
+                        m_gw = re.search(r"default\s+via\s+(\d+\.\d+\.\d+\.\d+)", r_out)
+                        if m_gw:
+                            gw = m_gw.group(1)
                     now_m = time.monotonic()
                     if not WIFI_SEED_FILE.is_file() or (now_m - last_seed_save) >= 120.0:
                         save_host_wifi_seed()
@@ -1440,6 +1485,8 @@ def wifi_netns_loop() -> None:
                         )
                         if rc_bc == 0 and bc_out.strip() == "ok":
                             boot_init_done = True
+                            last_gw = ""
+                            _ensure_ssh_relay(lxc_pid)
                             _, dp_out, _ = run_cmd(["waydroid", "shell", "--", "settings", "get", "global", "device_provisioned"], timeout=4)
                             if dp_out.strip() != "1":
                                 run_cmd(
@@ -1483,16 +1530,15 @@ def wifi_netns_loop() -> None:
                                     pass
 
                     relay_dead = (_SSH_RELAY_PROC is None) or (_SSH_RELAY_PROC[0] != lxc_pid) or (_SSH_RELAY_PROC[1].poll() is not None)
-                    if gw:
-                        need_repair = False
-                        if (now_m - last_repair_chk) >= 60.0:
-                            last_repair_chk = now_m
-                            need_repair = _host0_needs_repair(lxc_pid)
-                        if gw != last_gw or relay_dead or need_repair:
-                            _configure_container_routing(lxc_pid, gw)
-                            last_gw = gw
-                            last_repair_chk = now_m
-                    elif relay_dead:
+                    need_repair = False
+                    if (now_m - last_repair_chk) >= 60.0:
+                        last_repair_chk = now_m
+                        need_repair = _host0_needs_repair(lxc_pid)
+                    if gw and (gw != last_gw or relay_dead or need_repair):
+                        _configure_container_routing(lxc_pid, gw)
+                        last_gw = gw
+                        last_repair_chk = now_m
+                    elif relay_dead or need_repair:
                         _ensure_ssh_relay(lxc_pid)
                     if (now_m - last_media_boost) >= 30.0:
                         boost_waydroid_media_pipeline()
