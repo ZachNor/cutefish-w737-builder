@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+trap '' HUP PIPE
 
 MODE="apply"
 RESTART_WAYDROID="true"
@@ -62,7 +63,8 @@ print_native_status() {
       echo "Container /dev/w737_hw:"; ls -la /dev/w737_hw/control.sock 2>/dev/null || echo "  missing"
       echo "Container /dev/rfkill:"; ls -la /dev/rfkill 2>/dev/null || echo "  missing"
       echo "Container net: $(ip -4 -br addr show 2>/dev/null | tr "\n" ";" || true)"
-      echo "fake_wifi=$(getprop persist.waydroid.fake_wifi) media_vol_steps=$(getprop ro.config.media_vol_steps)"
+      echo "fake_wifi=$(getprop persist.waydroid.fake_wifi) media_vol_steps=$(getprop ro.config.media_vol_steps) device_provisioned=$(settings get global device_provisioned 2>/dev/null || true)"
+      echo "SSH relay :22 listener: $(ss -tlnp 2>/dev/null | grep ":22 " || netstat -tln 2>/dev/null | grep ":22 " || true)"
       echo "ISupplicant check: $(service check android.hardware.wifi.supplicant.ISupplicant/default 2>/dev/null || true)"
       cmd wifi status 2>/dev/null | head -n 10 || true
       LPID=$(pidof android.hardware.light@2.0-service.waydroid 2>/dev/null || true)
@@ -132,6 +134,11 @@ sync_control_app_runtime() {
   fi
 
   waydroid shell -- sh -c '
+    if [ "$(settings get global device_provisioned 2>/dev/null | tr -d "\r\n")" != "1" ]; then
+      settings put global device_provisioned 1 >/dev/null 2>&1 || true
+      settings put secure user_setup_complete 1 >/dev/null 2>&1 || true
+      am force-stop com.android.settings >/dev/null 2>&1 || true
+    fi
     if [ -d /sys/class/net/wlan0 ]; then
       cmd statusbar remove-tile com.w737.control/com.w737.control.WifiTileService >/dev/null 2>&1 || true
     else
@@ -318,6 +325,7 @@ from pathlib import Path
 import pwd
 import re
 import shlex
+import shutil
 import socket
 import socketserver
 import struct
@@ -343,6 +351,69 @@ _SUB_LOCK = threading.Lock()
 _SUBSCRIBERS: list[object] = []
 _SUPPRESS_SINK_UNTIL = 0.0
 _LAST_PUSHED_VOL: tuple[int, bool] | None = None
+_SSH_RELAY_PROC: tuple[str, subprocess.Popen[bytes]] | None = None
+
+SSH_RELAY_CODE = """
+import socket
+import threading
+
+def pipe(src, dst):
+    try:
+        while True:
+            buf = src.recv(32768)
+            if not buf:
+                break
+            dst.sendall(buf)
+    except OSError:
+        pass
+    finally:
+        for s in (src, dst):
+            try:
+                s.close()
+            except OSError:
+                pass
+
+def handle(client):
+    try:
+        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    up = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        up.settimeout(5.0)
+        up.connect(("192.168.240.1", 22))
+        up.settimeout(None)
+        up.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        for s in (client, up):
+            try:
+                s.close()
+            except OSError:
+                pass
+        return
+    threading.Thread(target=pipe, args=(client, up), daemon=True).start()
+    threading.Thread(target=pipe, args=(up, client), daemon=True).start()
+
+srv = None
+try:
+    srv = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    srv.bind(("::", 22))
+except OSError:
+    if srv is not None:
+        try:
+            srv.close()
+        except OSError:
+            pass
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", 22))
+srv.listen(32)
+while True:
+    cli, _ = srv.accept()
+    threading.Thread(target=handle, args=(cli,), daemon=True).start()
+"""
 
 
 def run_cmd(args: list[str], timeout: int = 12) -> tuple[int, str, str]:
@@ -382,13 +453,25 @@ def get_allowed_uids() -> set[int]:
     uids = {0, 1000}
     t_uid, _ = _tablet_pw()
     uids.add(t_uid)
-    for cand in (
-        Path("/home/tablet/.local/share/waydroid/data/data/com.w737.control"),
-        Path("/var/lib/waydroid/rootfs/data/data/com.w737.control"),
+    for base in (
+        Path("/home/tablet/.local/share/waydroid/data"),
+        Path("/var/lib/waydroid/data"),
+        Path("/var/lib/waydroid/rootfs/data"),
     ):
+        for sub in ("user/0/com.w737.control", "user_de/0/com.w737.control", "data/com.w737.control"):
+            cand = base / sub
+            try:
+                if cand.exists():
+                    uids.add(os.stat(cand).st_uid)
+            except OSError:
+                pass
+        pkg_list = base / "system" / "packages.list"
         try:
-            if cand.exists():
-                uids.add(os.stat(cand).st_uid)
+            if pkg_list.is_file():
+                for ln in pkg_list.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    parts = ln.split()
+                    if len(parts) >= 2 and parts[0] == "com.w737.control" and parts[1].isdigit():
+                        uids.add(int(parts[1]))
         except OSError:
             pass
     return uids
@@ -639,13 +722,30 @@ def native_wifi_enabled() -> bool:
     return True
 
 
+def _find_ipt_bins() -> list[str]:
+    search_path = os.environ.get("PATH", "") + ":/usr/sbin:/sbin:/usr/bin:/bin"
+    bins = []
+    for bin_name in ("iptables", "iptables-legacy"):
+        found = shutil.which(bin_name, path=search_path)
+        if found and found not in bins:
+            bins.append(found)
+    return bins
+
+
 def _ensure_ipt_rule(ns_prefix: list[str], table: str | None, chain: str, rule_args: list[str], insert_top: bool = False) -> None:
-    base = ns_prefix + ["iptables"] + (["-t", table] if table else [])
-    rc, _, _ = run_cmd(base + ["-C", chain] + rule_args, timeout=4)
-    if rc == 0:
-        return
-    op = ["-I", chain, "1"] if insert_top else ["-A", chain]
-    run_cmd(base + op + rule_args, timeout=4)
+    for bin_path in _find_ipt_bins():
+        base = ns_prefix + [bin_path] + (["-t", table] if table else [])
+        rc, _, _ = run_cmd(base + ["-C", chain] + rule_args, timeout=4)
+        if rc == 0:
+            continue
+        op = ["-I", chain, "1"] if insert_top else ["-A", chain]
+        run_cmd(base + op + rule_args, timeout=4)
+
+
+def _del_ipt_rule(ns_prefix: list[str], table: str | None, chain: str, rule_args: list[str]) -> None:
+    for bin_path in _find_ipt_bins():
+        base = ns_prefix + [bin_path] + (["-t", table] if table else [])
+        run_cmd(base + ["-D", chain] + rule_args, timeout=4)
 
 
 def _ensure_ip_rule(ns_prefix: list[str], pref: str, rule_expr: list[str]) -> None:
@@ -655,20 +755,61 @@ def _ensure_ip_rule(ns_prefix: list[str], pref: str, rule_expr: list[str]) -> No
     run_cmd(ns_prefix + ["ip", "rule", "add", "pref", pref] + rule_expr, timeout=4)
 
 
+def _stop_ssh_relay() -> None:
+    global _SSH_RELAY_PROC
+    if _SSH_RELAY_PROC is None:
+        return
+    _, proc = _SSH_RELAY_PROC
+    _SSH_RELAY_PROC = None
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            proc.kill()
+
+
+def _ensure_ssh_relay(lxc_pid: str) -> None:
+    global _SSH_RELAY_PROC
+    run_cmd(["ip", "addr", "replace", "192.168.240.1/24", "dev", "waydroid0"], timeout=4)
+    run_cmd(["ip", "link", "set", "waydroid0", "up"], timeout=4)
+    run_cmd(["sysctl", "-w", "net.ipv4.conf.waydroid0.rp_filter=0"], timeout=4)
+
+    ns = ["nsenter", "-t", lxc_pid, "-n"]
+    _del_ipt_rule(ns, "nat", "PREROUTING", ["-i", "wlan0", "-p", "tcp", "--dport", "22", "-j", "DNAT", "--to-destination", "192.168.240.1:22"])
+    _del_ipt_rule(ns, None, "FORWARD", ["-i", "wlan0", "-o", "host0", "-p", "tcp", "--dport", "22", "-j", "ACCEPT"])
+    _ensure_ipt_rule(ns, None, "INPUT", ["-p", "tcp", "--dport", "22", "-j", "ACCEPT"], insert_top=True)
+    _ensure_ipt_rule(ns, None, "OUTPUT", ["-p", "tcp", "--sport", "22", "-j", "ACCEPT"], insert_top=True)
+
+    if _SSH_RELAY_PROC is not None:
+        prev_pid, proc = _SSH_RELAY_PROC
+        if prev_pid == lxc_pid and proc.poll() is None:
+            return
+        _stop_ssh_relay()
+
+    proc = subprocess.Popen(
+        ["nsenter", "-t", lxc_pid, "-n", "/usr/bin/python3", "-c", SSH_RELAY_CODE],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    _SSH_RELAY_PROC = (lxc_pid, proc)
+
+
 def _configure_container_routing(lxc_pid: str, gw: str) -> None:
     ns = ["nsenter", "-t", lxc_pid, "-n"]
     run_cmd(ns + ["sysctl", "-w", "net.ipv4.ip_forward=1"], timeout=4)
     run_cmd(ns + ["ip", "route", "replace", "192.168.240.0/24", "dev", "host0", "table", "main"], timeout=4)
+    run_cmd(ns + ["ip", "route", "replace", "default", "via", gw, "dev", "wlan0", "onlink", "metric", "500", "table", "main"], timeout=4)
     run_cmd(ns + ["ip", "route", "replace", "default", "via", gw, "dev", "wlan0", "onlink", "table", "240"], timeout=4)
     _ensure_ip_rule(ns, "100", ["to", "192.168.240.0/24", "lookup", "main"])
     _ensure_ip_rule(ns, "101", ["from", "192.168.240.0/24", "lookup", "240"])
     _ensure_ipt_rule(ns, "nat", "POSTROUTING", ["-s", "192.168.240.0/24", "-o", "wlan0", "-j", "MASQUERADE"])
-    _ensure_ipt_rule(ns, "nat", "PREROUTING", ["-i", "wlan0", "-p", "tcp", "--dport", "22", "-j", "DNAT", "--to-destination", "192.168.240.1:22"])
     _ensure_ipt_rule(ns, None, "FORWARD", ["-i", "host0", "-o", "wlan0", "-j", "ACCEPT"], insert_top=True)
     _ensure_ipt_rule(ns, None, "FORWARD", ["-i", "wlan0", "-o", "host0", "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT"], insert_top=True)
-    _ensure_ipt_rule(ns, None, "FORWARD", ["-i", "wlan0", "-o", "host0", "-p", "tcp", "--dport", "22", "-j", "ACCEPT"], insert_top=True)
+    _ensure_ssh_relay(lxc_pid)
 
     run_cmd(["sysctl", "-w", "net.ipv4.ip_forward=1"], timeout=4)
+    run_cmd(["sysctl", "-w", "net.ipv4.conf.waydroid0.rp_filter=0"], timeout=4)
     run_cmd(["ip", "addr", "replace", "192.168.240.1/24", "dev", "waydroid0"], timeout=4)
     run_cmd(["ip", "link", "set", "waydroid0", "up"], timeout=4)
     run_cmd(["ip", "route", "replace", "default", "via", "192.168.240.112", "dev", "waydroid0", "metric", "50"], timeout=4)
@@ -731,12 +872,26 @@ def wifi_netns_loop() -> None:
                     rc_e, _, _ = run_cmd(ns + ["ip", "link", "show", "eth0"], timeout=3)
                     if rc_e == 0:
                         run_cmd(ns + ["sh", "-c", "ip link set eth0 down && ip link set eth0 name host0 && ip addr flush dev host0 && ip addr add 192.168.240.112/24 dev host0 && ip link set host0 up && ip link set lo up && ip route del default dev host0 2>/dev/null || true"], timeout=6)
+                    _ensure_ssh_relay(lxc_pid)
 
                     if not boot_init_done:
-                        rc_bc, bc_out, _ = run_cmd(["waydroid", "shell", "--", "getprop", "sys.boot_completed"], timeout=4)
-                        if rc_bc == 0 and bc_out.strip() == "1":
+                        rc_bc, bc_out, _ = run_cmd(
+                            ["waydroid", "shell", "--", "sh", "-c", '[ "$(getprop sys.boot_completed | tr -d "\\r\\n")" = "1" ] && [ "$(cmd user is-user-unlocked 0 2>/dev/null | tr -d "\\r\\n")" = "true" ] && echo ok'],
+                            timeout=5,
+                        )
+                        if rc_bc == 0 and bc_out.strip() == "ok":
                             boot_init_done = True
+                            _, dp_out, _ = run_cmd(["waydroid", "shell", "--", "settings", "get", "global", "device_provisioned"], timeout=4)
+                            if dp_out.strip() != "1":
+                                run_cmd(
+                                    ["waydroid", "shell", "--", "sh", "-c", "settings put global device_provisioned 1; settings put secure user_setup_complete 1; am force-stop com.android.settings >/dev/null 2>&1 || true"],
+                                    timeout=6,
+                                )
                             run_cmd(["waydroid", "shell", "--", "settings", "put", "global", "wifi_scan_always_enabled", "0"], timeout=5)
+                            run_cmd(
+                                ["waydroid", "shell", "--", "sh", "-c", "am start-foreground-service -n com.w737.control/.BrightnessSyncService >/dev/null 2>&1 || am startservice -n com.w737.control/.BrightnessSyncService >/dev/null 2>&1 || true"],
+                                timeout=6,
+                            )
                             if not WIFI_SEEDED_FLAG.exists():
                                 run_cmd(["waydroid", "shell", "--", "cmd", "wifi", "set-wifi-enabled", "enabled"], timeout=6)
                                 for _ in range(16):
@@ -752,10 +907,11 @@ def wifi_netns_loop() -> None:
                                         s_psk = str(seed.get("psk", ""))
                                         _, wst2, _ = run_cmd(["waydroid", "shell", "--", "cmd", "wifi", "status"], timeout=4)
                                         if s_ssid and "Wifi is connected to" not in wst2:
-                                            cmd_str = f"cmd wifi connect-network {shlex.quote(s_ssid)} {shlex.quote(s_sec)}"
+                                            cmd_str = f"cmd -w wifi connect-network {shlex.quote(s_ssid)} {shlex.quote(s_sec)}"
                                             if s_sec != "open" and s_psk:
                                                 cmd_str += f" {shlex.quote(s_psk)}"
-                                            run_cmd(["waydroid", "shell", "--", "sh", "-c", cmd_str], timeout=12)
+                                            cmd_str += " -r none"
+                                            run_cmd(["waydroid", "shell", "--", "sh", "-c", cmd_str], timeout=15)
                                     except Exception:
                                         pass
                                 try:
@@ -771,6 +927,7 @@ def wifi_netns_loop() -> None:
                             _configure_container_routing(lxc_pid, gw)
                             last_gw = gw
             else:
+                _stop_ssh_relay()
                 if last_lxc_pid or moved_to_container:
                     last_lxc_pid = ""
                     last_gw = ""
