@@ -9,6 +9,9 @@ for arg in "$@"; do
     --status)
       MODE="status"
       ;;
+    --apk-only)
+      MODE="apk-only"
+      ;;
     --rollback)
       MODE="rollback"
       ;;
@@ -16,7 +19,7 @@ for arg in "$@"; do
       RESTART_WAYDROID="false"
       ;;
     -h|--help)
-      echo "Usage: sudo bash $0 [--no-restart | --status | --rollback]"
+      echo "Usage: sudo bash $0 [--apk-only | --no-restart | --status | --rollback]"
       exit 0
       ;;
     *)
@@ -59,6 +62,7 @@ print_native_status() {
       fi
       dumpsys package com.w737.control 2>/dev/null | grep -E "versionCode=|versionName=" | head -n 3 || true
       dumpsys audio 2>/dev/null | grep -A 5 "STREAM_MUSIC" | head -n 10 || true
+      logcat -d 2>/dev/null | grep -E "W737LightFix|W737BrightnessSync" | tail -n 6 || true
     ' 2>/dev/null || true
   else
     echo "Waydroid container not running (skipping live container checks)"
@@ -73,6 +77,89 @@ fi
 if [[ "${EUID}" -ne 0 ]]; then
   echo "Run as root: sudo bash $0 $*" >&2
   exit 1
+fi
+
+install_native_control_apk() {
+  if ! waydroid status 2>/dev/null | grep -qi "RUNNING"; then
+    if [[ "${MODE}" == "apk-only" ]]; then
+      echo "ERROR: Waydroid container is not RUNNING; start Waydroid first." >&2
+      exit 1
+    fi
+    echo "WARNING: Waydroid container is not RUNNING; skipping W737Control.apk install." >&2
+    return 0
+  fi
+
+  local TMP_APK="/tmp/W737Control-native.apk"
+  rm -f "${TMP_APK}"
+  if ! (curl -fL --retry 4 "${APK_URL}" -o "${TMP_APK}" && [[ -s "${TMP_APK}" ]] && [[ "$(wc -c < "${TMP_APK}")" -gt 4096 ]]); then
+    rm -f "${TMP_APK}"
+    if [[ "${MODE}" == "apk-only" ]]; then
+      echo "ERROR: Could not download ${APK_URL}" >&2
+      exit 1
+    fi
+    echo "WARNING: Could not download ${APK_URL}; skipping APK update" >&2
+    return 0
+  fi
+
+  local APK_SZ OLD_TILES PM_OUT VER_INFO TOKEN_FILE APP_UG
+  APK_SZ="$(wc -c < "${TMP_APK}" | tr -d '[:space:]')"
+  OLD_TILES="$(waydroid shell -- settings get secure sysui_qs_tiles 2>/dev/null | tr -d '\r\n' || true)"
+
+  PM_OUT="$(waydroid shell -- pm install -r -S "${APK_SZ}" < "${TMP_APK}" 2>&1 || true)"
+  if [[ "${PM_OUT}" != *"Success"* ]]; then
+    echo "Existing APK signature differs or upgrade rejected (${PM_OUT%%$'\n'*}); clean-reinstalling com.w737.control..."
+    waydroid shell -- sh -c 'cat > /data/local/tmp/W737Control.apk && chmod 0644 /data/local/tmp/W737Control.apk' < "${TMP_APK}"
+    waydroid shell -- pm uninstall com.w737.control >/dev/null 2>&1 || true
+    PM_OUT="$(waydroid shell -- pm install -r /data/local/tmp/W737Control.apk 2>&1 || true)"
+    waydroid shell -- rm -f /data/local/tmp/W737Control.apk >/dev/null 2>&1 || true
+  fi
+  rm -f "${TMP_APK}"
+
+  if [[ "${PM_OUT}" != *"Success"* ]]; then
+    echo "ERROR: Failed to install W737Control.apk: ${PM_OUT}" >&2
+    exit 1
+  fi
+
+  VER_INFO="$(waydroid shell -- sh -c 'dumpsys package com.w737.control 2>/dev/null | grep -E "versionCode=|versionName=" | head -n 2 | tr "\n" " "' | tr -d '\r' || true)"
+  echo "Installed W737Control.apk (${APK_SZ} bytes) -> ${VER_INFO}"
+
+  TOKEN_FILE="/etc/w737-control.token"
+  if [[ ! -s "${TOKEN_FILE}" ]]; then
+    python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > "${TOKEN_FILE}"
+    chmod 0600 "${TOKEN_FILE}"
+  fi
+  APP_UG="$(waydroid shell -- sh -c 'stat -c "%u:%g" /data/data/com.w737.control 2>/dev/null || true' | tr -d '\r\n')"
+  if [[ -n "${APP_UG}" ]]; then
+    cat "${TOKEN_FILE}" | waydroid shell -- sh -c "
+      mkdir -p /data/data/com.w737.control/files &&
+      cat > /data/data/com.w737.control/files/host_token &&
+      chown -R ${APP_UG} /data/data/com.w737.control/files &&
+      chmod 0700 /data/data/com.w737.control/files &&
+      chmod 0600 /data/data/com.w737.control/files/host_token
+    " >/dev/null 2>&1 || true
+  fi
+
+  if [[ -n "${OLD_TILES}" && "${OLD_TILES}" != "null" && "${OLD_TILES}" == *"com.w737.control"* ]]; then
+    waydroid shell -- settings put secure sysui_qs_tiles "${OLD_TILES}" >/dev/null 2>&1 || true
+  fi
+  waydroid shell -- sh -c '
+    cmd statusbar add-tile com.w737.control/com.w737.control.WifiTileService >/dev/null 2>&1 || true
+    cmd statusbar add-tile com.w737.control/com.w737.control.BluetoothTileService >/dev/null 2>&1 || true
+    cmd statusbar add-tile com.w737.control/com.w737.control.WindowsTileService >/dev/null 2>&1 || true
+    dumpsys deviceidle whitelist +com.w737.control >/dev/null 2>&1 || true
+    cmd appops set com.w737.control START_FOREGROUND allow >/dev/null 2>&1 || true
+    cmd appops set com.w737.control RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true
+    cmd appops set com.w737.control RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
+    am force-stop com.w737.control >/dev/null 2>&1 || true
+    am start-foreground-service -n com.w737.control/.BrightnessSyncService >/dev/null 2>&1 || am startservice -n com.w737.control/.BrightnessSyncService >/dev/null 2>&1 || true
+  ' >/dev/null 2>&1 || true
+}
+
+if [[ "${MODE}" == "apk-only" ]]; then
+  echo "=== [APK-ONLY] Upgrading Native W737Control.apk v2.0 & Quick Settings tiles ==="
+  install_native_control_apk
+  print_native_status
+  exit 0
 fi
 
 if [[ "${MODE}" == "rollback" ]]; then
@@ -1261,46 +1348,7 @@ if [[ "${RESTART_WAYDROID}" == "true" ]]; then
   done
 fi
 
-if waydroid status 2>/dev/null | grep -qi "RUNNING"; then
-  TMP_APK="/tmp/W737Control-native.apk"
-  rm -f "${TMP_APK}"
-  if curl -fL --retry 4 "${APK_URL}" -o "${TMP_APK}" && [[ -s "${TMP_APK}" ]] && [[ "$(wc -c < "${TMP_APK}")" -gt 4096 ]]; then
-    APK_SZ="$(wc -c < "${TMP_APK}" | tr -d '[:space:]')"
-    if waydroid shell -- pm install -r -S "${APK_SZ}" < "${TMP_APK}"; then
-      echo "Installed W737Control.apk v2.0 (${APK_SZ} bytes)"
-    else
-      waydroid shell -- sh -c 'cat > /data/local/tmp/W737Control.apk' < "${TMP_APK}"
-      waydroid shell -- sh -c 'pm uninstall com.w737.control >/dev/null 2>&1 || true; pm install -r /data/local/tmp/W737Control.apk && rm -f /data/local/tmp/W737Control.apk'
-    fi
-    rm -f "${TMP_APK}"
-  else
-    echo "WARNING: Could not download ${APK_URL}; skipping APK update" >&2
-  fi
-
-  TOKEN_FILE="/etc/w737-control.token"
-  if [[ ! -s "${TOKEN_FILE}" ]]; then
-    python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > "${TOKEN_FILE}"
-    chmod 0600 "${TOKEN_FILE}"
-  fi
-  APP_UG="$(waydroid shell -- sh -c 'stat -c "%u:%g" /data/data/com.w737.control 2>/dev/null || true' | tr -d '\r\n')"
-  if [[ -n "${APP_UG}" ]]; then
-    cat "${TOKEN_FILE}" | waydroid shell -- sh -c "
-      mkdir -p /data/data/com.w737.control/files &&
-      cat > /data/data/com.w737.control/files/host_token &&
-      chown -R ${APP_UG} /data/data/com.w737.control/files &&
-      chmod 0700 /data/data/com.w737.control/files &&
-      chmod 0600 /data/data/com.w737.control/files/host_token
-    " >/dev/null 2>&1 || true
-  fi
-  waydroid shell -- sh -c '
-    dumpsys deviceidle whitelist +com.w737.control >/dev/null 2>&1 || true
-    cmd appops set com.w737.control START_FOREGROUND allow >/dev/null 2>&1 || true
-    cmd appops set com.w737.control RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true
-    cmd appops set com.w737.control RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
-    am force-stop com.w737.control >/dev/null 2>&1 || true
-    am start-foreground-service -n com.w737.control/.BrightnessSyncService >/dev/null 2>&1 || am startservice -n com.w737.control/.BrightnessSyncService >/dev/null 2>&1 || true
-  ' >/dev/null 2>&1 || true
-fi
+install_native_control_apk
 
 echo "=== [6/6] Verification Summary ==="
 print_native_status
