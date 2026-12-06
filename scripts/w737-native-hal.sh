@@ -4,6 +4,7 @@ trap '' HUP PIPE
 
 MODE="apply"
 RESTART_WAYDROID="true"
+VENUS_RELOAD_NEEDED=0
 
 for arg in "$@"; do
   case "${arg}" in
@@ -55,6 +56,17 @@ print_native_status() {
   ls -la "${OUT_LIGHT_SO}" "${OUT_LIGHT_RC}" "${OUT_VOL_XML}" "${OUT_SUPP_VINTF}" "${OUT_SUPP_RC}" "${OUT_SYS_APK}" 2>/dev/null || true
   grep -E 'w737_backlight|w737_hw|rfkill' "${NODES_FILE}" 2>/dev/null || echo "(no LXC w737_backlight/w737_hw/rfkill mounts in config_nodes)"
   grep -E 'persist\.waydroid\.fake_wifi|ro\.config\.media_vol_steps' "${PROP_FILE}" 2>/dev/null || echo "(no media_vol_steps in waydroid_base.prop)"
+  if [[ -f /usr/src/gb2-venus-1.0/venus/pm_helpers.c ]]; then
+    if grep -q "533000000UL" /usr/src/gb2-venus-1.0/venus/pm_helpers.c && grep -qE 'inst->fps\s*=\s*60;' /usr/src/gb2-venus-1.0/venus/vdec.c 2>/dev/null; then
+      echo "gb2-venus: 60fps + 533MHz 1440p60 OPP active"
+    else
+      echo "gb2-venus: standard OPP (run w737-native-hal.sh to upgrade)"
+    fi
+  fi
+  if [[ -r /sys/kernel/debug/clk/video_cc_venus_clk_src/clk_rate ]]; then
+    echo "video_cc_venus_clk_src: $(cat /sys/kernel/debug/clk/video_cc_venus_clk_src/clk_rate 2>/dev/null || true) Hz"
+  fi
+  echo "5000000.gpu polling_interval: $(cat /sys/class/devfreq/5000000.gpu/polling_interval 2>/dev/null || echo unknown) ms"
   echo "Host net: $(ip -4 -br addr show 2>/dev/null | tr '\n' ';' || true)"
 
   if waydroid status 2>/dev/null | grep -qi "RUNNING"; then
@@ -242,6 +254,14 @@ restart_waydroid_and_wait() {
     ip link set wlan0 down >/dev/null 2>&1 || true
   fi
   sleep 2
+  if [[ "${VENUS_RELOAD_NEEDED:-0}" == "1" ]]; then
+    modprobe -r venus_dec venus_enc venus_core >/dev/null 2>&1 || true
+    modprobe venus_core >/dev/null 2>&1 || true
+    modprobe venus_dec >/dev/null 2>&1 || true
+    modprobe venus_enc >/dev/null 2>&1 || true
+    chmod 0666 /dev/video12 /dev/video13 >/dev/null 2>&1 || true
+    VENUS_RELOAD_NEEDED=0
+  fi
   systemctl start waydroid-container.service
   chvt 1 >/dev/null 2>&1 || true
   systemctl restart getty@tty1.service >/dev/null 2>&1 || true
@@ -399,6 +419,7 @@ fi
 cat << 'BLUDEV' > /etc/udev/rules.d/99-w737-backlight-hal.rules
 ACTION=="add|bind|change", SUBSYSTEM=="backlight", KERNEL=="w737_bl", RUN+="/bin/chown 1000:1000 /sys/class/backlight/%k/brightness /sys/class/backlight/%k/bl_power", RUN+="/bin/chmod 0664 /sys/class/backlight/%k/brightness /sys/class/backlight/%k/bl_power"
 ACTION=="add|change", SUBSYSTEM=="misc", KERNEL=="rfkill", MODE="0666"
+ACTION=="add|change", SUBSYSTEM=="devfreq", KERNEL=="5000000.gpu", ATTR{polling_interval}="10"
 BLUDEV
 chmod 0644 /etc/udev/rules.d/99-w737-backlight-hal.rules
 chmod 0666 /dev/rfkill 2>/dev/null || true
@@ -1138,6 +1159,46 @@ def _ensure_host_resolv_conf(resolv_path: Path | None = None) -> None:
         pass
 
 
+def boost_waydroid_media_pipeline() -> None:
+    gpu_poll = Path("/sys/class/devfreq/5000000.gpu/polling_interval")
+    try:
+        if gpu_poll.is_file():
+            gpu_poll.write_text("10\n", encoding="utf-8")
+    except OSError:
+        pass
+    try:
+        host_pid_ns = os.readlink("/proc/1/ns/pid")
+    except OSError:
+        return
+    all_cpus = set(range(os.cpu_count() or 8))
+    targets = (b"media.c2", b"v4l2", b"surfaceflinger", b"graphics.composer", b"audioserver")
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return
+    for p in entries:
+        if not p.name.isdigit():
+            continue
+        try:
+            pid = int(p.name)
+            if os.readlink(p / "ns" / "pid") == host_pid_ns:
+                continue
+            raw_cmd = (p / "cmdline").read_bytes()
+            if not raw_cmd:
+                continue
+            if any(t in raw_cmd for t in targets):
+                try:
+                    os.setpriority(os.PRIO_PROCESS, pid, -12)
+                except OSError:
+                    pass
+                try:
+                    os.sched_setaffinity(pid, all_cpus)
+                except (AttributeError, OSError):
+                    pass
+        except OSError:
+            continue
+
+
 def _configure_container_routing(lxc_pid: str, gw: str) -> None:
     ns = ["nsenter", "-t", lxc_pid, "-n"]
     run_cmd(
@@ -1149,9 +1210,12 @@ def _configure_container_routing(lxc_pid: str, gw: str) -> None:
             "net.ipv4.conf.default.rp_filter=0",
             "net.ipv4.conf.wlan0.rp_filter=0",
             "net.ipv4.conf.host0.rp_filter=0",
+            "net.core.rmem_max=16777216",
+            "net.ipv4.tcp_rmem=4096 262144 16777216",
         ],
         timeout=4,
     )
+    run_cmd(ns + ["iw", "dev", "wlan0", "set", "power_save", "off"], timeout=4)
     run_cmd(ns + ["ip", "route", "replace", "192.168.240.0/24", "dev", "host0", "table", "main"], timeout=4)
     run_cmd(ns + ["ip", "route", "replace", "default", "via", gw, "dev", "wlan0", "onlink", "metric", "500", "table", "main"], timeout=4)
     run_cmd(ns + ["ip", "route", "replace", "default", "via", gw, "dev", "wlan0", "onlink", "table", "240"], timeout=4)
@@ -1175,6 +1239,7 @@ def wifi_netns_loop() -> None:
     last_lxc_pid = ""
     last_gw = ""
     last_route_sync = 0.0
+    last_media_boost = 0.0
     boot_init_done = False
     moved_to_container = False
 
@@ -1190,6 +1255,7 @@ def wifi_netns_loop() -> None:
                     last_lxc_pid = lxc_pid
                     last_gw = ""
                     last_route_sync = 0.0
+                    last_media_boost = 0.0
                     boot_init_done = False
 
                 ns = ["nsenter", "-t", lxc_pid, "-n"]
@@ -1236,6 +1302,8 @@ def wifi_netns_loop() -> None:
                                 )
                             run_cmd(["waydroid", "shell", "--", "settings", "put", "global", "wifi_scan_always_enabled", "0"], timeout=5)
                             sync_android_free_orientation()
+                            boost_waydroid_media_pipeline()
+                            last_media_boost = time.monotonic()
                             run_cmd(
                                 ["waydroid", "shell", "--", "sh", "-c", "am start-foreground-service -n com.w737.control/.BrightnessSyncService >/dev/null 2>&1 || am startservice -n com.w737.control/.BrightnessSyncService >/dev/null 2>&1 || true"],
                                 timeout=6,
@@ -1276,6 +1344,9 @@ def wifi_netns_loop() -> None:
                             _configure_container_routing(lxc_pid, gw)
                             last_gw = gw
                             last_route_sync = now_m
+                        if (now_m - last_media_boost) >= 30.0:
+                            boost_waydroid_media_pipeline()
+                            last_media_boost = now_m
             else:
                 _stop_ssh_relay()
                 if last_lxc_pid or moved_to_container:
@@ -2490,6 +2561,145 @@ for k, v in desired.items():
         out.append(f"{k}={v}")
 p.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
 HALPROPS
+
+# Remove stale Android 13 software VP9 override so c2.v4l2 hardware decode stays primary
+rm -f \
+  "${OVERLAY_VENDOR}/etc/media_codecs_google_video.xml" \
+  "${RW_VENDOR}/etc/media_codecs_google_video.xml"
+
+# Ensure c2.v4l2 hardware decoders omit adaptive-playback (avoids DRC EBUSY -> 480p action.sfr fallback)
+OUT_C2_XML="${OVERLAY_VENDOR}/etc/media_codecs_v4l2_c2_video.xml"
+RW_C2_XML="${RW_VENDOR}/etc/media_codecs_v4l2_c2_video.xml"
+C2_TMP_XML="${BUILD_DIR}/media_codecs_v4l2_c2_video.orig.xml"
+rm -f "${C2_TMP_XML}"
+extract_from_container_or_img /vendor/etc/media_codecs_v4l2_c2_video.xml "${C2_TMP_XML}"
+if [[ ! -s "${C2_TMP_XML}" && -s "${OUT_C2_XML}" ]]; then
+  cp -f "${OUT_C2_XML}" "${C2_TMP_XML}"
+fi
+if [[ -s "${C2_TMP_XML}" ]]; then
+  mkdir -p "$(dirname "${OUT_C2_XML}")"
+  rm -f "${RW_C2_XML}"
+  { grep -v "adaptive-playback" "${C2_TMP_XML}" || true; } > "${OUT_C2_XML}.tmp"
+  if [[ -s "${OUT_C2_XML}.tmp" ]]; then
+    chmod 0644 "${OUT_C2_XML}.tmp"
+    chown root:root "${OUT_C2_XML}.tmp"
+    mv -f "${OUT_C2_XML}.tmp" "${OUT_C2_XML}"
+    echo "Verified ${OUT_C2_XML} (adaptive-playback stripped for hardware c2.v4l2 decode)"
+  else
+    rm -f "${OUT_C2_XML}.tmp"
+  fi
+fi
+
+# Tune Adreno 630 devfreq polling_interval to 10ms (matches 16.6ms 60Hz VSync budget)
+if [[ -w /sys/class/devfreq/5000000.gpu/polling_interval ]]; then
+  echo 10 > /sys/class/devfreq/5000000.gpu/polling_interval 2>/dev/null || true
+fi
+
+upgrade_venus_1440p60_live_opp() {
+  local vdec="/usr/src/gb2-venus-1.0/venus/vdec.c"
+  local pm_c="/usr/src/gb2-venus-1.0/venus/pm_helpers.c"
+  if [[ ! -f "${vdec}" || ! -f "${pm_c}" ]]; then
+    echo "Skipping gb2-venus 1440p60 live OPP upgrade (${vdec} or ${pm_c} not found)"
+    return 0
+  fi
+  if [[ ! -f "${vdec}.orig-30fps" ]]; then
+    cp -a "${vdec}" "${vdec}.orig-30fps"
+  fi
+  if [[ ! -f "${pm_c}.orig-pm" ]]; then
+    cp -a "${pm_c}" "${pm_c}.orig-pm"
+  fi
+
+  local res
+  res="$(python3 - "${vdec}" "${pm_c}" << 'PATCHVENUSLIVE'
+from pathlib import Path
+import re
+import sys
+
+vdec_p = Path(sys.argv[1])
+pm_p = Path(sys.argv[2])
+
+vdec_txt = vdec_p.read_text(encoding="utf-8")
+pm_txt = pm_p.read_text(encoding="utf-8")
+changed = False
+
+if not re.search(
+    r"inst->fps\s*=\s*60;\r?\n[ \t]+inst->timeperframe\.numerator\s*=\s*1;\r?\n[ \t]+inst->timeperframe\.denominator\s*=\s*60;",
+    vdec_txt,
+):
+    vdec_new, n_fps = re.subn(
+        r"([ \t]+)inst->fps\s*=\s*30;(\r?\n)\1inst->timeperframe\.numerator\s*=\s*1;\2\1inst->timeperframe\.denominator\s*=\s*30;",
+        r"\1inst->fps = 60;\n\1inst->timeperframe.numerator = 1;\n\1inst->timeperframe.denominator = 60;",
+        vdec_txt,
+        count=1,
+    )
+    if n_fps != 1:
+        raise SystemExit(f"ERROR: Expected default 30fps block not found in {vdec_p}")
+    vdec_p.write_text(vdec_new, encoding="utf-8", newline="\n")
+    changed = True
+
+if "533000000UL" not in pm_txt:
+    freq_pat = re.compile(
+        r"([ \t]*)\}\s*else\s*\{\r?\n([ \t]*)vpp_freq\s*=\s*mbs_per_sec\s*\*\s*inst->clk_data\.vpp_freq;\r?\n\1\}"
+    )
+    pm_txt, n_freq = freq_pat.subn(
+        r"\1} else {\n\2vpp_freq = mbs_per_sec * inst->clk_data.vpp_freq;\n"
+        r"\2if (mbs_per_sec > 489600 && vpp_freq < 533000000UL)\n\2\tvpp_freq = 533000000UL;\n"
+        r"\2else if (mbs_per_sec > 244800 && vpp_freq < 380000000UL)\n\2\tvpp_freq = 380000000UL;\n\1}",
+        pm_txt,
+        count=1,
+    )
+    if n_freq != 1:
+        raise SystemExit(f"ERROR: Expected decode vpp_freq block not found in {pm_p}")
+    changed = True
+
+if "mbs_per_sec *= 2" not in pm_txt:
+    bw_pat = re.compile(
+        r"([ \t]*mbs_per_sec\s*=\s*load_per_instance\(inst\);)\r?\n([ \t]*mbs_to_bw\(inst,\s*mbs_per_sec,\s*&avg,\s*&peak\);)"
+    )
+    pm_txt, n_bw = bw_pat.subn(
+        r"\1\n\t\tif (inst->session_type == VIDC_SESSION_TYPE_DEC && mbs_per_sec > 244800)\n\t\t\tmbs_per_sec *= 2;\n\2",
+        pm_txt,
+        count=1,
+    )
+    if n_bw != 1:
+        raise SystemExit(f"ERROR: Expected load_scale_bw loop not found in {pm_p}")
+    changed = True
+
+if changed:
+    pm_p.write_text(pm_txt, encoding="utf-8", newline="\n")
+    print("PATCHED")
+else:
+    print("ALREADY_OK")
+PATCHVENUSLIVE
+)"
+
+  local kver mod_path need_dkms=0
+  kver="$(uname -r)"
+  mod_path="$(modinfo -n venus_dec 2>/dev/null || true)"
+  if [[ "${res}" == "PATCHED" || -z "${mod_path}" || "${pm_c}" -nt "${mod_path}" || "${vdec}" -nt "${mod_path}" ]]; then
+    need_dkms=1
+  fi
+
+  if [[ "${need_dkms}" == "1" ]]; then
+    echo "Rebuilding gb2-venus/1.0 DKMS for ${kver} (533MHz 1440p60 OPP + split-OPB BW)..."
+    dkms remove -m gb2-venus -v 1.0 -k "${kver}" >/dev/null 2>&1 || true
+    dkms build -m gb2-venus -v 1.0 -k "${kver}"
+    dkms install -m gb2-venus -v 1.0 -k "${kver}" --force
+    VENUS_RELOAD_NEEDED=1
+    if ! waydroid status 2>/dev/null | grep -qi "RUNNING"; then
+      modprobe -r venus_dec venus_enc venus_core >/dev/null 2>&1 || true
+      modprobe venus_core >/dev/null 2>&1 || true
+      modprobe venus_dec >/dev/null 2>&1 || true
+      modprobe venus_enc >/dev/null 2>&1 || true
+      chmod 0666 /dev/video12 /dev/video13 >/dev/null 2>&1 || true
+      VENUS_RELOAD_NEEDED=0
+    fi
+  else
+    echo "gb2-venus/1.0 DKMS already has 533MHz 1440p60 live OPP & split-OPB BW"
+  fi
+}
+
+upgrade_venus_1440p60_live_opp
 
 echo "=== [5/6] Staging System W737Control.apk v4.1 & Activating Native Wi-Fi / Bluetooth / HALs ==="
 if ! stage_system_control_apk; then

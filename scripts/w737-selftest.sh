@@ -259,10 +259,10 @@ if [[ "${WAYDROID_UP}" -eq 1 ]]; then
   fi
 fi
 if [[ -f /usr/src/gb2-venus-1.0/venus/vdec.c ]]; then
-  if grep -qE 'inst->fps\s*=\s*60;' /usr/src/gb2-venus-1.0/venus/vdec.c; then
-    pass "gb2-venus default decoder FPS=60 active (1440p60 OPP scaling)"
+  if grep -qE 'inst->fps\s*=\s*60;' /usr/src/gb2-venus-1.0/venus/vdec.c && { [[ ! -f /usr/src/gb2-venus-1.0/venus/pm_helpers.c ]] || grep -q '533000000UL' /usr/src/gb2-venus-1.0/venus/pm_helpers.c; }; then
+    pass "gb2-venus default decoder FPS=60 + 533MHz 1440p60 OPP active"
   else
-    warn "gb2-venus default decoder FPS still 30 in vdec.c (run w737-waydroid-a16.sh --optimize)"
+    warn "gb2-venus 60fps or 533MHz 1440p60 OPP missing in vdec.c/pm_helpers.c (run w737-native-hal.sh)"
   fi
 fi
 

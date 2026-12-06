@@ -420,6 +420,7 @@ PATCHASOUND
 
 patch_venus_default_60fps() {
   local vdec="/usr/src/gb2-venus-1.0/venus/vdec.c"
+  local pm_c="/usr/src/gb2-venus-1.0/venus/pm_helpers.c"
   if [[ ! -f "${vdec}" ]]; then
     echo "Skipping gb2-venus 60fps patch (${vdec} not found)"
     return 0
@@ -427,18 +428,22 @@ patch_venus_default_60fps() {
   if [[ ! -f "${vdec}.orig-30fps" ]]; then
     cp -a "${vdec}" "${vdec}.orig-30fps"
   fi
+  if [[ -f "${pm_c}" && ! -f "${pm_c}.orig-pm" ]]; then
+    cp -a "${pm_c}" "${pm_c}.orig-pm"
+  fi
 
   local res
-  res="$(python3 - "${vdec}" << 'PATCHVENUS60'
+  res="$(python3 - "${vdec}" "${pm_c}" << 'PATCHVENUS60'
 from pathlib import Path
 import re
 import sys
 
 p = Path(sys.argv[1])
+pm_p = Path(sys.argv[2])
 t = p.read_text(encoding="utf-8")
-if re.search(r"inst->fps\s*=\s*60;\r?\n[ \t]+inst->timeperframe\.numerator\s*=\s*1;\r?\n[ \t]+inst->timeperframe\.denominator\s*=\s*60;", t):
-    print("ALREADY_60")
-else:
+changed = False
+
+if not re.search(r"inst->fps\s*=\s*60;\r?\n[ \t]+inst->timeperframe\.numerator\s*=\s*1;\r?\n[ \t]+inst->timeperframe\.denominator\s*=\s*60;", t):
     t2, n = re.subn(
         r"([ \t]+)inst->fps\s*=\s*30;(\r?\n)\1inst->timeperframe\.numerator\s*=\s*1;\2\1inst->timeperframe\.denominator\s*=\s*30;",
         r"\1inst->fps = 60;\n\1inst->timeperframe.numerator = 1;\n\1inst->timeperframe.denominator = 60;",
@@ -448,11 +453,46 @@ else:
     if n != 1:
         raise SystemExit(f"ERROR: Expected default 30fps block not found in {p}")
     p.write_text(t2, encoding="utf-8", newline="\n")
-    print("PATCHED_60")
+    changed = True
+
+if pm_p.is_file():
+    pm_txt = pm_p.read_text(encoding="utf-8")
+    pm_changed = False
+    if "533000000UL" not in pm_txt:
+        freq_pat = re.compile(
+            r"([ \t]*)\}\s*else\s*\{\r?\n([ \t]*)vpp_freq\s*=\s*mbs_per_sec\s*\*\s*inst->clk_data\.vpp_freq;\r?\n\1\}"
+        )
+        pm_txt, n_freq = freq_pat.subn(
+            r"\1} else {\n\2vpp_freq = mbs_per_sec * inst->clk_data.vpp_freq;\n"
+            r"\2if (mbs_per_sec > 489600 && vpp_freq < 533000000UL)\n\2\tvpp_freq = 533000000UL;\n"
+            r"\2else if (mbs_per_sec > 244800 && vpp_freq < 380000000UL)\n\2\tvpp_freq = 380000000UL;\n\1}",
+            pm_txt,
+            count=1,
+        )
+        if n_freq != 1:
+            raise SystemExit(f"ERROR: Expected decode vpp_freq block not found in {pm_p}")
+        pm_changed = True
+    if "mbs_per_sec *= 2" not in pm_txt:
+        bw_pat = re.compile(
+            r"([ \t]*mbs_per_sec\s*=\s*load_per_instance\(inst\);)\r?\n([ \t]*mbs_to_bw\(inst,\s*mbs_per_sec,\s*&avg,\s*&peak\);)"
+        )
+        pm_txt, n_bw = bw_pat.subn(
+            r"\1\n\t\tif (inst->session_type == VIDC_SESSION_TYPE_DEC && mbs_per_sec > 244800)\n\t\t\tmbs_per_sec *= 2;\n\2",
+            pm_txt,
+            count=1,
+        )
+        if n_bw != 1:
+            raise SystemExit(f"ERROR: Expected load_scale_bw loop not found in {pm_p}")
+        pm_changed = True
+    if pm_changed:
+        pm_p.write_text(pm_txt, encoding="utf-8", newline="\n")
+        changed = True
+
+print("PATCHED_60" if changed else "ALREADY_60")
 PATCHVENUS60
 )"
   if [[ "${res}" == "ALREADY_60" ]]; then
-    echo "gb2-venus vdec.c already set to 60fps default"
+    echo "gb2-venus vdec.c/pm_helpers.c already set to 60fps + 533MHz 1440p60 OPP"
     return 0
   fi
 
