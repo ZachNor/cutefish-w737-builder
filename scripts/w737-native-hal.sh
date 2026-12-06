@@ -95,10 +95,23 @@ fi
 
 stage_system_control_apk() {
   local TMP_APK="/tmp/W737Control-native.apk"
+  local LXC_PID=""
   rm -f "${TMP_APK}"
-  if ! (curl -fL --retry 4 "${APK_URL}" -o "${TMP_APK}" && [[ -s "${TMP_APK}" ]] && [[ "$(wc -c < "${TMP_APK}")" -gt 4096 ]]); then
+  if [[ ! -d /sys/class/net/wlan0 ]]; then
+    if ! grep -qE '^\s*nameserver\s+1\.1\.1\.1\s*$' /etc/resolv.conf 2>/dev/null; then
+      printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > /etc/resolv.conf 2>/dev/null || true
+    fi
+    LXC_PID="$(lxc-info -P /var/lib/waydroid/lxc -n waydroid -pH 2>/dev/null | tr -d '[:space:]' || true)"
+  fi
+  if [[ -n "${LXC_PID}" && "${LXC_PID}" != "0" ]]; then
+    nsenter -t "${LXC_PID}" -n curl -fL --retry 4 "${APK_URL}" -o "${TMP_APK}" 2>/dev/null || true
+  fi
+  if [[ ! -s "${TMP_APK}" ]] || [[ "$(wc -c < "${TMP_APK}")" -le 4096 ]]; then
     rm -f "${TMP_APK}"
-    return 1
+    if ! (curl -fL --retry 4 "${APK_URL}" -o "${TMP_APK}" && [[ -s "${TMP_APK}" ]] && [[ "$(wc -c < "${TMP_APK}")" -gt 4096 ]]); then
+      rm -f "${TMP_APK}"
+      return 1
+    fi
   fi
   mkdir -p "$(dirname "${OUT_SYS_APK}")"
   rm -rf "${RW_SYSTEM}/app/W737Control"
@@ -869,11 +882,19 @@ def _find_ipt_bins() -> list[str]:
 
 
 def _ensure_ipt_rule(ns_prefix: list[str], table: str | None, chain: str, rule_args: list[str], insert_top: bool = False) -> None:
+    rule_expr = " ".join(rule_args)
     for bin_path in _find_ipt_bins():
         base = ns_prefix + [bin_path] + (["-t", table] if table else [])
         rc, _, _ = run_cmd(base + ["-C", chain] + rule_args, timeout=4)
         if rc == 0:
-            continue
+            if insert_top and chain == "FORWARD":
+                _, s_out, _ = run_cmd(base + ["-S", chain], timeout=4)
+                top_lines = "\n".join(s_out.splitlines()[:4])
+                if rule_expr in top_lines:
+                    continue
+                run_cmd(base + ["-D", chain] + rule_args, timeout=4)
+            else:
+                continue
         op = ["-I", chain, "1"] if insert_top else ["-A", chain]
         run_cmd(base + op + rule_args, timeout=4)
 
@@ -931,9 +952,34 @@ def _ensure_ssh_relay(lxc_pid: str) -> None:
     _SSH_RELAY_PROC = (lxc_pid, proc)
 
 
+RESOLV_CONF_PATH = Path("/etc/resolv.conf")
+
+
+def _ensure_host_resolv_conf(resolv_path: Path | None = None) -> None:
+    rc_p = resolv_path or RESOLV_CONF_PATH
+    try:
+        rc_txt = rc_p.read_text(encoding="utf-8") if rc_p.is_file() else ""
+        if any(ln.strip() == "nameserver 1.1.1.1" for ln in rc_txt.splitlines()):
+            return
+        rc_p.write_text("nameserver 1.1.1.1\nnameserver 8.8.8.8\n", encoding="utf-8", newline="\n")
+    except OSError:
+        pass
+
+
 def _configure_container_routing(lxc_pid: str, gw: str) -> None:
     ns = ["nsenter", "-t", lxc_pid, "-n"]
-    run_cmd(ns + ["sysctl", "-w", "net.ipv4.ip_forward=1"], timeout=4)
+    run_cmd(
+        ns + [
+            "sysctl",
+            "-w",
+            "net.ipv4.ip_forward=1",
+            "net.ipv4.conf.all.rp_filter=0",
+            "net.ipv4.conf.default.rp_filter=0",
+            "net.ipv4.conf.wlan0.rp_filter=0",
+            "net.ipv4.conf.host0.rp_filter=0",
+        ],
+        timeout=4,
+    )
     run_cmd(ns + ["ip", "route", "replace", "192.168.240.0/24", "dev", "host0", "table", "main"], timeout=4)
     run_cmd(ns + ["ip", "route", "replace", "default", "via", gw, "dev", "wlan0", "onlink", "metric", "500", "table", "main"], timeout=4)
     run_cmd(ns + ["ip", "route", "replace", "default", "via", gw, "dev", "wlan0", "onlink", "table", "240"], timeout=4)
@@ -949,23 +995,14 @@ def _configure_container_routing(lxc_pid: str, gw: str) -> None:
     run_cmd(["ip", "addr", "replace", "192.168.240.1/24", "dev", "waydroid0"], timeout=4)
     run_cmd(["ip", "link", "set", "waydroid0", "up"], timeout=4)
     run_cmd(["ip", "route", "replace", "default", "via", "192.168.240.112", "dev", "waydroid0", "metric", "50"], timeout=4)
-    try:
-        rc_p = Path("/etc/resolv.conf")
-        rc_txt = rc_p.read_text(encoding="utf-8") if rc_p.is_file() else ""
-        ext_ns = [
-            ln for ln in rc_txt.splitlines()
-            if ln.strip().startswith("nameserver ") and "127.0.0.53" not in ln and "127.0.0.1" not in ln
-        ]
-        if not ext_ns:
-            rc_p.write_text("nameserver 1.1.1.1\nnameserver 8.8.8.8\n", encoding="utf-8")
-    except OSError:
-        pass
+    _ensure_host_resolv_conf()
 
 
 def wifi_netns_loop() -> None:
     """Move WCN3990 phy0 into Waydroid netns when running and restore wlan0 to host on stop."""
     last_lxc_pid = ""
     last_gw = ""
+    last_route_sync = 0.0
     boot_init_done = False
     moved_to_container = False
 
@@ -980,6 +1017,7 @@ def wifi_netns_loop() -> None:
                 if lxc_pid != last_lxc_pid:
                     last_lxc_pid = lxc_pid
                     last_gw = ""
+                    last_route_sync = 0.0
                     boot_init_done = False
 
                 ns = ["nsenter", "-t", lxc_pid, "-n"]
@@ -1060,9 +1098,11 @@ def wifi_netns_loop() -> None:
                     m_gw = re.search(r"default\s+via\s+(\d+\.\d+\.\d+\.\d+)", r_out)
                     if m_gw:
                         gw = m_gw.group(1)
-                        if gw != last_gw:
+                        now_m = time.monotonic()
+                        if gw != last_gw or (now_m - last_route_sync) >= 5.0:
                             _configure_container_routing(lxc_pid, gw)
                             last_gw = gw
+                            last_route_sync = now_m
             else:
                 _stop_ssh_relay()
                 if last_lxc_pid or moved_to_container:
