@@ -269,9 +269,10 @@ sync_control_app_runtime() {
 restart_waydroid_and_wait() {
   touch /run/w737-hw/wifi-setup.pause
   waydroid shell -- pm uninstall com.w737.control >/dev/null 2>&1 || true
+  systemctl stop getty@tty1.service >/dev/null 2>&1 || true
+  pkill -x cage 2>/dev/null || true
   waydroid session stop >/dev/null 2>&1 || true
   systemctl stop waydroid-container.service >/dev/null 2>&1 || true
-  pkill -x cage 2>/dev/null || true
   rm -rf \
     /home/tablet/.local/share/waydroid/data/app/*/com.w737.control* \
     /home/tablet/.local/share/waydroid/data/app/com.w737.control* \
@@ -309,7 +310,7 @@ restart_waydroid_and_wait() {
   fi
   systemctl start waydroid-container.service
   chvt 1 >/dev/null 2>&1 || true
-  systemctl restart getty@tty1.service >/dev/null 2>&1 || true
+  systemctl start getty@tty1.service >/dev/null 2>&1 || true
   for _j in $(seq 1 10); do
     if waydroid status 2>/dev/null | grep -qE "Container:[[:space:]]+RUNNING"; then
       break
@@ -317,7 +318,7 @@ restart_waydroid_and_wait() {
     sleep 1
   done
   rm -f /run/w737-hw/wifi-setup.pause
-  for _i in $(seq 1 45); do
+  for _i in $(seq 1 75); do
     sleep 2
     if waydroid status 2>/dev/null | grep -qE "Container:[[:space:]]+RUNNING"; then
       if [[ "$(waydroid shell -- sh -c '[ "$(getprop sys.boot_completed | tr -d "\r\n")" = "1" ] && [ "$(cmd user is-user-unlocked 0 2>/dev/null | tr -d "\r\n")" = "true" ] && echo ok' 2>/dev/null || true)" == "ok" ]]; then
@@ -943,6 +944,8 @@ def get_volume_state() -> dict[str, object]:
 
 def enforce_waydroid_stream_unity() -> None:
     """Keep Android's PulseAudio sink-inputs at 100% unity so only sink/AVRCP controls gain."""
+    if not shutil.which("pactl"):
+        return
     _, out, _ = run_tablet_cmd("pactl list sink-inputs 2>/dev/null", timeout=4)
     if not out:
         return
@@ -985,6 +988,9 @@ def audio_watch_loop() -> None:
     _, rt_dir = _tablet_pw()
     last_unity_at = 0.0
     while True:
+        if not shutil.which("pactl"):
+            time.sleep(10.0)
+            continue
         enforce_waydroid_stream_unity()
         last_unity_at = time.monotonic()
         cur = get_volume_state()
@@ -1005,7 +1011,7 @@ def audio_watch_loop() -> None:
             for raw_line in proc.stdout:
                 if " on sink " not in raw_line and " on server " not in raw_line and " on sink-input " not in raw_line:
                     continue
-                if "sink-input" in raw_line and "new" in raw_line:
+                if ("sink-input" in raw_line or " on sink " in raw_line) and "new" in raw_line:
                     now_u = time.monotonic()
                     if (now_u - last_unity_at) >= 1.5:
                         last_unity_at = now_u
@@ -1725,6 +1731,15 @@ def _bt_dir_mtime(mac: str) -> float:
     return best
 
 
+def _bt_entry_rank(info: str, icon: str) -> int:
+    low = info.lower()
+    has_audio = ("0000110b" in low) or (icon in ("audio-headset", "audio-headphones", "audio-card"))
+    has_hid = ("00001812" in low) or ("00001124" in low) or (icon in ("input-mouse", "input-keyboard", "input-gaming"))
+    is_classic = ("class:" in low) or ("addresstype: public" in low)
+    has_uuids = "uuid:" in low
+    return (8 if has_audio else 0) + (4 if has_hid else 0) + (3 if is_classic else 0) + (2 if has_uuids else 0)
+
+
 def get_bt_devices(include_available: bool = False) -> dict[str, object]:
     _, show, _ = run_cmd(["bluetoothctl", "show"], timeout=5)
     powered = "Powered: yes" in show
@@ -1747,6 +1762,7 @@ def get_bt_devices(include_available: bool = False) -> dict[str, object]:
             run_cmd(["bluetoothctl", "remove", mac], timeout=4)
             continue
         m_icon = re.search(r"Icon:\s*(\S+)", info)
+        icon_val = m_icon.group(1) if m_icon else ""
         m_bat = re.search(r"Battery Percentage:.*?\((\d+)\)", info)
         entry: dict[str, object] = {
             "mac": mac,
@@ -1754,16 +1770,17 @@ def get_bt_devices(include_available: bool = False) -> dict[str, object]:
             "paired": bonded,
             "bonded": bonded,
             "connected": "Connected: yes" in info,
-            "icon": m_icon.group(1) if m_icon else "",
+            "icon": icon_val,
             "battery": int(m_bat.group(1)) if m_bat else -1,
             "_mtime": _bt_dir_mtime(mac),
+            "_rank": _bt_entry_rank(info, icon_val),
         }
         if bonded:
             bonded_list.append(entry)
         else:
             unbonded_list.append(entry)
 
-    # Deduplicate saved devices sharing the same human name (e.g. BLE random-MAC re-pairings of BT 5.2 Mouse)
+    # Deduplicate saved devices sharing the same human name (Classic A2DP/HID MAC always beats 0-UUID BLE ghost MAC)
     by_name: dict[str, list[dict[str, object]]] = {}
     unique_bonded: list[dict[str, object]] = []
     for d in bonded_list:
@@ -1775,20 +1792,21 @@ def get_bt_devices(include_available: bool = False) -> dict[str, object]:
         else:
             by_name.setdefault(key, []).append(d)
     for grp in by_name.values():
-        grp.sort(key=lambda x: (not bool(x["connected"]), -float(x["_mtime"])))
+        grp.sort(key=lambda x: (-int(x["_rank"]), not bool(x["connected"]), -float(x["_mtime"])))
         unique_bonded.append(grp[0])
         for stale in grp[1:]:
             run_cmd(["bluetoothctl", "remove", str(stale["mac"])], timeout=4)
 
-    bonded_names = {str(d["name"]).strip().lower() for d in unique_bonded}
+    bonded_names = {str(d["name"]).strip().lower() for d in unique_bonded if int(d["_rank"]) > 0}
     clean_devices: list[dict[str, object]] = []
     for d in unique_bonded:
         d.pop("_mtime", None)
+        d.pop("_rank", None)
         clean_devices.append(d)
 
     if include_available:
         seen_avail: set[str] = set()
-        for d in unbonded_list:
+        for d in sorted(unbonded_list, key=lambda x: (-int(x["_rank"]), str(x["mac"]))):
             nm = str(d["name"]).strip()
             mc = str(d["mac"]).strip()
             key = nm.lower()
@@ -1796,6 +1814,7 @@ def get_bt_devices(include_available: bool = False) -> dict[str, object]:
                 continue
             seen_avail.add(key)
             d.pop("_mtime", None)
+            d.pop("_rank", None)
             clean_devices.append(d)
 
     clean_devices.sort(key=lambda d: (not bool(d["connected"]), not bool(d["bonded"]), str(d["name"]).lower()))
@@ -2087,7 +2106,7 @@ def handle_command(req: dict[str, object]) -> dict[str, object]:
                 m_old = ln.split()[1]
                 if m_old not in b_macs:
                     run_cmd(["bluetoothctl", "remove", m_old], timeout=4)
-        run_cmd(["bluetoothctl", "--timeout", "6", "scan", "on"], timeout=10)
+        run_cmd(["bluetoothctl", "--timeout", "8", "scan", "on"], timeout=12)
         return {"ok": True, **get_bt_devices(include_available=True)}
     if cmd == "bt_connect":
         mac = str(req.get("mac", "")).strip()
@@ -2628,6 +2647,12 @@ else
   echo "WARNING: audio_policy_volumes.xml not found; skipping 0 dB unity volume curve overlay" >&2
 fi
 
+if ! command -v pactl >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update >/dev/null 2>&1 || true
+  apt-get install -y --no-install-recommends pulseaudio-utils >/dev/null 2>&1 || true
+fi
+
 mkdir -p \
   /etc/pipewire/pipewire.conf.d \
   /etc/pipewire/pipewire-pulse.conf.d \
@@ -2638,7 +2663,7 @@ mkdir -p \
 cat << 'PWSMOOTH' > /etc/pipewire/pipewire.conf.d/52-w737-hal-smooth.conf
 context.properties = {
   default.clock.rate = 48000
-  default.clock.allowed-rates = [ 48000 ]
+  default.clock.allowed-rates = [ 44100 48000 ]
   default.clock.quantum = 960
   default.clock.min-quantum = 960
   default.clock.max-quantum = 8192
@@ -2693,6 +2718,9 @@ chmod 0644 /etc/systemd/user/pipewire.service.d/w737-rt.conf /etc/systemd/user/p
 T_UID="$(id -u tablet 2>/dev/null || echo 1000)"
 if [[ -d "/run/user/${T_UID}" ]]; then
   su -s /bin/sh tablet -c "XDG_RUNTIME_DIR=/run/user/${T_UID} systemctl --user daemon-reload && XDG_RUNTIME_DIR=/run/user/${T_UID} systemctl --user restart pipewire pipewire-pulse wireplumber" >/dev/null 2>&1 || true
+  if [[ "${RESTART_WAYDROID}" == "false" ]] && waydroid status 2>/dev/null | grep -qi "RUNNING"; then
+    waydroid shell -- pkill -x audioserver >/dev/null 2>&1 || true
+  fi
 fi
 
 echo "=== [4/6] Configuring Wi-Fi Supplicant AIDL V5 HAL, /dev/rfkill, LXC mounts & A16 props ==="
