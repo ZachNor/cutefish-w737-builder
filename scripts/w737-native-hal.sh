@@ -1823,9 +1823,11 @@ def get_bt_devices(include_available: bool = False) -> dict[str, object]:
 
 def connect_bt_device(mac: str) -> dict[str, object]:
     _, info_before, _ = run_cmd(["bluetoothctl", "info", mac], timeout=5)
+    is_classic = "Class:" in info_before
     if "Paired: yes" in info_before and "Bonded: no" in info_before:
         run_cmd(["bluetoothctl", "remove", mac], timeout=6)
         info_before = ""
+        is_classic = False
     bt_out = ""
     if "Bonded: yes" not in info_before:
         proc = None
@@ -1838,14 +1840,21 @@ def connect_bt_device(mac: str) -> dict[str, object]:
                 text=True,
             )
             if proc.stdin is not None:
-                proc.stdin.write("agent NoInputNoOutput\ndefault-agent\nscan on\n")
-                proc.stdin.flush()
-                time.sleep(2.5)
-                proc.stdin.write(f"pair {mac}\n")
-                proc.stdin.flush()
-                time.sleep(3.5)
-                proc.stdin.write(f"trust {mac}\nconnect {mac}\nscan off\nquit\n")
-                proc.stdin.flush()
+                if is_classic:
+                    proc.stdin.write(f"agent NoInputNoOutput\ndefault-agent\npair {mac}\n")
+                    proc.stdin.flush()
+                    time.sleep(4.0)
+                    proc.stdin.write(f"trust {mac}\nconnect {mac}\nquit\n")
+                    proc.stdin.flush()
+                else:
+                    proc.stdin.write("agent NoInputNoOutput\ndefault-agent\nscan le\n")
+                    proc.stdin.flush()
+                    time.sleep(2.0)
+                    proc.stdin.write(f"pair {mac}\n")
+                    proc.stdin.flush()
+                    time.sleep(3.5)
+                    proc.stdin.write(f"trust {mac}\nconnect {mac}\nscan off\nquit\n")
+                    proc.stdin.flush()
             bt_out, _ = proc.communicate(timeout=10)
         except Exception:
             if proc is not None and proc.poll() is None:
@@ -2106,7 +2115,8 @@ def handle_command(req: dict[str, object]) -> dict[str, object]:
                 m_old = ln.split()[1]
                 if m_old not in b_macs:
                     run_cmd(["bluetoothctl", "remove", m_old], timeout=4)
-        run_cmd(["bluetoothctl", "--timeout", "8", "scan", "on"], timeout=12)
+        run_cmd(["bluetoothctl", "--timeout", "5", "scan", "bredr"], timeout=8)
+        run_cmd(["bluetoothctl", "--timeout", "3", "scan", "le"], timeout=6)
         return {"ok": True, **get_bt_devices(include_available=True)}
     if cmd == "bt_connect":
         mac = str(req.get("mac", "")).strip()
