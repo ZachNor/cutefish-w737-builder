@@ -81,6 +81,7 @@ print_native_status() {
   fi
   echo "5000000.gpu polling_interval: $(cat /sys/class/devfreq/5000000.gpu/polling_interval 2>/dev/null || echo unknown) ms"
   echo "Host net: $(ip -4 -br addr show 2>/dev/null | tr '\n' ';' || true)"
+  echo "Host clock: $(date '+%Y-%m-%d %H:%M:%S %Z (%z)') | TZ=$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || echo '?') | LocalRTC=$(timedatectl show -p LocalRTC --value 2>/dev/null || tail -n 1 /etc/adjtime 2>/dev/null || echo '?')"
 
   if waydroid status 2>/dev/null | grep -qi "RUNNING"; then
     waydroid shell -- sh -c '
@@ -88,6 +89,7 @@ print_native_status() {
       echo "Container /dev/w737_hw:"; ls -la /dev/w737_hw/control.sock 2>/dev/null || echo "  missing"
       echo "Container /dev/rfkill:"; ls -la /dev/rfkill 2>/dev/null || echo "  missing"
       echo "Container net: $(ip -4 -br addr show 2>/dev/null | tr "\n" ";" || true)"
+      echo "Android clock: $(date "+%Y-%m-%d %H:%M:%S %Z (%z)") | tz=$(getprop persist.sys.timezone)"
       echo "fake_wifi=$(getprop persist.waydroid.fake_wifi) media_vol_steps=$(getprop ro.config.media_vol_steps) device_provisioned=$(settings get global device_provisioned 2>/dev/null || true)"
       echo "SSH relay :22 listener: $(ss -tlnp 2>/dev/null | grep ":22 " || netstat -tln 2>/dev/null | grep ":22 " || true)"
       echo "ISupplicant check: $(service check android.hardware.wifi.supplicant.ISupplicant/default 2>/dev/null || true)"
@@ -456,6 +458,19 @@ BUILD_DIR="/tmp/w737_native_hal_build"
 trap 'rm -rf "${BUILD_DIR}" /run/w737-hw/wifi-setup.pause' EXIT
 touch /run/w737-hw/wifi-setup.pause
 
+HOST_TZ=""
+if [[ -L /etc/localtime ]]; then
+  HOST_TZ="$(readlink -f /etc/localtime 2>/dev/null | sed -n 's|.*/zoneinfo/||p' || true)"
+fi
+if [[ -z "${HOST_TZ}" || "${HOST_TZ}" == "Etc/UTC" || "${HOST_TZ}" == "UTC" || "${HOST_TZ}" == "Etc/GMT" ]]; then
+  HOST_TZ="Asia/Ho_Chi_Minh"
+  if [[ -f "/usr/share/zoneinfo/${HOST_TZ}" ]]; then
+    timedatectl set-timezone "${HOST_TZ}" 2>/dev/null || ln -sf "/usr/share/zoneinfo/${HOST_TZ}" /etc/localtime
+    echo "${HOST_TZ}" > /etc/timezone
+  fi
+fi
+timedatectl set-local-rtc 1 2>/dev/null || printf '0.0 0 0.0\n0\nLOCAL\n' > /etc/adjtime
+
 if ! command -v iw >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
@@ -581,6 +596,7 @@ import socket
 import socketserver
 import struct
 import subprocess
+import sys
 import threading
 import time
 
@@ -1382,6 +1398,117 @@ def quiet_gsa_crash_loop() -> None:
     run_cmd(["waydroid", "shell", "--", "sh", "-c", cmd], timeout=10)
 
 
+SNTP_PROBE_CODE = """
+import email.utils
+import socket
+import struct
+import sys
+import time
+import urllib.request
+
+pkt = b"\\x23" + (b"\\x00" * 47)
+for host in ("162.159.200.1", "216.239.35.0", "162.159.200.123", "216.239.35.4", "time.cloudflare.com", "time.google.com"):
+    s = None
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(1.5)
+        t1 = time.monotonic()
+        s.sendto(pkt, (host, 123))
+        data, _ = s.recvfrom(64)
+        t4 = time.monotonic()
+        if len(data) >= 48 and (data[0] & 0x07) in (4, 5):
+            sec, frac = struct.unpack("!II", data[40:48])
+            if sec > 2208988800:
+                utc_ts = (sec - 2208988800) + (frac / 4294967296.0) + ((t4 - t1) / 2.0)
+                if 1735689600.0 <= utc_ts <= 4102444800.0:
+                    print(f"{utc_ts:.6f}")
+                    sys.exit(0)
+    except OSError:
+        pass
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+for url in ("http://connectivitycheck.gstatic.com/generate_204", "http://clients3.google.com/generate_204"):
+    try:
+        with urllib.request.urlopen(url, timeout=3.0) as resp:
+            dt_hdr = resp.headers.get("Date", "")
+            if dt_hdr:
+                utc_ts = email.utils.parsedate_to_datetime(dt_hdr).timestamp()
+                if 1735689600.0 <= utc_ts <= 4102444800.0:
+                    print(f"{utc_ts:.6f}")
+                    sys.exit(0)
+    except Exception:
+        pass
+sys.exit(1)
+"""
+
+
+def _detect_host_timezone() -> str:
+    tz = "Asia/Ho_Chi_Minh"
+    try:
+        lt = Path("/etc/localtime")
+        if lt.exists():
+            rp = os.path.realpath(lt).replace("\\", "/")
+            if "/zoneinfo/" in rp:
+                cand = rp.split("/zoneinfo/", 1)[1].strip("/")
+                for pfx in ("posix/", "right/"):
+                    if cand.startswith(pfx):
+                        cand = cand[len(pfx):]
+                if cand not in ("", "UTC", "Etc/UTC", "Etc/GMT", "GMT", "Universal") and re.fullmatch(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)+", cand):
+                    return cand
+    except OSError:
+        pass
+    return tz
+
+
+def sync_android_timezone() -> None:
+    tz = _detect_host_timezone()
+    q_tz = shlex.quote(tz)
+    cmd = (
+        f"setprop persist.sys.timezone {q_tz} >/dev/null 2>&1 || true; "
+        "settings put global auto_time 1 >/dev/null 2>&1 || true; "
+        "settings put global auto_time_zone 0 >/dev/null 2>&1 || true; "
+        "cmd time_zone_detector set_auto_detection_enabled false >/dev/null 2>&1 || true; "
+        f"cmd time_zone_detector suggest_manual_time_zone --zone_id {q_tz} >/dev/null 2>&1 || true; "
+        "am broadcast -a android.intent.action.TIME_SET >/dev/null 2>&1 || true"
+    )
+    run_cmd(["waydroid", "shell", "--", "sh", "-c", cmd], timeout=8)
+
+
+def sync_network_time(lxc_pid: str = "", notify_android: bool = False) -> bool:
+    cmd = ["/usr/bin/python3", "-c", SNTP_PROBE_CODE]
+    if lxc_pid:
+        cmd = ["nsenter", "-t", lxc_pid, "-n"] + cmd
+    rc, out, _ = run_cmd(cmd, timeout=10)
+    if rc != 0 or not out.strip():
+        return False
+    try:
+        utc_ts = float(out.strip().splitlines()[-1])
+    except ValueError:
+        return False
+    if not (1735689600.0 <= utc_ts <= 4102444800.0):
+        return False
+    if abs(utc_ts - time.time()) >= 0.5:
+        try:
+            time.clock_settime(time.CLOCK_REALTIME, utc_ts)
+        except (AttributeError, OSError):
+            run_cmd(["date", "-u", "-s", f"@{utc_ts:.3f}"], timeout=4)
+    ts_clock = Path("/var/lib/systemd/timesync/clock")
+    try:
+        if ts_clock.parent.is_dir():
+            ts_clock.touch(exist_ok=True)
+    except OSError:
+        pass
+    run_cmd(["hwclock", "--systohc", "--localtime"], timeout=4)
+    if notify_android:
+        sync_android_timezone()
+    return True
+
+
 def _configure_container_routing(lxc_pid: str, gw: str) -> None:
     ns = ["nsenter", "-t", lxc_pid, "-n"]
     run_cmd(
@@ -1463,6 +1590,8 @@ def wifi_netns_loop() -> None:
     need_host_wifi = True
     host_wifi_tries = 0
     last_host_restore = 0.0
+    ntp_synced = False
+    last_ntp_attempt = 0.0
 
     while True:
         try:
@@ -1478,6 +1607,7 @@ def wifi_netns_loop() -> None:
                     last_seed_save = 0.0
                     last_repair_chk = 0.0
                     last_media_boost = 0.0
+                    last_ntp_attempt = 0.0
                     boot_init_done = False
 
                 ns = ["nsenter", "-t", lxc_pid, "-n"]
@@ -1543,6 +1673,8 @@ def wifi_netns_loop() -> None:
                                 )
                             run_cmd(["waydroid", "shell", "--", "settings", "put", "global", "wifi_scan_always_enabled", "0"], timeout=5)
                             sync_android_free_orientation()
+                            sync_android_timezone()
+                            last_ntp_attempt = 0.0
                             quiet_gsa_crash_loop()
                             boost_waydroid_media_pipeline()
                             last_media_boost = time.monotonic()
@@ -1588,6 +1720,10 @@ def wifi_netns_loop() -> None:
                         last_repair_chk = now_m
                     elif relay_dead or need_repair:
                         _ensure_ssh_relay(lxc_pid)
+                    if gw and ((not ntp_synced and (last_ntp_attempt == 0.0 or (now_m - last_ntp_attempt) >= 15.0)) or (now_m - last_ntp_attempt) >= 900.0):
+                        last_ntp_attempt = now_m
+                        if sync_network_time(lxc_pid, notify_android=boot_init_done):
+                            ntp_synced = True
                     if (now_m - last_media_boost) >= 30.0:
                         boost_waydroid_media_pipeline()
                         last_media_boost = now_m
@@ -1611,6 +1747,10 @@ def wifi_netns_loop() -> None:
                         need_host_wifi = False
                     elif host_wifi_tries >= 12:
                         need_host_wifi = False
+                if not need_host_wifi and ((not ntp_synced and (last_ntp_attempt == 0.0 or (now_m - last_ntp_attempt) >= 15.0)) or (now_m - last_ntp_attempt) >= 900.0):
+                    last_ntp_attempt = now_m
+                    if sync_network_time("", notify_android=False):
+                        ntp_synced = True
         except Exception:
             pass
         time.sleep(2.0 if (boot_init_done and last_gw) else 0.5)
@@ -2239,6 +2379,24 @@ class ThreadingUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSe
 
 
 def main() -> None:
+    if "--sync-time" in sys.argv[1:]:
+        lxc_pid = get_waydroid_pid()
+        if lxc_pid:
+            ns = ["nsenter", "-t", lxc_pid, "-n"]
+            _, gw = _netns_state(lxc_pid)
+            if not gw:
+                _, r_out, _ = run_cmd(ns + ["ip", "-4", "route", "show", "table", "all", "dev", "wlan0"], timeout=4)
+                m_gw = re.search(r"default\s+via\s+(\d+\.\d+\.\d+\.\d+)", r_out)
+                if m_gw:
+                    gw = m_gw.group(1)
+            if gw:
+                run_cmd(ns + ["ip", "route", "replace", "default", "via", gw, "dev", "wlan0", "onlink", "metric", "500", "table", "main"], timeout=4)
+            _ensure_host_resolv_conf()
+            ok = sync_network_time(lxc_pid, notify_android=True)
+        else:
+            ok = sync_network_time("", notify_android=False)
+        sys.exit(0 if ok else 1)
+
     SOCK_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(SOCK_DIR, 0o755)
     try:
@@ -2823,11 +2981,29 @@ if [[ -f /var/lib/waydroid/waydroid.prop ]]; then
   PROP_TARGETS+=("/var/lib/waydroid/waydroid.prop")
 fi
 python3 - "${PROP_TARGETS[@]}" << 'HALPROPS'
+import os
 from pathlib import Path
+import re
 import sys
+
+tz = "Asia/Ho_Chi_Minh"
+try:
+    lt = Path("/etc/localtime")
+    if lt.exists():
+        rp = os.path.realpath(lt).replace("\\", "/")
+        if "/zoneinfo/" in rp:
+            cand = rp.split("/zoneinfo/", 1)[1].strip("/")
+            for pfx in ("posix/", "right/"):
+                if cand.startswith(pfx):
+                    cand = cand[len(pfx):]
+            if cand not in ("", "UTC", "Etc/UTC", "Etc/GMT", "GMT", "Universal") and re.fullmatch(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)+", cand):
+                tz = cand
+except OSError:
+    pass
 
 desired_base = {
     "ro.config.media_vol_steps": "25",
+    "persist.sys.timezone": tz,
 }
 remove_keys = {"persist.waydroid.fake_wifi", "debug.stagefright.ccodec"}
 for idx, p_str in enumerate(sys.argv[1:]):
@@ -3176,6 +3352,8 @@ if [[ -f /var/lib/w737-seed-wifi.json ]] && waydroid status 2>/dev/null | grep -
     sleep 1
   done
 fi
+
+/usr/local/sbin/w737-hw-daemon --sync-time >/dev/null 2>&1 || true
 
 echo "=== [6/6] Verification Summary ==="
 print_native_status
